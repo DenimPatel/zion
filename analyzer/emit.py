@@ -14,9 +14,11 @@ a 10.8 MB HTML corpus would inflate noticeably if every page were JSON-escaped.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 
+from . import clones as clones_mod
 from . import parse as parse_pkg
 from .health import _is_code as is_code_file
 from .health import review as health_review
@@ -26,6 +28,18 @@ from .metrics import FileMetrics, RepoAnalysis
 FORMAT = "zion-city"
 VERSION = 1
 STRING_MAGIC = b"ZIONSTR1"
+
+# The caps the emitter applies to lists it writes. Module-level, because
+# `manifest.caps` quotes these numbers back to the reader in its notes: a
+# disclosure that names a different limit from the one the code enforces would
+# be a second, quieter lie.
+#
+# None of these is a target. They exist so a very large repository still builds
+# -- they are what stops the emitter from taking unbounded memory and time --
+# and every one of them is disclosed in `manifest.caps` when it bites.
+MAX_BRIDGES = 2000  # co-change pairs in bridges.json, strongest first
+MAX_IMPORT_EDGES = 300_000  # resolved import edges in imports.json
+MAX_REMOVED_FILES = 200  # removed files named in delta.removed
 
 # Legend entries, in display order: (id, label, unit, group, description).
 # `enabled` is decided by RepoFlags. The label is the one-line encoding; the
@@ -102,6 +116,14 @@ LEGEND_SPEC = [
      "Boarded windows and a vacancy sign: nothing in the repository imports this file, it is not an entry "
      "point, and it has not changed in six months. Import resolution is best-effort (Python, relative JS/TS), "
      "so treat this as a question, not a verdict."),
+    ("zombie", "Old, unimported, untested, not a way in -> dead weight", "days", "Health",
+     "A zombie looks like dead weight because it is in the oldest quarter of this repository's own "
+     "lifetime, nothing in the city imports it, no linked test names it, and no floor in it is an "
+     "entry point. Any one of those alone is ordinary; all four together is a file the project has "
+     "been keeping out of habit. Counted in City Hall, listed per file in its report and queryable "
+     "in the Filter tab as is:zombie. On the ground it is drawn as a cleared plot: a kerb, a bare "
+     "slab and a board on a leaning post, scaled to the file's own footprint, so the hole in the "
+     "skyline is the size of the building that is not there."),
     ("cycles", "Import cycle -> matching rooftop pennants", "size", "Health",
      "Files that import each other in a loop fly pennants of the same colour. A cycle cannot be built, tested "
      "or understood one piece at a time. Break one edge."),
@@ -123,6 +145,17 @@ LEGEND_SPEC = [
      "Instability is fan-out / (fan-in + fan-out): 0 is a foundation many files lean on and that should change "
      "rarely, 1 is a leaf nothing depends on and that can change freely. The Filter tab's instability lens paints "
      "it per file; each folder's own value (Robert C. Martin's Ca / Ce) is in its inspector."),
+    ("cohesion", "Imports that stay inside the folder -> district cohesion", "ratio", "Structure",
+     "A district of strangers looks like a folder that never talks to itself because not one of the "
+     "imports between its own files is in the number: cohesion is the share of a folder's whole "
+     "import traffic -- arriving, leaving, and passing between its own files -- that never crosses "
+     "the district boundary. Near 1 the neighbourhood is internally wired; near 0 every one of its "
+     "files depends on somewhere else, which makes it a split candidate: a namespace rather than a "
+     "module. -1 means the folder imports nothing at all in either direction, so there is no "
+     "traffic to be a share of, and no kerb is drawn rather than a made-up one. On the ground it "
+     "is a kerb around the district plate itself, not a mark on any building: green and almost "
+     "continuous round a folder that is wired to itself, orange and broken up as that share falls, "
+     "because the dashes are the share -- a folder of strangers has no unbroken edge to have."),
     ("violations", "Import against the layering -> red no-entry sign", "edges", "Structure",
      "A red no-entry sign stands at a file with an import that points the wrong way. With a .zion/rules.json in "
      "the repository the layers are yours; without one, a folder pair that imports both ways is a folder-level "
@@ -153,7 +186,12 @@ LEGEND_SPEC = [
     ("externals", "Third-party packages -> the harbour manifest", "packages", "Structure",
      "Imports that leave the repository are trade with the outside world. Each file's report lists the packages it "
      "leans on; City Hall's harbour lists every package by how many files import it, and flags one imported but not "
-     "declared in requirements / pyproject / package.json, or declared and never imported."),
+     "declared in requirements / pyproject / package.json, or declared and never imported. The waterfront itself is "
+     "drawn on the frame band along the edge the analyzer named, one crate per package stacked by how many files "
+     "lean on it, and a gantry over every crate that no manifest declares -- so an undeclared package is the one "
+     "thing on the quay that is inspected rather than stacked, which is the same finding the no-entry sign draws "
+     "on a building. The crates and their gantries are one row's worth of geometry: the quay is the city's "
+     "front door, and it goes away together."),
     ("bugprone", "Commits that fix it -> smoke from the roof", "commits", "Health",
      "Smoke rises off the roof of a file whose commits keep saying they fix something (fix, bug, hotfix, "
      "regression in the subject): the top 5% by fix commits, with at least two and a quarter of all its commits. "
@@ -169,6 +207,16 @@ LEGEND_SPEC = [
      "A red warning lamp on the roof: an unusually large share of this file's commits read as fixes (\"fix\", "
      "\"bug\", \"hotfix\", \"revert\", \"closes #12\"). Top decile of the repository, at least five commits and two "
      "fixes. Bugs cluster; this is where the next one is most likely."),
+    ("reverts", "Share of commits that took the change back -> reverts", "ratio", "Health",
+     "A heavy revert ratio looks like the fire record's other half because the share is measured "
+     "over commits whose subject says the change was undone -- \"revert\", \"back out\" -- against "
+     "every commit the file has had, so a file a quarter of whose history was taken back reads "
+     "differently from one that was reverted once in five years. It is the exact inverse question "
+     "to smoke: churn says a file changes, reverts say some of that changing was wrong. On the "
+     "roof it is drawn as a hook block and a counterweight -- a hoist winched back up -- cool iron "
+     "for the file that was reverted once or twice and hot red as the ratio climbs. A repository "
+     "without the history to judge it turns the row off rather than reporting a ratio out of one "
+     "commit."),
     ("hubs", "Top 10% of both importers and imports -> steel collar", "edges", "Structure",
      "A steel collar rings a hub: a file in the top tenth of the repository both for how many files import it and "
      "for how many it imports. A change there ripples up and down the import graph at once. Split it along its "
@@ -207,6 +255,19 @@ LEGEND_SPEC = [
      "Drag the History slider, or press play, and the city is rebuilt as it stood on that day: files appear on the "
      "day of their first commit and burn with that month's commits."),
 ]
+
+# Legend entries that describe a number rather than a form, so there is no layer
+# for the City Guide to switch on and off.  The viewer shows these with an
+# "always" badge instead of a dead switch (see the guide rule in CLAUDE.md), and
+# `tests/test_third_layer.py::MirrorTests` reads this set so that a new legend
+# id with no LEGEND_KEYS row has to be declared here on purpose.
+#
+# Empty: `zombie`, `reverts` and `cohesion` were the last three, and city.js
+# now draws all of them (the `zombie-marks` and `revert-marks` prop clusters
+# and the per-district cohesion kerb), so `main.js::LEGEND_KEYS` has a row and a
+# real switch for each.  An id must appear in exactly one of the two places, so
+# a legend entry with geometry is no longer declared here.
+LEGEND_SPEC_NO_LAYER: frozenset[str] = frozenset()
 
 
 class StringTable:
@@ -247,7 +308,6 @@ class EmitOptions:
     passphrase: str | None = None
     single_file: bool = False
     include_source: bool = True
-    max_floor_detail: int | None = None
     # Change tracking (history.py): compare against this summary when given
     # (``--compare REV``), otherwise against the last build into `out_dir`.
     baseline: dict | None = None
@@ -456,10 +516,118 @@ def _experts(members: list[FileMetrics], strings: StringTable, limit: int = 3) -
     return [{"name": strings.add(author), "share": round(score / total, 4)} for author, score in ranked if score > 0]
 
 
-def _district_extras(key: str, members: list[FileMetrics], arch, strings: StringTable, flags) -> dict:
+def _internal_import_edges(analysis: RepoAnalysis) -> dict[str, int]:
+    """Import edges whose two ends are files of the same district.
+
+    One pass over the resolved imports, counted into the importing file's
+    district. This is the numerator of district cohesion (`_district_extras`):
+    a folder whose files never import one another is a district of strangers,
+    however much of the city leans on it.
+
+    Measured over the same edges architecture.py counts for `edges_in` and
+    `edges_out` -- no tests, no vendored code, and an `__init__.py` is a package
+    marker rather than a design dependency -- or the numerator and the
+    denominator would not be the same population.
+    """
+    from .architecture import _eligible
+
+    by_rel = {f.rel: f for f in analysis.files}
+    counts: dict[str, int] = {}
+    for record in analysis.files:
+        if not _eligible(record):
+            continue
+        for target in record.imports_resolved:
+            other = by_rel.get(target)
+            if other is None or other.district != record.district:
+                continue
+            if target.endswith("/__init__.py") or not _eligible(other):
+                continue
+            counts[record.district] = counts.get(record.district, 0) + 1
+    return counts
+
+
+def _district_sccs(arch) -> tuple[list[list[str]], dict[str, int]]:
+    """Strongly connected components of the district import graph.
+
+    Two folders that import each other are one component of two: neither can be
+    moved without the other, so each is a split candidate the other half of.
+    Only components of more than one are named -- a district that merely stands
+    alone is not a cycle. Iterative Tarjan, so a repository with thousands of
+    districts cannot exhaust the recursion limit the way a per-file walk would
+    anyway.
+
+    Returns the components (as district keys) and the index of the component
+    each district belongs to, -1 for none.
+    """
+    if arch is None or not arch.matrix:
+        return [], {}
+    edges: dict[str, set[str]] = {}
+    for a, b in arch.matrix:
+        edges.setdefault(a, set()).add(b)
+        edges.setdefault(b, set())
+
+    order: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    components: list[list[str]] = []
+    counter = 0
+    for root in sorted(edges):
+        if root in order:
+            continue
+        order[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        work: list[list] = [[root, sorted(edges[root]), 0]]
+        while work:
+            frame = work[-1]
+            node, successors = frame[0], frame[1]
+            if frame[2] < len(successors):
+                target = successors[frame[2]]
+                frame[2] += 1
+                if target not in order:
+                    order[target] = low[target] = counter
+                    counter += 1
+                    stack.append(target)
+                    on_stack.add(target)
+                    work.append([target, sorted(edges[target]), 0])
+                elif target in on_stack:
+                    low[node] = min(low[node], order[target])
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == order[node]:
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == node:
+                        break
+                components.append(sorted(component))
+    named = [component for component in components if len(component) > 1]
+    return named, {key: i for i, component in enumerate(named) for key in component}
+
+
+def _district_extras(
+    key: str,
+    members: list[FileMetrics],
+    arch,
+    strings: StringTable,
+    flags,
+    internal: dict[str, int] | None = None,
+    scc: dict[str, int] | None = None,
+) -> dict:
     deps = arch.districts.get(key) if arch is not None else None
     commits, active = _district_trend(members)
     code = [f for f in members if f.is_tested or f.is_untested]
+    # Cohesion: the share of this folder's whole import traffic that never
+    # crosses its own boundary. -1, not 0.0, when it has no traffic at all --
+    # an unwired folder is not a district of strangers, it is an island.
+    inner = (internal or {}).get(key, 0)
+    traffic = inner + (deps.edges_in + deps.edges_out if deps else 0)
     return {
         # Dependency structure (architecture.py): Ca, Ce and I = Ce / (Ca + Ce).
         "ca": deps.ca if deps else 0,
@@ -467,6 +635,11 @@ def _district_extras(key: str, members: list[FileMetrics], arch, strings: String
         "instability": deps.instability if deps and deps.instability is not None else -1,
         "edgesIn": deps.edges_in if deps else 0,
         "edgesOut": deps.edges_out if deps else 0,
+        # A split candidate: 1 is a folder wired to itself, 0 is a folder whose
+        # files all point somewhere else, -1 is a folder with no imports.
+        "cohesion": round(inner / traffic, 4) if traffic else -1.0,
+        # Which of `dependencies.sccs` this folder is in, or -1 for none.
+        "scc": (scc or {}).get(key, -1),
         "violations": deps.violations if deps else 0,
         # Trend: commits and distinct active authors per month, newest first.
         "activity": commits,
@@ -543,7 +716,12 @@ def _main_sequence(analysis: RepoAnalysis, layout: CityLayout) -> list[list]:
     return rows
 
 
-def _dependencies(analysis: RepoAnalysis, layout: CityLayout, strings: StringTable) -> dict | None:
+def _dependencies(
+    analysis: RepoAnalysis,
+    layout: CityLayout,
+    strings: StringTable,
+    scc_components: list[list[str]] | None = None,
+) -> dict | None:
     """The folder-level dependency picture, by district id."""
     arch = analysis.architecture
     if arch is None or not analysis.flags.imports:
@@ -570,8 +748,116 @@ def _dependencies(analysis: RepoAnalysis, layout: CityLayout, strings: StringTab
         "coupling": [
             [district_id[a], district_id[b], n, c] for a, b, n, c in arch.coupling if a in district_id and b in district_id
         ],
+        # Folder-level import cycles: the strongly connected components of the
+        # district graph, by district id, each member also carrying the same
+        # index in `districts[].scc`.
+        "sccs": [
+            sorted(district_id[key] for key in component)
+            for component in (scc_components or [])
+            if all(key in district_id for key in component)
+        ],
         "violations": len(arch.violations),
     }
+
+
+# --------------------------------------------------------------------------
+# Disclosure: where a list was cut
+# --------------------------------------------------------------------------
+#
+# Every list the emitter caps used to look exactly like a complete one. The
+# geometry was honest -- the bytes said what they said -- but the *reading* was
+# not: a reader who saw 2,000 co-change pairs had no way to know 40,000 more had
+# been measured and thrown away, and would read a truncation as a finding.
+#
+# `manifest.caps` is that disclosure, in one place, additive: a list of
+# `{id, label, kept, dropped, note}`. A cap that did not bite contributes no row
+# at all, so an absent id is the positive statement "this list is complete" --
+# which is the only way a reader can tell the difference. `kept` and `dropped`
+# are the two halves of one total, so a consumer can render "1,200 of 3,400"
+# instead of a number that looks like the whole truth.
+#
+# `note` is schema text, not repository data: it goes in the manifest as a
+# literal rather than through the string table, exactly like the legend labels,
+# and it must say which items the cap keeps -- a cap applied after a sort is a
+# biased sample, and saying only the number would hide the bias.
+#
+# Nothing here changes a cap, a sort order, or a single emitted byte.
+CAP_ORDER = ("bridges", "imports", "removed", "pairs", "oversized")
+
+
+def _required(analysis, name: str, producer: str, reader: str):
+    """Read a field the analyzer is contracted to set, or say the contract broke.
+
+    `getattr(analysis, name, default)` is the wrong shape here. A missing
+    declaration is not "zero pairs were truncated"; it is the analyzer and the
+    emitter disagreeing about what a `RepoAnalysis` is, and defaulting it turns
+    that disagreement into a manifest that reports a cap it never applied.
+    """
+    if not hasattr(analysis, name):
+        raise AttributeError(
+            f"RepoAnalysis has no {name!r}: {producer} sets it on every analysis, but the "
+            f"dataclass in analyzer/metrics.py does not declare it. Declare the field "
+            f"there; {reader} will not default it, because a default of 0 would report "
+            f"a truncation that never happened."
+        )
+    return getattr(analysis, name)
+
+
+def _cap(cap_id: str, label: str, kept, dropped, note: str) -> dict:
+    """One `manifest.caps` row: what a cap kept, what it discarded, and why.
+
+    `dropped` is `None` only where the analyzer records the cap but not the size
+    of the tail it cut; the note then says so rather than the number being
+    invented here.
+    """
+    return {"id": cap_id, "label": label, "kept": kept, "dropped": dropped, "note": note}
+
+
+def _caps(analysis: RepoAnalysis, measured: list[dict] | None = None) -> list[dict]:
+    """Every cap that actually bit, in a stable order.
+
+    `measured` carries the two the emitter can only know after it has written
+    the file (bridges, imports); the rest are derived from the analysis here.
+    """
+    rows = list(measured or ())
+
+    delta = analysis.delta
+    if delta:
+        total = len(delta["removed"])
+        kept = min(MAX_REMOVED_FILES, total)
+        if kept < total:
+            rows.append(_cap(
+                "removed", "Files removed since the baseline", kept, total - kept,
+                "A removed file has no building, so the delta is the only place it can be "
+                f"named. The list is the biggest {MAX_REMOVED_FILES} by logical lines; "
+                "delta.removedCount is the true total, and a path absent from it was still "
+                "removed.",
+            ))
+
+    if analysis.flags.clones:
+        kept = len(analysis.clones)
+        dropped = _required(analysis, "clone_pairs_truncated", "clones.finalize_clones", "emit._caps")
+        if dropped:
+            rows.append(_cap(
+                "pairs", "Copied-code pairs", kept, dropped,
+                f"Ranked by shared fingerprints and cut to the strongest {clones_mod.MAX_PAIRS:,}. "
+                "The tail is measured and reported here, never drawn: a file absent from "
+                "clones.pairs is not a file with no twin. clones.pairsTruncated is this "
+                "same number.",
+            ))
+        sources = _required(analysis, "clone_oversized_sources", "clones.finalize_clones", "emit._caps")
+        if len(sources) >= clones_mod.OVERSIZED_LIMIT:
+            rows.append(_cap(
+                "oversized", "Sources too large to fingerprint", len(sources), None,
+                f"A source over {clones_mod.MAX_SOURCE_BYTES:,} bytes is never fingerprinted, so "
+                f"it can never be a clone twin. The analyzer records at most "
+                f"{clones_mod.OVERSIZED_LIMIT} of them and does not count the ones past that, so "
+                "the size of this tail is not known to the manifest -- a full list means there "
+                "may be more, not that there are exactly this many.",
+            ))
+
+    order = {cap_id: i for i, cap_id in enumerate(CAP_ORDER)}
+    return sorted(rows, key=lambda row: order[row["id"]])
 
 
 def _delta(analysis: RepoAnalysis, order: dict[str, int], strings: StringTable) -> dict | None:
@@ -595,8 +881,9 @@ def _delta(analysis: RepoAnalysis, order: dict[str, int], strings: StringTable) 
         "grown": [[order[p], d] for p, d in delta["grown"] if p in order],
         "shrunk": [[order[p], d] for p, d in delta["shrunk"] if p in order],
         # A removed file has no building; name it only when the baseline was
-        # keyed by path (an encrypted city's baseline is keyed by HMAC).
-        "removed": [[strings.add(k) if path_keyed else -1, loc] for k, loc in delta["removed"][:200]],
+        # keyed by path (an encrypted city's baseline is keyed by HMAC). The
+        # cap, and its disclosure in `manifest.caps`, are the same constant.
+        "removed": [[strings.add(k) if path_keyed else -1, loc] for k, loc in delta["removed"][:MAX_REMOVED_FILES]],
         "removedCount": len(delta["removed"]),
         "became": {name: ids(paths) for name, paths in delta["became"].items()},
         "resolved": dict(delta["resolved"]),
@@ -605,24 +892,74 @@ def _delta(analysis: RepoAnalysis, order: dict[str, int], strings: StringTable) 
     }
 
 
-def build_manifest(
-    analysis: RepoAnalysis,
-    layout: CityLayout,
-    strings: StringTable,
-    options: EmitOptions,
-    crypto_meta: dict | None,
-) -> dict:
-    buildings_total = len(analysis.files)
-    max_height = max((f.height for f in analysis.files), default=0.0)
-    order = _building_order(analysis, layout)
-    git = analysis.git
-    git_first = git.first_ts if git is not None and git.available else 0.0
-    git_last = git.last_ts if git is not None and git.available else 0.0
+# Which legend entries each RepoFlags field decides, and the one entry that is
+# schema rather than data. `enable_map` below is written out longhand because
+# several of its values are conjunctions or depend on the data as well as the
+# flag, and a table of flag names could not say that. This map is what the
+# totality test in tests/test_emit.py checks it against: every flag must be
+# listed here or in `ALWAYS_ON_FLAGS`, every id named here must be a real
+# legend entry, and every legend entry that is not always on must be listed --
+# so a forgotten row cannot be silently advertised to the reader.
+#
+# `main_sequence` and `plan_flows` are listed under `imports` because they read
+# architecture.py's folder matrix, which is only ever non-empty when imports
+# resolved; their own rules also require that matrix to have something in it.
+ENABLE_MAP_FLAGS: dict[str, tuple[str, ...]] = {
+    "authorship": ("author_tint", "sole_tenant", "experts"),
+    "recency": ("weathering",),
+    "churn": ("churn", "heat"),
+    "coupling": ("skybridges", "district_coupling"),
+    "age": ("new_construction", "timeline"),
+    "centrality": ("downtown",),
+    "hotspots": ("hotspots",),
+    "knowledge": ("knowledge",),
+    "imports": ("orphans", "cycles", "imports", "instability", "impact", "cohesion",
+                "main_sequence", "plan_flows"),
+    "layering": ("violations",),
+    "codeowners": ("codeowners",),
+    "tests": ("untested", "zombie"),
+    "complexity": ("complexity",),
+    "delta": ("delta",),
+    "defects": ("bugprone", "defects", "reverts"),
+    "trend": ("trend",),
+    "hubs": ("hubs",),
+    "debt": ("debt",),
+    "abstractness": ("abstractness",),
+    "hidden_coupling": ("hidden_coupling",),
+    "clones": ("clones",),
+    "teams": ("teams",),
+    "externals": ("externals",),
+    "codes": ("codes",),
+}
 
+# Flags that decide no legend entry on their own, because what they gate is
+# never drawn in the first place. Empty today; a flag added here is a claim that
+# turning it off changes nothing the reader can see, and the totality test makes
+# that an explicit choice rather than an omission.
+ALWAYS_ON_FLAGS: frozenset[str] = frozenset()
+
+# Legend entries that are on for every city whatever the history looks like.
+# The city's own structure (size, ground, archetype) has nothing to degenerate,
+# `oversized` is a threshold health.py evaluates unconditionally, and `grades`
+# is the A-F of the signals above it -- no signal, no grade, but always a grade.
+ALWAYS_ON_LEGEND: frozenset[str] = frozenset({
+    "height", "footprint", "floors", "lit_windows",
+    "district_area", "roads", "regions",
+    "town_hall", "parks", "silos", "monuments",
+    "oversized", "grades",
+})
+
+
+def _enable_map(analysis: RepoAnalysis, arch) -> dict[str, bool]:
+    """Legend id -> whether this repository can support it.
+
+    The mirror of metrics.py's degeneration rules: a legend row that cannot
+    mean anything here is reported disabled, with the reason already in
+    `flags.notes` and, from `manifest.orientation`, in the reader's
+    "what this city cannot tell you" panel.
+    """
     flags = analysis.flags
-    arch = analysis.architecture
-    legend = []
-    enable_map = {
+    return {
         "hotspots": flags.hotspots,
         "knowledge": flags.knowledge,
         "orphans": flags.imports,
@@ -652,6 +989,13 @@ def build_manifest(
         "debt": flags.debt,
         "codes": flags.codes,
         "defects": flags.defects,
+        # Reverts answer the same question as defects -- is there enough history
+        # here to judge a commit's subject at all -- so they share its rule and
+        # go off together on a degenerate history.
+        "reverts": flags.defects,
+        # The same conjunction that sets the flag, in metrics._finalize_zombies.
+        "zombie": flags.age and flags.imports and flags.tests,
+        "cohesion": flags.imports,
         "hubs": flags.hubs,
         "trend": flags.trend,
         "hidden_coupling": flags.hidden_coupling,
@@ -661,6 +1005,315 @@ def build_manifest(
         "grades": True,
         "plan_flows": flags.imports and bool(arch is not None and arch.matrix),
     }
+
+
+def _clones_meta(analysis: RepoAnalysis, strings: StringTable) -> dict:
+    """What the clone pass could not see, so the twins it did find read right.
+
+    `clone_pairs_truncated` is how many pairs the `MAX_PAIRS` cap dropped and
+    `clone_oversized_sources` which files were too large to fingerprint at all
+    (clones.py). Neither is visible in the city, and both change what a twin
+    link means: a fix made in one twin is easily missed in the other, so how
+    much of the repository was never compared is part of the claim.
+
+    Both are read through `_required`, not `getattr(..., default)`. They are set
+    unconditionally on every analysis, so a missing one is a broken contract
+    between the analyzer and this emitter -- and a default of `0` / `[]` would
+    answer it with "nothing was truncated", which is a claim about a repository
+    this code has not looked at.
+    """
+    return {
+        "pairs": len(analysis.clones),
+        "pairCap": clones_mod.MAX_PAIRS,
+        "pairsTruncated": _required(
+            analysis, "clone_pairs_truncated", "clones.finalize_clones", "emit._clones_meta"
+        ),
+        "oversizedSources": [
+            strings.add(path)
+            for path in _required(
+                analysis, "clone_oversized_sources", "clones.finalize_clones", "emit._clones_meta"
+            )
+        ],
+        "oversizedLimit": clones_mod.OVERSIZED_LIMIT,
+    }
+
+
+# The README files a purpose line is read from, in the order they are preferred
+# when a repository has more than one.
+README_NAMES = ("readme.md", "readme.rst", "readme.txt", "readme")
+
+
+def _first_heading(text: str) -> str:
+    """A README's first heading, or its first line of prose.
+
+    Setext underlines (`===`, `---`) are furniture rather than content, so they
+    are skipped rather than read as a title made of punctuation.
+    """
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or set(stripped) <= {"=", "-", "*", "#", " "}:
+            continue
+        return _trim(stripped.lstrip("#").lstrip("*").strip() or stripped, 120)
+    return ""
+
+
+def _readme_purpose(analysis: RepoAnalysis, layout: CityLayout) -> str:
+    """The city's one-line purpose, from the first heading of a top-level README.
+
+    A root README first, then one that sits directly in a top-level folder --
+    the same preference City Hall gives its Town Halls. The text is repository
+    content, so it goes through the string table and is withheld while locked;
+    -1 is the answer when no such README exists.
+    """
+    candidates = [
+        d.readme_rel for d in layout.districts
+        if d.readme_rel and (d.key == ROOT_DISTRICT or "/" not in d.key)
+    ]
+    ranked = sorted(candidates, key=lambda rel: (0 if rel.count("/") == 0 else 1, rel))
+    for rel in ranked:
+        try:
+            source = parse_pkg.read_text(os.path.join(analysis.root, rel))
+        except OSError:
+            continue
+        heading = _first_heading(source)
+        if heading:
+            return heading
+    return ""
+
+
+# Which legend ids can claim a building, worst first. The reason a top risk is
+# listed is a set of these ids, so a reader can look each one up in the City
+# Guide rather than being told "risky" and nothing else.
+def _risk_reasons(record: FileMetrics) -> list[str]:
+    reasons = []
+    if record.zombie:
+        reasons.append("zombie")
+    if record.is_hotspot:
+        reasons.append("hotspots")
+    if record.is_oversized:
+        reasons.append("oversized")
+    if record.is_defect or record.is_bugprone:
+        reasons.append("defects")
+    if record.untested_risk:
+        reasons.append("untested")
+    if record.is_hub:
+        reasons.append("hubs")
+    if record.cycle_id:
+        reasons.append("cycles")
+    if record.is_orphan:
+        reasons.append("orphans")
+    if record.knowledge_risk:
+        reasons.append("knowledge")
+    if record.code_violations:
+        reasons.append("codes")
+    if record.debt_markers and is_code_file(record):
+        reasons.append("debt")
+    return reasons
+
+
+# metrics.RepoFlags.notes carries why the degeneration rules fired, but as free
+# sentences rather than keyed per flag. This is the substring each note has to
+# mention for it to explain that legend entry; an entry with no matching note
+# says only that it is off, which is the honest answer when the analyzer had
+# nothing to add.
+BLIND_REASON_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "author_tint": ("single author",),
+    "sole_tenant": ("single author",),
+    "experts": ("single author",),
+    "weathering": ("active commit dates",),
+    "churn": ("churn history",),
+    "heat": ("churn history",),
+    "new_construction": ("birth date",),
+    "timeline": ("birth date",),
+    "skybridges": ("coupling disabled", "no git history"),
+    "district_coupling": ("coupling disabled", "no git history"),
+    "downtown": ("downtown disabled",),
+    "orphans": ("imports resolved", "no git history"),
+    "cycles": ("imports resolved",),
+    "imports": ("imports resolved",),
+    "instability": ("imports resolved",),
+    "impact": ("imports resolved",),
+    "cohesion": ("imports resolved",),
+    "main_sequence": ("imports resolved",),
+    "plan_flows": ("imports resolved",),
+    "violations": ("layering", "imports resolved"),
+    "hotspots": ("hotspot",),
+    "knowledge": ("knowledge-risk",),
+    "untested": ("test",),
+    "zombie": ("test", "imports resolved", "birth date"),
+    "bugprone": ("fix history",),
+    "defects": ("fix history",),
+    "reverts": ("fix history",),
+    "debt": ("debt markers", "debt potholes"),
+    "codes": ("building codes",),
+    "codeowners": ("ownership drift",),
+    "externals": ("harbour",),
+    "complexity": ("cross-bracing",),
+    "hubs": ("hub",),
+    "trend": ("trend lens",),
+    "hidden_coupling": ("hidden",),
+    "clones": ("clone",),
+    "abstractness": ("abstract",),
+    "teams": ("coordination",),
+}
+
+ORIENTATION_ENTRY_POINTS = 40
+ORIENTATION_RISKS = 8
+ORIENTATION_HEAVIEST = 10
+
+
+def _orientation(analysis: RepoAnalysis, layout: CityLayout, strings: StringTable) -> dict:
+    """The orientation brief: what this city is, where to start, what to fear.
+
+    Every entry points at a building id or an interned string, never a path,
+    so the brief is a set of addresses into the city rather than a copy of it.
+    `blind` is the important half: every legend entry this repository's history
+    could not support, with the analyzer's own reason where there was one, so
+    the reader can be told what the city cannot answer rather than left to
+    assume an empty row means "nothing to see".
+    """
+    flags = analysis.flags
+    order = _building_order(analysis, layout)
+
+    def building_id(record: FileMetrics) -> int:
+        return order.get(record.rel, -1)
+
+    entries = sorted(
+        (f for f in analysis.files if any(fl.is_entrypoint for fl in f.floors)),
+        key=lambda f: (-f.import_in_degree, -f.logical_loc, f.rel),
+    )
+    ranked = sorted(
+        ((f, _risk_reasons(f)) for f in analysis.files),
+        key=lambda pair: (-len(pair[1]), -pair[0].logical_loc, pair[0].rel),
+    )
+    risks = [
+        [building_id(record), strings.add(" ".join(reasons))]
+        for record, reasons in ranked
+        if reasons and record.rel in order
+    ][:ORIENTATION_RISKS]
+
+    enable_map = _enable_map(analysis, analysis.architecture)
+    blind = []
+    for entry_id, label, unit, group, description in LEGEND_SPEC:
+        if enable_map.get(entry_id, True):
+            continue
+        note = ""
+        for keyword in BLIND_REASON_KEYWORDS.get(entry_id, ()):  # the first match wins
+            note = next((n for n in flags.notes if keyword in n.lower()), "")
+            if note:
+                break
+        blind.append(strings.add(f"{entry_id}: {note}" if note else entry_id))
+
+    heaviest = sorted(
+        (f for f in analysis.files if f.rel in order), key=lambda f: (-f.logical_loc, f.rel)
+    )[:ORIENTATION_HEAVIEST]
+    return {
+        "purpose": strings.add(_readme_purpose(analysis, layout)) if _readme_purpose(analysis, layout) else -1,
+        "entryPoints": [building_id(f) for f in entries[:ORIENTATION_ENTRY_POINTS]],
+        "topRisks": risks,
+        "whoToAsk": [[e["name"], e["share"]] for e in _experts(analysis.files, strings) if flags.authorship],
+        "docCoverage": round(analysis.documented_files / max(1, len(analysis.files)), 4),
+        "heaviest": [building_id(f) for f in heaviest],
+        "blind": blind,
+    }
+
+
+# The waterfront runs along the south edge of the plan. The analyzer owns this
+# so the viewer draws the same quay rather than re-deriving one from bounds.
+HARBOUR_EDGE = "south"
+HARBOUR_SLOT_LIMIT = 24
+HARBOUR_SLOT_WIDTH = 6.0
+HARBOUR_SLOT_GAP = 2.0
+HARBOUR_MIN_HEIGHT = 4.0
+HARBOUR_HEIGHT_PER_FILE = 1.6
+
+
+def _harbour(layout: CityLayout, externals: dict | None, strings: StringTable) -> dict | None:
+    """Where the waterfront stands and what stands on it.
+
+    The packages are already named in `externals`; this is the geometry -- an
+    edge and one slot per package, spread along it, height by how many files
+    lean on that package. Emitted so the plan view and the harbour panel agree
+    without either side deriving the other's numbers.
+    """
+    if not externals or not externals.get("packages"):
+        return None
+    packages = externals["packages"][:HARBOUR_SLOT_LIMIT]
+    bounds = layout.bounds
+    pitch = HARBOUR_SLOT_WIDTH + HARBOUR_SLOT_GAP
+    span = (len(packages) - 1) * pitch + HARBOUR_SLOT_WIDTH
+    start = bounds.x + max(0.0, (bounds.w - span) / 2.0)
+    edge = bounds.y + bounds.h if HARBOUR_EDGE == "south" else bounds.y
+    return {
+        "edge": HARBOUR_EDGE,
+        "slots": [
+            [
+                name,
+                round(start + index * pitch, 3),
+                round(edge, 3),
+                round(max(HARBOUR_MIN_HEIGHT, math.sqrt(max(1, files)) * HARBOUR_HEIGHT_PER_FILE), 2),
+                files,
+                declared,
+            ]
+            for index, (name, _ecosystem, files, _folders, declared) in enumerate(packages)
+        ],
+    }
+
+
+def _street_names(layout: CityLayout, strings: StringTable) -> list[list]:
+    """`[streetIndex, nameIdx]`: the two neighbourhoods a road runs between.
+
+    Read off the rects the layout already produced rather than off the split
+    that cut the road, so it holds for the treemap roads, the band seams and
+    the ring alike. `streets[i]` itself stays the five numbers it always was --
+    this is a name, not a sixth element in the tuple.
+    """
+    tol = 0.001
+    named = []
+    for index, street in enumerate(layout.streets):
+        x0, y0 = street.x, street.y
+        x1, y1 = street.x + street.w, street.y + street.h
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        if street.w <= street.h:
+            sides = (
+                [d for d in layout.districts if abs(d.rect.x + d.rect.w - x0) <= tol],
+                [d for d in layout.districts if abs(d.rect.x - x1) <= tol],
+            )
+        else:
+            sides = (
+                [d for d in layout.districts if abs(d.rect.y + d.rect.h - y0) <= tol],
+                [d for d in layout.districts if abs(d.rect.y - y1) <= tol],
+            )
+        near = [
+            min(group, key=lambda d: (d.rect.x + d.rect.w / 2.0 - cx) ** 2 + (d.rect.y + d.rect.h / 2.0 - cy) ** 2)
+            for group in sides
+            if group
+        ]
+        if len(near) != 2 or near[0].key == near[1].key:
+            continue
+        named.append([index, strings.add(f"{near[0].key} & {near[1].key}")])
+    return named
+
+
+def build_manifest(
+    analysis: RepoAnalysis,
+    layout: CityLayout,
+    strings: StringTable,
+    options: EmitOptions,
+    crypto_meta: dict | None,
+    measured_caps: list[dict] | None = None,
+) -> dict:
+    buildings_total = len(analysis.files)
+    max_height = max((f.height for f in analysis.files), default=0.0)
+    order = _building_order(analysis, layout)
+    git = analysis.git
+    git_first = git.first_ts if git is not None and git.available else 0.0
+    git_last = git.last_ts if git is not None and git.available else 0.0
+
+    flags = analysis.flags
+    arch = analysis.architecture
+    legend = []
+    enable_map = _enable_map(analysis, arch)
     for entry_id, label, unit, group, description in LEGEND_SPEC:
         enabled = enable_map.get(entry_id, True)
         legend.append(
@@ -692,6 +1345,12 @@ def build_manifest(
     city_downtown_share = (
         sum(1 for f in analysis.files if f.downtown) / len(analysis.files) if analysis.files else 0.0
     )
+
+    # Folder-level structure, computed once over the whole city: which imports
+    # never cross a district boundary, and which districts are bound into a
+    # component with each other.
+    internal_edges = _internal_import_edges(analysis)
+    scc_components, scc_of = _district_sccs(arch)
 
     districts = []
     for index, district in enumerate(layout.districts):
@@ -743,7 +1402,7 @@ def build_manifest(
                 # average -- "this neighbourhood is under active development"
                 # relative to the district's own population.
                 "heat": round(sum(f.heat for f in members) / len(members), 4) if members and flags.churn else 0.0,
-                **_district_extras(district.key, members, arch, strings, flags),
+                **_district_extras(district.key, members, arch, strings, flags, internal_edges, scc_of),
                 **_grade_fields(members, analysis),
                 "newFiles": sum(1 for f in members if f.is_new) if flags.age else 0,
                 "isCbd": (
@@ -819,6 +1478,10 @@ def build_manifest(
     if not districts_with_readme:
         notes.append(strings.add("No district has its own README."))
 
+    # Shared between the manifest and the harbour's placement geometry, so the
+    # two are names of the same packages in the same order.
+    manifest_externals = _externals(analysis, strings)
+
     stats = {
         "fileCount": buildings_total,
         "districtCount": len(layout.districts),
@@ -868,18 +1531,32 @@ def build_manifest(
         "streets": [
             [round(s.x, 2), round(s.y, 2), round(s.w, 2), round(s.h, 2), s.cls] for s in layout.streets
         ],
+        # [streetIndex, nameIdx], for the roads that separate two districts.
+        "streetNames": _street_names(layout, strings),
         "roads": {"names": list(ROAD_NAMES), "widths": [round(w, 2) for w in layout.road_widths]},
         "regions": _regions(layout, strings, analysis),
         "review": _review(analysis, order),
-        "dependencies": _dependencies(analysis, layout, strings),
+        "dependencies": _dependencies(analysis, layout, strings, scc_components),
         "mainSequence": _main_sequence(analysis, layout),
-        "externals": _externals(analysis, strings),
+        "externals": manifest_externals,
+        # The same packages, with the ground they stand on. `harbour` is null
+        # when `externals` is: there is no water to walk to.
+        "harbour": _harbour(layout, manifest_externals, strings),
+        # How much of the repository the clone pass never compared.
+        "clones": _clones_meta(analysis, strings),
+        # The brief: what this city is, where to start, who to ask, and --
+        # the half that matters most -- what it cannot tell you.
+        "orientation": _orientation(analysis, layout, strings),
         "codesDeclared": bool(arch is not None and arch.codes_declared),
         # Totals of the last builds into this directory, oldest first: the census.
         "census": [
             {"headTs": e.get("headTs", 0.0), "totals": e.get("totals", {})} for e in getattr(analysis, "census", [])
         ],
         "delta": _delta(analysis, order, strings),
+        # Every list this city cut short, and what the cut cost. Additive and
+        # always present: an empty list is the positive claim that nothing was
+        # truncated, which is the only thing a reader can act on. See _caps.
+        "caps": _caps(analysis, measured_caps),
         "codeowners": strings.add(analysis.codeowners_path) if analysis.codeowners_path else -1,
         "cityHall": layout.city_hall(),
         "camera": _camera(layout.bounds.w, layout.bounds.h, max_height),
@@ -996,6 +1673,25 @@ FLAG_HUB = 1 << 28
 FLAG_CLONE = 1 << 29
 FLAG_HIDDEN_COUPLING = 1 << 30
 
+# Bits of index.json's second flags2 column.  A second mask, not more bits in
+# the first, because bit 31 is unusable in the browser: JS numbers are float64
+# but `1 << 31` is -2147483648, so `facets.js` reading the column with `&`
+# would see every bit of the number sign-extended.  This column starts again at
+# bit 0 and its bits are appended here, never renumbered.  `viewer/js/facets.js`
+# needs a `FLAG_BITS2` mirror beside its `FLAG_BITS` (test_deeper.ContractTests
+# checks the first, and this block is what the second has to agree with).
+FLAG2_ZOMBIE = 1 << 0
+# Reverted often enough to be a habit rather than a correction: a quarter of a
+# file's commits taken back, over enough of them for the ratio to mean
+# something. The legend row is gated on `flags.defects`, which is the same
+# "there is enough history here to judge" rule; this is the per-file cut.
+FLAG2_REVERT_HEAVY = 1 << 1
+REVERT_HEAVY_RATIO = 0.25
+REVERT_HEAVY_MIN_COMMITS = 3
+# One building, one definition: a file whose whole source is a single top-level
+# function, class, heading or cell.
+FLAG2_SOLE_FLOOR = 1 << 2
+
 # index.json's row shape, in column order. Kept as a manifest field so the
 # viewer never hardcodes positions -- a later phase appends a column here and
 # the viewer reads it by name, not by index literal.
@@ -1006,7 +1702,19 @@ INDEX_COLUMNS = [
     # Appended for the third layer and the deeper signals
     # (impact>, fixes>, trend, todo>/debt>, depth>).
     "impact", "fixes", "trend", "debt", "depth",
+    # Appended for the documented, ownership and symbol queries
+    # (doc<, own>, gini>, bus>, commits>, churn>, revert>, instab>, cyc>,
+    # is:zombie, symbol:). `testfloors` is the file's own top-level floor names
+    # interned as one "|"-joined string, capped at INDEX_FLOOR_LIMIT, which is
+    # what makes a symbol searchable. `flags2` is a second bitmask; see above.
+    "doc", "own", "gini", "bus", "commits", "churn", "revert", "instab", "cyc", "zombie", "testfloors",
+    "flags2",
 ]
+
+# How many of a file's top-level floor names the index carries.  Enough to name
+# every floor of a typical module, few enough that index.json stays a filter
+# table rather than a second copy of the city.
+INDEX_FLOOR_LIMIT = 12
 
 
 def _ext_for(rel: str) -> str:
@@ -1088,6 +1796,10 @@ def _building_record(
         "soleTenant": record.sole_tenant,
         "author": strings.add(record.primary_author) if record.primary_author else -1,
         "ownership": round(record.ownership_share, 3),
+        # The shape of that ownership, not just its top entry (owners.py): 0 is
+        # an even split between everyone who touched the file, 1 is one person
+        # having written all of it.
+        "ownershipGini": round(record.ownership_gini, 4),
         "lastMessage": strings.add(record.last_message) if record.last_message else -1,
         # People: who made it, who last touched it -- days are measured back
         # from the repository's newest commit, so they are identical in a
@@ -1125,6 +1837,12 @@ def _building_record(
         "unowned": record.is_unowned,
         # Tests and complexity (testmap.py).
         "testedBy": [order[t] for t in record.tested_by if t in order][:8],
+        # Which of the file's own floors its tests name, and which of the rest
+        # are complex enough to be worth naming (testmap.py). Floor names are
+        # repository text, so they go through the string table like every other
+        # name; a locked city shows the counts and withholds the names.
+        "testedFloors": [strings.add(name) for name in record.tested_floors],
+        "untestedRiskyFloors": [strings.add(name) for name in record.untested_risky_floors],
         "untested": record.is_untested,
         "untestedRisk": record.untested_risk,
         "braced": record.is_braced,
@@ -1143,6 +1861,8 @@ def _building_record(
         "fixCommits": record.fix_commits,
         "revertCommits": record.revert_commits,
         "fixRatio": record.fix_ratio,
+        # The other half of the fire record: commits that took the change back.
+        "revertRatio": record.revert_ratio,
         "bugprone": record.is_bugprone,
         "debt": record.debt_markers if is_code_file(record) else 0,
         "classes": record.class_count,
@@ -1151,6 +1871,8 @@ def _building_record(
         "codeViolations": [strings.add(v) for v in record.code_violations],
         # The deeper signals (health.py, architecture.py, clones.py).
         "isDefect": record.is_defect,
+        # Old, imported by nobody, covered by no test, and not a way in.
+        "zombie": record.zombie,
         "trend": record.trend,
         "risingHotspot": record.is_rising_hotspot,
         "isHub": record.is_hub,
@@ -1255,6 +1977,13 @@ def _build_index(
             flags |= FLAG_CLONE
         if record.is_hidden_coupling:
             flags |= FLAG_HIDDEN_COUPLING
+        flags2 = 0
+        if record.zombie:
+            flags2 |= FLAG2_ZOMBIE
+        if record.revert_ratio >= REVERT_HEAVY_RATIO and record.commits >= REVERT_HEAVY_MIN_COMMITS:
+            flags2 |= FLAG2_REVERT_HEAVY
+        if len(record.floors) == 1 and record.logical_loc > 0:
+            flags2 |= FLAG2_SOLE_FLOOR
         rows.append(
             [
                 index,
@@ -1278,6 +2007,22 @@ def _build_index(
                 record.trend,
                 record.debt_markers if is_code_file(record) else 0,
                 record.import_depth,
+                # Documentation, the shape of ownership and the size of the
+                # circle that can change this file.
+                round(record.doc_ratio, 4),
+                round(record.ownership_share, 3),
+                round(record.ownership_gini, 4),
+                record.bus_factor,
+                record.commits,
+                record.churn,
+                record.revert_ratio,
+                record.file_instability,
+                record.cycle_size,
+                1 if record.zombie else 0,
+                # The file's own top-level floor names, interned as one string:
+                # a symbol query reads one cell rather than a second index.
+                strings.add("|".join(fl.name for fl in record.floors[:INDEX_FLOOR_LIMIT] if fl.name)),
+                flags2,
             ]
         )
     rows.sort(key=lambda row: row[0])
@@ -1548,7 +2293,7 @@ def emit_city(
     # removed; the data stays, surfaced instead as a named, clickable list
     # ("Changes together with") in a building's detail report
     # (viewer/js/detail.js), where a specific pair can actually be read.
-    MAX_BRIDGES = 2000
+    measured_caps: list[dict] = []
     if analysis.flags.coupling and analysis.git is not None:
         pairs = sorted(analysis.git.coupling.items(), key=lambda kv: -kv[1])
         bridges = []
@@ -1560,13 +2305,26 @@ def emit_city(
             bridges.append([id_a, id_b, count])
             if len(bridges) >= MAX_BRIDGES:
                 break
+        # The cap ranks by shared commits, so what it keeps is the strongest
+        # pairs and what it drops is the weakest -- but only pairs that are
+        # *in* the count: the loop above stops the moment the list is full, so
+        # the tail is counted here rather than inside it.
+        eligible = sum(1 for path_a, path_b in analysis.git.coupling
+                       if path_a in building_index and path_b in building_index)
+        if eligible > len(bridges):
+            measured_caps.append(_cap(
+                "bridges", "Files that change together", len(bridges), eligible - len(bridges),
+                f"Co-change pairs are ranked by the commits two files shared and cut to the "
+                f"strongest {MAX_BRIDGES:,}. The tail is measured, not written: a building "
+                "absent from a pair list is not a building that never changes with anything. "
+                "Pairs whose other end was walked out of the city are not counted here at all.",
+            ))
         bytes_written += _write(os.path.join(out_dir, "bridges.json"), _json(bridges))
 
     # ---- import edges ----
     #
     # Drawn only for the selected building (viewer/js/parts/structure.js), so
     # the whole list is shipped once and never rendered at once.
-    MAX_IMPORT_EDGES = 300_000
     if analysis.flags.imports:
         violating = {(f.rel, t) for f in analysis.files for t in f.import_violations}
         edges = []
@@ -1580,7 +2338,24 @@ def emit_city(
                     continue
                 edges.append([src, dst, 1 if (record.rel, target) in violating else 0])
         edges.sort()
-        bytes_written += _write(os.path.join(out_dir, "imports.json"), _json(edges[:MAX_IMPORT_EDGES]))
+        kept_edges = edges[:MAX_IMPORT_EDGES]
+        # This cap is NOT ranked: `edges.sort()` is what the file is written in,
+        # and it orders by source building id, which is district layout order
+        # and then path. So the cut keeps whole districts' import traffic and
+        # discards the rest -- the first folders in the city, not the busiest
+        # files in it. That is worth saying out loud, because a reader who
+        # assumes the kept edges are the important ones will misread a missing
+        # line as an unresolved import.
+        if len(edges) > len(kept_edges):
+            measured_caps.append(_cap(
+                "imports", "Import edges between buildings", len(kept_edges), len(edges) - len(kept_edges),
+                f"Import edges are sorted by source building id -- district order, then path -- "
+                f"and then cut to {MAX_IMPORT_EDGES:,}, so the cap keeps the alphabetically-first "
+                "sources rather than the most important edges: a file late in the city order can "
+                "lose its imports entirely. The list is deduplicated and complete per source up "
+                "to the cut; beyond the cut, nothing is written.",
+            ))
+        bytes_written += _write(os.path.join(out_dir, "imports.json"), _json(kept_edges))
 
     # ---- whole-repo facet index ----
     ext_strings = StringTable()
@@ -1634,7 +2409,12 @@ def emit_city(
         bytes_written += _write(os.path.join(out_dir, path), data)
 
     # ---- rebuild manifest with the complete string table ----
-    manifest = build_manifest(analysis, layout, strings, options, crypto_meta)
+    #
+    # `measured_caps` is passed only here: the two caps the emitter can measure
+    # are the two it applies while writing, and the manifest that records them
+    # is built after those writes. The first, discarded call above runs with
+    # none, so the geometry it produces is unaffected by the disclosure.
+    manifest = build_manifest(analysis, layout, strings, options, crypto_meta, measured_caps)
     manifest["stringTable"] = {
         "count": len(strings),
         "bytes": len(strings_plain),

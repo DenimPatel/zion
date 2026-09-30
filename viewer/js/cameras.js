@@ -42,6 +42,11 @@ export class FlyCamera {
 
     this.keys = new Set();
     this.velocity = new THREE.Vector3();
+    // Reused every frame rather than allocated: this runs at frame rate for
+    // as long as the reader is flying, and nothing outside holds a reference.
+    this._forward = new THREE.Vector3();
+    this._right = new THREE.Vector3();
+    this._wish = new THREE.Vector3();
 
     this._onKeyDown = (event) => {
       if (event.repeat) return;
@@ -141,19 +146,10 @@ export class FlyCamera {
 
   update(dt) {
     if (!this.enabled) return;
-    const THREE = this.THREE;
-    const forward = new THREE.Vector3(
-      -Math.sin(this.yaw),
-      0,
-      -Math.cos(this.yaw)
-    );
-    const right = new THREE.Vector3(
-      Math.cos(this.yaw),
-      0,
-      -Math.sin(this.yaw)
-    );
+    const forward = this._forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    const right = this._right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
-    const wish = new THREE.Vector3();
+    const wish = this._wish.set(0, 0, 0);
     if (this.keys.has('KeyW')) wish.add(forward);
     if (this.keys.has('KeyS')) wish.sub(forward);
     if (this.keys.has('KeyD')) wish.add(right);
@@ -416,6 +412,9 @@ export class TopCamera {
     this.fov = 28;
     this.skyline = skyline;
     this.target = new THREE.Vector3();
+    // The plan pose is the same every frame, so it is built once and copied.
+    this._posePosition = new THREE.Vector3();
+    this._poseQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0, 'YXZ'));
     this.keys = new Set();
     this.setBounds(bounds);
     this.height = this.maxHeight * 0.6;
@@ -480,12 +479,13 @@ export class TopCamera {
     this._clamp();
   }
 
-  /** The pose `adopt` settles on, for an animated hand-over. */
+  /**
+   * The pose `adopt` settles on, for an animated hand-over. The two objects
+   * are this camera's own, reused: every caller (`main.js` on P, and `apply`)
+   * copies or reads them immediately, and a plan pose never changes shape.
+   */
   pose() {
-    const THREE = this.THREE;
-    const position = new THREE.Vector3(this.target.x, this.height, this.target.z);
-    const quaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0, 'YXZ'));
-    return { position, quaternion };
+    return { position: this._posePosition.set(this.target.x, this.height, this.target.z), quaternion: this._poseQuaternion };
   }
 
   /** Hand the vantage back to the fly camera, looking (almost) straight down. */

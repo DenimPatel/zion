@@ -38,13 +38,39 @@ export const FLAG_BITS = {
   bugprone: 1 << 23,
   debt: 1 << 24,
   codes: 1 << 25,
-  codeviolation: 1 << 25,
   defect: 1 << 26,
   rising: 1 << 27, // a hotspot that is getting busier
   hub: 1 << 28,
   clone: 1 << 29,
   hiddencoupling: 1 << 30,
 };
+
+/**
+ * BIT_MAP_VERSION 1 -- the second bitmask, `index.json`'s `flags2` column.
+ *
+ * `FLAG_BITS` is exhausted: the sign bit (index 31) is not usable in JS, so
+ * this map mirrors `analyzer/emit.py`'s `FLAG2_*` constants, which start again
+ * at bit 0. The emitter is authoritative: a bit it adds is legal here before
+ * this map has caught up, so nothing below asserts the two agree -- a word
+ * missing here simply matches nothing, as an unknown `is:` word always has.
+ * If the two ever disagree, the Python name wins.
+ */
+export const FLAG_BITS2 = {
+  zombie: 1 << 0, // FLAG2_ZOMBIE: old, unimported, untested, not a way in
+  revertheavy: 1 << 1, // FLAG2_REVERT_HEAVY: a quarter of its commits taken back
+  solefloor: 1 << 2, // FLAG2_SOLE_FLOOR: the whole file is one top-level definition
+};
+
+// docs/FEATURE_IMPROVEMENTS.md (Z-082) names this map FLAG2_BITS.
+export const FLAG2_BITS = FLAG_BITS2;
+
+/**
+ * An accepted spelling, not a second bit. `codeviolation` reads the way the
+ * legend's own wording does and means exactly what `codes` means, so it is
+ * resolved before the bit is looked up -- kept out of `FLAG_BITS` so a mirror
+ * test that counts `1 << N` occurrences counts bits, not aliases.
+ */
+export const FLAG_ALIASES = { codeviolation: 'codes' };
 
 // `is:` words that read a numeric column rather than a flag bit.
 const DERIVED = {
@@ -53,13 +79,113 @@ const DERIVED = {
   warming: { column: 'trend', test: (v) => v > 0 },
   cooling: { column: 'trend', test: (v) => v < 0 },
   deep: { column: 'depth', test: (v) => v >= 5 },
+  zombie: { column: 'zombie', test: (v) => v > 0 },
 };
 
 // Numeric comparisons: `loc>500`, `cx>=15`, `fanin>10`. The key is the query
-// word, the value the index.json column it reads.
+// word, the value the index.json column it reads. A column an older index.json
+// does not carry reads as "no value": the clause is false for every row, so
+// the query returns an empty result instead of throwing.
 const NUMERIC = {
   loc: 'loc', age: 'age', heat: 'heat', cx: 'cx', complexity: 'cx', fanin: 'fanin', fanout: 'fanout', delta: 'delta',
   impact: 'impact', fixes: 'fixes', trend: 'trend', debt: 'debt', todo: 'debt', depth: 'depth',
+  // The headline numbers that were columns on the building record and in the
+  // inspector long before they were queryable.
+  doc: 'doc', docratio: 'doc', own: 'own', ownership: 'own', gini: 'gini',
+  bus: 'bus', busfactor: 'bus', commits: 'commits', churn: 'churn', revert: 'revert',
+  instab: 'instab', instability: 'instab', cyc: 'cyc', cyclesize: 'cyc',
+};
+
+/**
+ * Every query word this module understands, one line each, keyed by the token
+ * a reader types. `#filter-help` is generated from this (Z-129): the hand-written
+ * list has already drifted, and a word with no line here is a word nothing
+ * documents.
+ */
+export const HELP = {
+  ext: 'file extension, e.g. ext:py',
+  lang: 'language name, e.g. lang:python',
+  name: 'exact file name, e.g. name:README.md',
+  path: 'path prefix; a trailing ** is a wildcard, e.g. path:analyzer/**',
+  archetype: 'building form, e.g. archetype:tower',
+  owner: 'main author by name, a substring of the name, e.g. owner:ada',
+  author: 'the same as owner:',
+  district: 'folder, by path, including its sub-folders, e.g. district:analyzer',
+  folder: 'the same as district:',
+  zone: 'how far a folder is off the main sequence: zone:pain, zone:useless',
+  imports: 'files that import this path, e.g. imports:analyzer/health.py',
+  importedby: 'files that this path imports, e.g. importedby:zion.py',
+  'testfloors~': 'a top-level definition in the file, e.g. testfloors~:parse_query',
+  symbol: 'the same as testfloors~:, the shorter spelling',
+  loc: 'logical lines: loc>500',
+  age: 'days since the file was created: age<30',
+  heat: 'recency-weighted activity score, 0-1: heat>0.8',
+  cx: 'cyclomatic complexity of the busiest definition: cx>=15',
+  complexity: 'the same as cx',
+  fanin: 'files that import this one: fanin>10',
+  fanout: 'files this one imports: fanout>5',
+  delta: 'logical lines changed since the last build: delta>50',
+  impact: 'transitive importers, the blast radius: impact>0',
+  fixes: 'commits whose subject says this was a fix: fixes>3',
+  trend: 'activity this quarter against the one before: trend>0',
+  debt: 'debt markers (TODO/FIXME/HACK/XXX) counted in comments: todo>2',
+  todo: 'the same as debt',
+  depth: 'longest import chain the file sits on: depth>=5',
+  doc: 'share of the file that is comment or docstring, 0-1: doc<0.2',
+  docratio: 'the same as doc',
+  own: 'share of the commits by the main author, 0-1: own>0.9',
+  ownership: 'the same as own',
+  gini: 'how unevenly the authorship is spread, 0-1: gini>0.6',
+  bus: 'bus factor: how many people wrote half the file: bus<2',
+  busfactor: 'the same as bus',
+  commits: 'commits touching the file: commits>100',
+  churn: 'lines added and removed: churn>5000',
+  revert: 'share of its commits that took the change back, 0-1: revert>0.25',
+  instab: 'share of imports that point out of the module, 0-1: instab>0.7',
+  instability: 'the same as instab',
+  cyc: 'size of the import cycle the file is in: cyc>3',
+  cyclesize: 'the same as cyc',
+  'is:test': 'a test file (tests, specs, fixtures)',
+  'is:doc': 'documentation: a README, a markdown file',
+  'is:binary': 'a binary artefact, with no source to read',
+  'is:ruin': 'excluded by .gitignore, or unreadable',
+  'is:data': 'a data file, sized by rows rather than lines',
+  'is:hot': 'in the top 10% of recent change',
+  'is:new': 'first committed inside the newest activity window',
+  'is:downtown': 'one of the most central 5% of files',
+  'is:soletenant': 'one author wrote 90% or more of it',
+  'is:hotspot': 'in the top 5% by commit frequency times size',
+  'is:oversized': 'in the top 5% by lines, and 400+ of them',
+  'is:orphan': 'nothing imports it, and it has not changed in six months',
+  'is:cycle': 'in an import cycle',
+  'is:knowledge': 'the main author has not committed in six months',
+  'is:violation': 'has an import that breaks the layering',
+  'is:untested': 'risky, and no test is linked to it',
+  'is:untestedrisk': 'untested, and risky enough that it matters',
+  'is:drift': 'CODEOWNERS names someone who did not write it',
+  'is:added': 'new since the last build',
+  'is:grown': 'larger than at the last build',
+  'is:shrunk': 'smaller than at the last build',
+  'is:braced': 'one definition with 15+ decision points',
+  'is:unowned': 'CODEOWNERS names nobody',
+  'is:bugprone': 'fix commits out of proportion to its size',
+  'is:debt': 'a file with at least one debt marker',
+  'is:todo': 'the same as is:debt',
+  'is:codes': 'breaks a limit in the layering rules (.zion/rules.json)',
+  'is:codeviolation': 'the same as is:codes -- an accepted spelling, not a second bit',
+  'is:defect': 'its fix commits match the repository\'s own defect pattern',
+  'is:rising': 'a hotspot that is getting busier',
+  'is:hub': 'top decile for both imports in and imports out',
+  'is:clone': 'shares a copied block of code with another file',
+  'is:hiddencoupling': 'changes in the same commits as a file it does not import',
+  'is:warming': 'more active this quarter than the one before',
+  'is:cooling': 'less active this quarter than the one before',
+  'is:deep': 'five or more import hops from the entry points',
+  'is:zombie': 'old, reached by nothing, and untested',
+  'is:revertheavy': 'a quarter of this file\'s commits took the change back',
+  'is:solefloor': 'the whole file is one top-level function, class, heading or cell',
+  OR: 'OR joins alternatives; every other term is ANDed',
+  '-': 'a leading - negates the term before it',
 };
 
 /** Column-index lookup built once from the manifest's declared column order. */
@@ -80,6 +206,18 @@ function splitTerms(text) {
     terms.push(match[1] !== undefined ? match[1] : match[2]);
   }
   return terms;
+}
+
+/**
+ * The bit a word means and the column it lives in, or null. Aliases resolve
+ * first, and the second bitmask is read only from its own column, so a word
+ * added to one map can never shadow a bit in the other.
+ */
+function flagBit(word) {
+  const name = FLAG_ALIASES[word] !== undefined ? FLAG_ALIASES[word] : word;
+  if (FLAG_BITS[name] !== undefined) return { bit: FLAG_BITS[name], column: 'flags' };
+  if (FLAG_BITS2[name] !== undefined) return { bit: FLAG_BITS2[name], column: 'flags2' };
+  return null;
 }
 
 /**
@@ -124,9 +262,12 @@ function compileTerm(term, context) {
       const idx = context.col[column];
       predicate = (row) => idx !== undefined && test(Number(row[idx]) || 0);
     } else if (key === 'is') {
-      const bit = FLAG_BITS[value];
-      const flagsIdx = context.col.flags;
-      predicate = (row) => bit !== undefined && flagsIdx !== undefined && (row[flagsIdx] & bit) !== 0;
+      const found = flagBit(value);
+      predicate = (row) => {
+        if (!found) return false;
+        const idx = context.col[found.column];
+        return idx !== undefined && (row[idx] & found.bit) !== 0;
+      };
     } else if (key === 'ext') {
       const idx = context.col.ext;
       const needle = value.startsWith('.') ? value : `.${value}`;
@@ -147,6 +288,11 @@ function compileTerm(term, context) {
     } else if (key === 'archetype') {
       const idx = context.col.archetype;
       predicate = (row) => idx !== undefined && String(row[idx]).toLowerCase() === value;
+    } else if (key === 'testfloors~' || key === 'symbol') {
+      // The file's top-level definitions, one interned "|"-joined string per
+      // row (Z-085), so a substring is the only honest match against a list.
+      const idx = context.col.testfloors;
+      predicate = (row) => idx !== undefined && context.resolveString(row[idx]).toLowerCase().includes(value);
     } else if (key === 'owner' || key === 'author') {
       // The main author, by name; a substring so `owner:ada` finds "Ada Lovelace".
       const idx = context.col.owner;
@@ -173,11 +319,13 @@ function compileTerm(term, context) {
   } else if (body) {
     // A bare word matches the test/doc/binary/etc. shorthand, or falls back to
     // a case-insensitive substring match on the (resolved) file name.
-    const bit = FLAG_BITS[body.toLowerCase()];
-    const flagsIdx = context.col.flags;
+    const found = flagBit(body.toLowerCase());
     const nameIdx = context.col.name;
     predicate = (row) => {
-      if (bit !== undefined && flagsIdx !== undefined && (row[flagsIdx] & bit) !== 0) return true;
+      if (found) {
+        const idx = context.col[found.column];
+        if (idx !== undefined && (row[idx] & found.bit) !== 0) return true;
+      }
       if (nameIdx === undefined) return false;
       return context.resolveString(row[nameIdx]).toLowerCase().includes(body.toLowerCase());
     };

@@ -43,6 +43,23 @@
  *                          small overhang, Y in [0, 1]; scaled per building.
  *   debtTagGeometry        one yellow tag hung on the facade: one TODO/FIXME
  *                          marker. Metres, facing +Z, at the origin.
+ *
+ * Ground treatments and the debt scale (this wave):
+ *
+ *   debtHazeGeometry       a low cone of stacked rings on the plot: how much
+ *                          debt a file carries, continuously rather than as
+ *                          the one-or-more test the potholes use. X/Z in
+ *                          [-0.5, 0.5], Y in [0, 1]; the caller scales it by
+ *                          the marker count.
+ *   debtPinGeometry        a marker pin at one TODO's own source line, for the
+ *                          selected building. Metres, at the origin.
+ *   kerbSegmentGeometry    a metre of kerb, so a district's edge can be drawn
+ *                          as many short pieces at a real thickness instead of
+ *                          one frame stretched by a long rect. X in [-0.5, 0.5]
+ *                          and stretched to the piece's length, Y and Z in
+ *                          metres.
+ *   hazardKerbGeometry     the same kerb with the diagonal hatching a zone of
+ *                          pain gets painted on the ground.
  */
 
 import {
@@ -263,4 +280,89 @@ export function debtTagGeometry(THREE) {
     paint(THREE, box(THREE, { w: 0.42, d: 0.035, y0: 0.38, y1: 0.44, part: PART_FIXED }), INK),
     paint(THREE, box(THREE, { w: 0.32, d: 0.035, y0: 0.22, y1: 0.27, part: PART_FIXED }), INK),
   ]);
+}
+
+/**
+ * The debt a file has accumulated, as haze rather than as a count.
+ *
+ * One marker and forty are the same building to a `debt > 0` test, and forty
+ * TODOs in one file is a different building from one. Four stacked rings,
+ * each smaller and taller than the last, read as a plume whose spread and
+ * height the caller scales by the marker count -- so the honest quantity is on
+ * the ground instead of only in a report. Unit X/Z in [-0.5, 0.5], Y in [0, 1].
+ */
+export function debtHazeGeometry(THREE) {
+  const parts = [];
+  const rings = 4;
+  for (let i = 0; i < rings; i += 1) {
+    const t = i / rings;
+    const radius = 0.5 - t * 0.16;
+    parts.push(paint(
+      THREE,
+      cylinder(THREE, {
+        rTop: radius,
+        rBottom: radius,
+        y0: 0.06 + t * 0.16,
+        y1: 0.42 + t * 0.19,
+        segments: 12,
+        part: PART_FIXED,
+      }),
+      [0.92 - t * 0.35, 0.84 - t * 0.42, 0.42 - t * 0.3]
+    ));
+  }
+  return mergeColouredParts(THREE, parts);
+}
+
+/**
+ * A pin at one marker's own source line: a spike, a numbered cap and a small
+ * card facing the street, so a TODO has a place rather than a number. Metres,
+ * at the origin, the caller placing it along the footprint it belongs to.
+ */
+export function debtPinGeometry(THREE) {
+  const YELLOW = [1.0, 0.83, 0.2];
+  const INK = [0.16, 0.15, 0.12];
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 0.34, d: 0.34, y0: 0, y1: 0.06, part: PART_FIXED }), INK),
+    paint(THREE, cylinder(THREE, { rTop: 0.03, rBottom: 0.045, y0: 0.06, y1: 1.05, segments: 6, part: PART_FIXED }), INK),
+    paint(THREE, cylinder(THREE, { rTop: 0.1, rBottom: 0.1, y0: 1.0, y1: 1.08, segments: 10, part: PART_FIXED }), YELLOW),
+    paint(THREE, box(THREE, { w: 0.46, d: 0.04, y0: 0.5, y1: 0.86, z: 0.04, part: PART_FIXED }), YELLOW),
+    paint(THREE, box(THREE, { w: 0.3, d: 0.05, y0: 0.7, y1: 0.75, z: 0.05, part: PART_FIXED }), INK),
+    paint(THREE, box(THREE, { w: 0.22, d: 0.05, y0: 0.58, y1: 0.63, z: 0.05, part: PART_FIXED }), INK),
+  ]);
+}
+
+/**
+ * A metre of kerb: unit X in [-0.5, 0.5] so the caller stretches it lengthwise
+ * while the height and thickness stay real, which is the whole reason a
+ * district edge is drawn as many short pieces rather than as one frame scaled
+ * by a rect that can be five to one.
+ */
+export function kerbSegmentGeometry(THREE) {
+  const STONE = [0.62, 0.63, 0.66];
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 1, d: 0.44, y0: 0, y1: 0.16, part: PART_FIXED }), STONE),
+    paint(THREE, box(THREE, { w: 0.995, d: 0.3, y0: 0.16, y1: 0.2, part: PART_FIXED }), [0.78, 0.79, 0.82]),
+  ]);
+}
+
+/**
+ * The same kerb with the diagonal hatching a zone of pain is painted on: a
+ * stable, concrete folder that everything leans on and nothing in it bends.
+ * Unit X in [-0.5, 0.5], Y and Z in metres.
+ */
+export function hazardKerbGeometry(THREE) {
+  const PAINT = [0.98, 0.94, 0.9];
+  const parts = [
+    paint(THREE, box(THREE, { w: 1, d: 0.5, y0: 0, y1: 0.2, part: PART_FIXED }), [0.86, 0.16, 0.24]),
+  ];
+  // Four slashes across the unit length, so a stretched piece repeats rather
+  // than smearing one long stripe.
+  for (let i = 0; i < 4; i += 1) {
+    parts.push(paint(
+      THREE,
+      strut(THREE, [-0.42 + i * 0.21, 0.2, -0.24], [-0.21 + i * 0.21, 0.2, 0.24], 0.13),
+      PAINT
+    ));
+  }
+  return mergeColouredParts(THREE, parts);
 }

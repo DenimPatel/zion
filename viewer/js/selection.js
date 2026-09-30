@@ -22,7 +22,13 @@
  *                    code with it (analyzer/clones.py).
  *   district-links   for a district: arcs to the folders it imports and is
  *                    imported by, and teal arcs to the folders it changes with,
- *                    each as thick as the relationship is strong.
+ *                    each as thick as the relationship is strong. A region
+ *                    draws the same arcs from its plinth, over the union of
+ *                    its member districts' links.
+ *
+ * Every type has its own draw budget (`LINK_BUDGET`) and `linkSummary()`
+ * reports what was drawn against what existed, so a cap never shows up as a
+ * relationship that is silently missing.
  *
  * The overlay is its own scene group, not part of `CityMesh`, so a streaming
  * rebuild does not drop it; it is at most a handful of draw calls and only
@@ -40,7 +46,37 @@ export const LINK_COLOURS = {
   clone: 0x2fd4e0,
 };
 
-const MAX_LINES = 80;
+/** A packed 0xRRGGBB as a CSS colour, for the 2D canvas and the on-screen key. */
+function cssColour(hex) {
+  return `#${hex.toString(16).padStart(6, '0')}`;
+}
+
+/** The same colours as CSS, keyed by the same ids. */
+export const LINK_CSS = {
+  out: cssColour(LINK_COLOURS.out),
+  in: cssColour(LINK_COLOURS.in),
+  violation: cssColour(LINK_COLOURS.violation),
+  cochange: cssColour(LINK_COLOURS.cochange),
+  hidden: cssColour(LINK_COLOURS.hidden),
+  clone: cssColour(LINK_COLOURS.clone),
+};
+
+/**
+ * How many lines of each relationship a selection may draw, per type rather
+ * than one cap shared by all of them: a file with 80 importers used to spend
+ * the whole budget before the clone arcs were reached, and lost them silently.
+ * `linkSummary()` reports what was drawn and what was not, so the cap is
+ * visible instead of merely felt.
+ */
+export const LINK_BUDGET = {
+  out: 48,
+  in: 48,
+  violation: 24,
+  cochange: 32,
+  hidden: 24,
+  clone: 24,
+};
+
 const MAX_RINGS = 60;
 const MAX_FLOOD = 160;
 // Ground marks sit this far above the district plate (itself 3 cm above the
@@ -50,6 +86,45 @@ const GROUND_LIFT = 0.3;
 // Flood colours by hop: 1 (imports it directly) is the deepest.
 export const IMPACT_COLOURS = [0x7b3fe4, 0x9a6cf0, 0xb89af5, 0xd6c6fa];
 export const IMPACT_HOPS = IMPACT_COLOURS.length;
+export const IMPACT_CSS = IMPACT_COLOURS.map(cssColour);
+
+/** The largest weight in a list, without spreading a long array into Math.max. */
+function heaviest(entries, of) {
+  let best = 1;
+  for (const entry of entries) {
+    const value = of(entry);
+    if (value > best) best = value;
+  }
+  return best;
+}
+
+/** One row of `linkSummary()`: what a relationship type had, and what it drew. */
+function linkRow(id, total, drawn, extra) {
+  return {
+    id,
+    colour: LINK_CSS[id],
+    total,
+    drawn,
+    cap: LINK_BUDGET[id] !== undefined ? LINK_BUDGET[id] : 0,
+    more: Math.max(0, total - drawn),
+    truncated: drawn < total,
+    ...extra,
+  };
+}
+
+/**
+ * What the current selection is connected to, as plain data for the key: one
+ * row per relationship type, with the colour it was drawn in, how many it had,
+ * how many were drawn, and whether the cap bit -- plus the blast radius the
+ * record itself reports, which is exact and is never the same number as the
+ * flood map, because the flood is drawn to `IMPACT_HOPS` hops and `MAX_FLOOD`
+ * discs. `null` when nothing is selected.
+ */
+let lastSummary = null;
+
+export function linkSummary() {
+  return lastSummary;
+}
 
 /**
  * Every file that transitively imports `id`, with its hop count, nearest
@@ -137,6 +212,13 @@ export class SelectionOverlay {
       if (child.material) child.material.dispose();
     }
     this.summary = null;
+    lastSummary = null;
+  }
+
+  /** Keep the legacy `summary` property and the key's data in step. */
+  _commit(summary) {
+    this.summary = summary;
+    lastSummary = summary;
   }
 
   setLayerVisible(name, visible) {
@@ -184,29 +266,37 @@ export class SelectionOverlay {
     const radius = Math.max(0.25, Math.min(1.1, Math.max(from.width || 4, from.depth || 4) * 0.035));
     const start = { x: from.x, y: from.y + Math.max(2, (building.height || 4) * 0.5), z: from.z };
     const groups = { out: [], in: [], violation: [] };
-    let drawn = 0;
+    const drawn = { out: 0, in: 0, violation: 0 };
     const add = (kind, id) => {
-      if (drawn >= MAX_LINES) return;
+      if (drawn[kind] >= LINK_BUDGET[kind]) return;
       const to = positionOf(id);
       if (!to || (Math.abs(to.x - from.x) < 0.01 && Math.abs(to.z - from.z) < 0.01)) return;
       const end = { x: to.x, y: to.y + (to.approximate ? 0.5 : Math.max(1, (to.height || 4) * 0.5)), z: to.z };
       const [a, b] = kind === 'in' ? [end, start] : [start, end];
       groups[kind].push(arc(THREE, a, b, radius));
       groups[kind].push(landing(THREE, kind === 'in' ? a : b, radius));
-      drawn++;
+      drawn[kind]++;
     };
+    const violatingOut = outgoing.filter(([, v]) => v).length;
+    const violatingIn = incoming.filter(([, v]) => v).length;
     for (const [id, violates] of outgoing) add(violates ? 'violation' : 'out', id);
     for (const [id, violates] of incoming) add(violates ? 'violation' : 'in', id);
     this._mesh('import-lines-out', groups.out, LINK_COLOURS.out);
     this._mesh('import-lines-in', groups.in, LINK_COLOURS.in);
     this._mesh('import-lines-violation', groups.violation, LINK_COLOURS.violation);
 
+    // Co-change strength: a partner that changes with this file in forty
+    // commits is a different fact from one that did so once, so the ring is
+    // graded from a hairline up to the width a lone ring used to have.
     const rings = [];
-    for (const [id] of partners.slice(0, MAX_RINGS)) {
+    const busiest = heaviest(partners, (pair) => Number(pair[1]) || 0);
+    for (const [id, shared] of partners.slice(0, MAX_RINGS)) {
       const at = positionOf(id);
       if (!at || at.approximate) continue;
       const outer = Math.max(at.width || 4, at.depth || 4) * 0.72 + 1.2;
-      const geometry = new THREE.RingGeometry(outer - Math.max(0.35, outer * 0.12), outer, 32);
+      const grade = Math.sqrt((Number(shared) || 0) / busiest);
+      const width = outer * (0.05 + 0.07 * grade);
+      const geometry = new THREE.RingGeometry(outer - width, outer, 32);
       geometry.rotateX(-Math.PI / 2);
       geometry.translate(at.x, at.y + GROUND_LIFT + 0.04, at.z);
       rings.push(tag(geometry, PART_FIXED, 0, 1));
@@ -238,25 +328,111 @@ export class SelectionOverlay {
       return { x: to.x, y: to.y + (to.approximate ? 0.5 : Math.max(1, (to.height || 4) * 0.5)), z: to.z };
     };
     const hiddenParts = [];
-    for (const [id] of hidden.slice(0, MAX_LINES)) {
+    let hiddenDrawn = 0;
+    for (const [id] of hidden.slice(0, LINK_BUDGET.hidden)) {
       const end = endOf(id);
       if (!end) continue;
       hiddenParts.push(...dashedArc(THREE, start, end, radius * 0.9));
       hiddenParts.push(landing(THREE, end, radius));
+      hiddenDrawn++;
     }
     this._mesh('hidden-arcs', hiddenParts, LINK_COLOURS.hidden);
+    // Clone arcs are graded by the share of the smaller file that is copied:
+    // a near-identical twin flies a full-thickness arc, a 10% echo a hairline.
     const cloneParts = [];
-    for (const [id] of clones.slice(0, MAX_LINES)) {
+    let clonesDrawn = 0;
+    for (const [id, ratio] of clones.slice(0, LINK_BUDGET.clone)) {
       const end = endOf(id);
       if (!end) continue;
-      cloneParts.push(arc(THREE, start, end, radius * 1.2, 0.45));
-      cloneParts.push(landing(THREE, end, radius * 1.3));
+      const share = Math.max(0, Math.min(1, Number(ratio) || 0));
+      cloneParts.push(arc(THREE, start, end, radius * (0.45 + 0.75 * share), 0.3 + 0.15 * share));
+      cloneParts.push(landing(THREE, end, radius * (0.8 + 0.5 * share)));
+      clonesDrawn++;
     }
     this._mesh('clone-links', cloneParts, LINK_COLOURS.clone);
-    this.summary = {
-      kind: 'building', outgoing: outgoing.length, incoming: incoming.length, partners: partners.length, drawn,
-      impact: impact.length, flooded, hidden: hidden.length, clones: clones.length,
+    this._commit({
+      kind: 'building',
+      // The record's own count, exact and to every hop: the flood map below
+      // shows a capped window onto it, never the whole thing.
+      impact: building.impact || 0,
+      impactHops: IMPACT_HOPS,
+      districts: 0,
+      types: [
+        linkRow('out', outgoing.length - violatingOut, drawn.out),
+        linkRow('in', incoming.length - violatingIn, drawn.in),
+        linkRow('violation', violatingOut + violatingIn, drawn.violation),
+        linkRow('cochange', partners.length, rings.length, { cap: MAX_RINGS }),
+        {
+          id: 'impact',
+          colour: IMPACT_CSS[0],
+          total: impact.length,
+          drawn: flooded,
+          cap: MAX_FLOOD,
+          more: Math.max(0, impact.length - flooded),
+          truncated: flooded < impact.length,
+          hops: IMPACT_HOPS,
+        },
+        linkRow('hidden', hidden.length, hiddenDrawn),
+        linkRow('clone', clones.length, clonesDrawn),
+      ],
+      // The pre-existing flat summary, unchanged: the self-test reads
+      // `impact` and `flooded` off it.
+      outgoing: outgoing.length,
+      incoming: incoming.length,
+      partners: partners.length,
+      flooded,
+      hidden: hidden.length,
+      clones: clones.length,
+    });
+  }
+
+  /**
+   * The arcs between two folders, whichever is the source: one district, or a
+   * region's plinth to the districts outside it. Same geometry, same weights,
+   * one budget per type.
+   */
+  _folderArcs(links, from, centreOf) {
+    const THREE = this.THREE;
+    const strongest = heaviest(links, (l) => l.weight || 1);
+    const groups = { out: [], in: [], violation: [], cochange: [] };
+    const drawn = { out: 0, in: 0, violation: 0, cochange: 0 };
+    for (const link of links) {
+      const kind = link.violates ? 'violation' : link.kind;
+      if (drawn[kind] >= LINK_BUDGET[kind]) continue;
+      const to = centreOf(link.district);
+      if (!to) continue;
+      // Thickness says how strong the relationship is, within a band that
+      // stays a line rather than a pipe at any city size.
+      const radius = 0.35 + 1.5 * Math.sqrt((link.weight || 1) / strongest);
+      const [a, b] = link.kind === 'in' ? [to, from] : [from, to];
+      // Co-change arcs fly higher, so they separate from the import arcs
+      // between the same two folders.
+      groups[kind].push(arc(THREE, a, b, radius, link.kind === 'cochange' ? 0.34 : 0.2));
+      groups[kind].push(landing(THREE, link.kind === 'in' ? a : b, radius));
+      drawn[kind]++;
+    }
+    const counts = { out: 0, in: 0, violation: 0, cochange: 0 };
+    for (const link of links) counts[link.violates ? 'violation' : link.kind]++;
+    return {
+      groups,
+      types: [
+        linkRow('out', counts.out, drawn.out),
+        linkRow('in', counts.in, drawn.in),
+        linkRow('violation', counts.violation, drawn.violation),
+        linkRow('cochange', counts.cochange, drawn.cochange),
+      ],
     };
+  }
+
+  _drawFolderLinks(links, from, centreOf) {
+    const { groups, types } = this._folderArcs(links, from, centreOf);
+    // Named for the legend's "Folder links" switch whichever of the two
+    // sources is selected, so the City Guide switch still finds them.
+    this._mesh('district-links-out', groups.out, LINK_COLOURS.out);
+    this._mesh('district-links-in', groups.in, LINK_COLOURS.in);
+    this._mesh('district-links-violation', groups.violation, LINK_COLOURS.violation);
+    this._mesh('district-links-cochange', groups.cochange, LINK_COLOURS.cochange, 0.6);
+    return types;
   }
 
   /**
@@ -266,29 +442,65 @@ export class SelectionOverlay {
    */
   showDistrict(district, { links = [], centreOf }) {
     this.clear();
-    const THREE = this.THREE;
     const from = centreOf(district);
     if (!from) return;
-    const heaviest = Math.max(1, ...links.map((l) => l.weight || 1));
-    const groups = { out: [], in: [], violation: [], cochange: [] };
-    for (const link of links.slice(0, MAX_LINES)) {
-      const to = centreOf(link.district);
-      if (!to) continue;
-      // Thickness says how strong the relationship is, within a band that
-      // stays a line rather than a pipe at any city size.
-      const radius = 0.35 + 1.5 * Math.sqrt((link.weight || 1) / heaviest);
-      const kind = link.violates ? 'violation' : link.kind;
-      const [a, b] = link.kind === 'in' ? [to, from] : [from, to];
-      // Co-change arcs fly higher, so they separate from the import arcs
-      // between the same two folders.
-      groups[kind].push(arc(THREE, a, b, radius, link.kind === 'cochange' ? 0.34 : 0.2));
-      groups[kind].push(landing(THREE, link.kind === 'in' ? a : b, radius));
+    const types = this._drawFolderLinks(links, from, centreOf);
+    this._commit({ kind: 'district', impact: 0, impactHops: IMPACT_HOPS, districts: 1, types, links: links.length });
+  }
+
+  /**
+   * A region's relationships: the union of its member districts' folder links,
+   * drawn from the plinth itself. `memberDistricts` are the districts inside
+   * the region, `deps` is `manifest.dependencies` and `centreOf` is the same
+   * ground-centre callback as `showDistrict`, called with the region for the
+   * source end. Traffic between two members is internal and is not drawn; a
+   * relationship is with the rest of the city, which is the thing being asked.
+   */
+  showRegion(region, memberDistricts = [], { deps = null, districtOf, centreOf } = {}) {
+    this.clear();
+    if (!region || !centreOf) return;
+    const members = new Map();
+    for (const district of memberDistricts) {
+      if (district && district.id !== undefined) members.set(district.id, district);
     }
-    this._mesh('district-links-out', groups.out, LINK_COLOURS.out);
-    this._mesh('district-links-in', groups.in, LINK_COLOURS.in);
-    this._mesh('district-links-violation', groups.violation, LINK_COLOURS.violation);
-    this._mesh('district-links-cochange', groups.cochange, LINK_COLOURS.cochange, 0.6);
-    this.summary = { kind: 'district', links: links.length };
+    const inside = new Set(members.keys());
+    const resolve = districtOf || ((id) => members.get(id));
+    const links = [];
+    const seen = new Set();
+    const add = (kind, other, weight, violates) => {
+      const district = resolve(other);
+      if (!district) return;
+      const key = `${kind}:${other}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      links.push({ district, kind, weight, violates: Boolean(violates) });
+    };
+    if (deps) {
+      const violating = new Set((deps.violatingPairs || []).map(([a, b]) => `${a}>${b}`));
+      for (const [fromId, toId, count] of deps.matrix || []) {
+        if (inside.has(fromId) === inside.has(toId)) continue;
+        add(inside.has(fromId) ? 'out' : 'in', inside.has(fromId) ? toId : fromId, count, violating.has(`${fromId}>${toId}`));
+      }
+      const coupling = (deps.coupling || []).filter(([a, b]) => inside.has(a) !== inside.has(b));
+      const commits = heaviest(coupling, (row) => row[3] || 0);
+      // Scaled onto the import weights, so the thickest co-change arc and the
+      // thickest import arc are comparable on screen.
+      const scale = heaviest(links, (l) => l.weight || 1);
+      for (const [a, b, , shared] of coupling) {
+        add('cochange', inside.has(a) ? b : a, (shared / commits) * scale, false);
+      }
+    }
+    const from = centreOf(region);
+    if (!from) return;
+    const types = this._drawFolderLinks(links, from, centreOf);
+    this._commit({
+      kind: 'region',
+      impact: 0,
+      impactHops: IMPACT_HOPS,
+      districts: inside.size,
+      types,
+      links: links.length,
+    });
   }
 }
 

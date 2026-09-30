@@ -1,13 +1,13 @@
 /**
  * Construction-scene props: the tower crane, the scaffolding a new building
- * wears, and the rooftop plant clutter.
+ * wears, the rooftop plant clutter and the dockside gantry.
  *
- * These three are the silhouettes in the viewer that are *equipment* rather than
+ * These are the silhouettes in the viewer that are *equipment* rather than
  * architecture, and at the construction depth of the City Hall landmark a tube
  * with a crossbar stops reading as a crane. Each builder here composes the same
  * primitives `shapes.js` uses into something with a lattice, a coupler and a fan
  * cowl -- the bar `parts/beacons.js` sets for a rooftop fixture, applied to the
- * three props that surround a building under construction.
+ * props that surround a building under construction.
  *
  * Unit spaces differ per prop, and the difference is the caller's contract:
  *
@@ -20,6 +20,11 @@
  *                        own instance matrix, not a separate prop scale.
  *   roofPropGeometry     unit space, y in [0, 1], four pieces whose part tags
  *                        are a contract with `facade.js::patchRoofProps`.
+ *   harbourGantryGeometry
+ *                        a portal frame straddling one quay slot, legs on the
+ *                        ground at x = 0 and the beam at y = 1, so the caller
+ *                        scales it by (slot pitch, slot height) and it always
+ *                        meets the crate it is inspecting.
  */
 
 import {
@@ -30,8 +35,10 @@ import {
   PART_SETBACK,
   box,
   cylinder,
+  mergeColouredParts,
   mergeParts,
   obelisk,
+  paint,
   tag,
 } from '../primitives.js';
 
@@ -426,5 +433,49 @@ export function roofPropGeometry(THREE) {
     hvac(box(THREE, { w: 0.03, d: 0.03, x: 0.26, z: 0.24, y0: 0.28, y1: 0.3 })),
     hvac(box(THREE, { w: 0.014, d: 0.16, x: 0.386, z: 0.24, y0: 0.08, y1: 0.1 })),
     hvac(box(THREE, { w: 0.014, d: 0.16, x: 0.386, z: 0.24, y0: 0.14, y1: 0.16 })),
+  ]);
+}
+
+/**
+ * A dockside gantry straddling one quay slot: a portal frame with a trolley on
+ * the beam and a hook block hanging over the crate beneath it.
+ *
+ * The tower crane above is the wrong machine for a container quay, and the
+ * difference is the reason there is a second one: a gantry spans rather than
+ * reaches, so it can be built to exactly the pitch of the slot it is
+ * inspecting. The legs land on the ground at x = 0 and the beam sits at y = 1,
+ * so the caller scales it by (slot pitch, slot height) and the frame always
+ * meets the crate -- the same contract `craneGeometry` states for the tower
+ * crane, and the reason a frame drawn from the data height cannot sink into a
+ * crate drawn from a different one.
+ */
+export function harbourGantryGeometry(THREE) {
+  const STEEL = [0.74, 0.76, 0.79];
+  const STEEL_DARK = [0.5, 0.52, 0.55];
+  const HOOK = [0.9, 0.62, 0.16];
+  const RIBBON = [0.9, 0.2, 0.26];
+  const paintIt = (geometry, rgb) => paint(THREE, geometry, rgb);
+  // One leg, in three tapering courses, with a foot plate under it.
+  const leg = (x, hazard) => [
+    paintIt(box(THREE, { w: 0.15, d: 0.2, x, y0: 0, y1: 0.03, part: PART_FIXED }), STEEL_DARK),
+    paintIt(box(THREE, { w: 0.04, d: 0.07, x, y0: 0.03, y1: 0.62, part: PART_FIXED }), STEEL),
+    paintIt(box(THREE, { w: 0.035, d: 0.06, x, y0: 0.62, y1: 1, part: PART_FIXED }), STEEL),
+    // The band that says this frame is over a crate nobody declared.
+    ...(hazard ? [paintIt(box(THREE, { w: 0.055, d: 0.085, x, y0: 0.08, y1: 0.36, part: PART_FIXED }), RIBBON)] : []),
+  ];
+  return mergeColouredParts(THREE, [
+    // Two legs per end, so the portal has a face and not a gap.
+    ...leg(-0.5, true), ...leg(-0.44, false), ...leg(0.44, false), ...leg(0.5, true),
+    paintIt(box(THREE, { w: 1, d: 0.07, y0: 0.34, y1: 0.38, part: PART_FIXED }), STEEL),
+    // The beam, in two chords with lacing between them.
+    paintIt(box(THREE, { w: 1, d: 0.08, y0: 0.97, y1: 1.0, part: PART_CROWN }), STEEL),
+    paintIt(box(THREE, { w: 1, d: 0.06, y0: 0.88, y1: 0.91, part: PART_CROWN }), STEEL_DARK),
+    ...[-0.42, -0.21, 0, 0.21, 0.42].map((x) =>
+      paintIt(strut(THREE, { from: [x, 0.9, 0], to: [x + 0.16, 0.98, 0], w: 0.018 }), STEEL_DARK)
+    ),
+    // Trolley and hook block, over the slot's centre.
+    paintIt(box(THREE, { w: 0.1, d: 0.1, y0: 0.8, y1: 0.88, part: PART_CROWN }), HOOK),
+    paintIt(box(THREE, { w: 0.014, d: 0.014, x: 0.02, y0: 0.66, y1: 0.82, part: PART_CROWN }), STEEL_DARK),
+    paintIt(box(THREE, { w: 0.12, d: 0.09, x: 0.02, y0: 0.6, y1: 0.66, part: PART_CROWN }), HOOK),
   ]);
 }

@@ -1,7 +1,10 @@
 """Ownership as declared versus ownership as practised.
 
-Two questions a long-lived repository keeps asking:
+Three questions a long-lived repository keeps asking:
 
+- **How is this file shared?** The Gini coefficient of the file's added lines
+  per author, and the same number rolled up per folder: how evenly the work was
+  shared, which the primary author's share alone cannot say.
 - **Who should I ask about this?** Not necessarily whoever wrote most of it:
   the person who wrote it four years ago may have moved on. Each file's
   *experts* are its authors ranked by the lines they added, discounted by how
@@ -18,6 +21,24 @@ Handles are matched to git authors by display name and by email (including
 GitHub's ``id+login@users.noreply.github.com`` form), case- and
 punctuation-insensitively. Matching is best-effort by nature; the report says
 so.
+
+Two different ownership denominators exist on purpose, and both are emitted:
+
+- ``FileMetrics.ownership_share`` is ``gitmeta.FileGit.ownership_share`` -- the
+  primary author over ``sum(authors.values())``, every entry, unfiltered. It is
+  what ``health.knowledge_risk`` and the ``sole_tenant`` gate read.
+- ``author_shares`` below is each author over the entries with ``v > 0``, so
+  every share is a share of the file's whole authorship (only the top
+  ``MAX_AUTHOR_SHARES`` authors are listed, so the list itself need not sum to
+  1.0). It is what the inspector bar draws.
+
+They are the same number whenever every entry is positive, which is the normal
+case (git's numstat added-line counts are never negative), and they differ only
+when an entry is not: a zero entry changes neither denominator, and a negative
+one shrinks the unfiltered denominator and so *raises* the unfiltered share.
+Neither is changed here; both are pinned, so they are documented instead, and
+``tests/test_people.py`` asserts the relationship so a change that quietly
+widens the gap fails loudly.
 """
 
 from __future__ import annotations
@@ -33,6 +54,42 @@ MAX_EXPERTS = 3
 MAX_AUTHOR_SHARES = 5
 # A declared owner counts as a real one if they wrote at least this share.
 ALIGNED_SHARE = 0.10
+
+
+def ownership_gini(shares: list[float]) -> float:
+    """Concentration of a file's or folder's authorship, 0..1.
+
+    The normalised Gini coefficient of the per-author shares: 0.0 when everyone
+    who touched a file wrote exactly as much as everyone else, approaching 1.0
+    as one person takes all of it. It is the shape-aware companion to
+    ``ownership_share``, which only ever looks at the top author -- 90% held by
+    one person out of two is a smaller share than 90% held by one person out of
+    nine, and only this number says so.
+
+    Defined at the ends rather than left to a division by zero: a file nobody has
+    committed to has no distribution to be spread over (0.0, no authorship at
+    all), and a file one person has written is as concentrated as authorship can
+    be (1.0). A single-author *repository* therefore scores 1.0 everywhere, which
+    is the truth about it; ``RepoFlags.authorship`` is the gate that says whether
+    that truth is worth reading.
+    """
+    positive = [s for s in shares if s > 0]
+    total = len(positive)
+    if total == 0:
+        return 0.0
+    if total == 1:
+        return 1.0
+    spread = sum(abs(a - b) for a in positive for b in positive)
+    return round(spread / (2.0 * total * sum(positive)), 4)
+
+
+def folder_of(rel: str) -> str:
+    """A file's containing folder: its parent path, "" at the repository root.
+
+    Districts are only assigned later, by build_layout, so ownership roll-ups
+    that run during analysis use the same convention as ``health._finalize_impact``.
+    """
+    return rel.rsplit("/", 1)[0] if "/" in rel else ""
 
 
 def _norm(text: str) -> str:
@@ -131,19 +188,44 @@ def resolve_owner(owner: str, keys: dict[str, str]) -> str | None:
 
 
 def finalize_owners(analysis, git) -> None:
+    """Fill every file's authorship fields: shares, entropy, experts, CODEOWNERS.
+
+    Adds ``record.ownership_gini`` and ``analysis.folder_ownership_gini`` (see
+    :func:`ownership_gini`); nothing else in the city changes, so no existing
+    signal moves.
+    """
     files = analysis.files
     flags = analysis.flags
     head = git.last_ts if git is not None and git.available else 0.0
 
     # -- experts and author shares -------------------------------------------
+    # Every author's added lines, per folder, so the folder's own
+    # concentration is a roll-up of the same numbers rather than a second
+    # opinion about them.
+    folder_lines: dict[str, dict[str, int]] = {}
+    for record in files:
+        lines = {author: count for author, count in record.authors.items() if count > 0}
+        if not lines:
+            continue
+        bucket = folder_lines.setdefault(folder_of(record.rel), {})
+        for author, count in lines.items():
+            bucket[author] = bucket.get(author, 0) + count
+    analysis.folder_ownership_gini = {
+        folder: ownership_gini(list(lines.values())) for folder, lines in folder_lines.items()
+    }
+
     for record in files:
         file_git = git.files.get(record.rel) if git is not None else None
+        # The positive-line denominator, as documented in the module docstring:
+        # `ownership_share` above uses the unfiltered one and the two agree
+        # unless some author entry is zero or negative.
         total = sum(v for v in record.authors.values() if v > 0)
         record.author_shares = [
             (author, round(lines / total, 4))
             for author, lines in sorted(record.authors.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_AUTHOR_SHARES]
             if lines > 0
         ] if total else []
+        record.ownership_gini = ownership_gini([v for v in record.authors.values() if v > 0])
         scores: dict[str, float] = {}
         if file_git is not None and head:
             for author, lines in record.authors.items():

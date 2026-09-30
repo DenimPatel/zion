@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 
 from . import parse as parse_pkg
 from .gitmeta import GitIndex, days_since
+from .health import CONVENTIONAL_ENTRY_NAMES, _is_code, _rank
 from .parse import Floor
 from .walk import FileEntry
 
@@ -272,7 +273,19 @@ class FileMetrics:
     last_author: str = ""
     last_message: str = ""
     primary_author: str = ""
+    # The primary author's share of this file's added lines, over *every*
+    # author entry gitmeta holds (`FileGit.ownership_share`, unfiltered
+    # denominator). `owners.author_shares` is the same shape over the entries
+    # with lines > 0 -- the same number whenever no entry is zero or negative
+    # (git numstat deletions never make an added-line count negative, so in
+    # practice they agree) and a smaller unfiltered denominator otherwise. See
+    # `owners.ownership_gini` and the test that pins the relationship.
     ownership_share: float = 0.0
+    # Normalised Gini of the per-author shares, 0.0 with no authorship and 1.0
+    # when one person wrote all of it: the same question as `ownership_share`,
+    # but over the whole distribution rather than its top entry. Filled by
+    # analyzer/owners.py.
+    ownership_gini: float = 0.0
     authors: dict[str, int] = field(default_factory=dict)
     recency_days: float = 0.0
     # Plan dimensions, which are not each other; see footprint_for. Defaulted so
@@ -343,8 +356,9 @@ class FileMetrics:
     fix_commits: int = 0  # commits touching it whose subject names a repair
     revert_commits: int = 0
     fix_ratio: float = 0.0  # fix_commits / commits
+    revert_ratio: float = 0.0  # revert_commits / commits, 0.0 for a file with no commits
     is_bugprone: bool = False  # top slice by fix commits, with a real share of them
-    debt_markers: int = 0  # debt markers written in comments (see parse.DEBT_MARKER)
+    debt_markers: int = 0  # debt markers written down as markers, in comments (see parse.scan_debt)
     class_count: int = 0
     abstract_count: int = 0
     packages: list[str] = field(default_factory=list)  # third-party packages it imports (analyzer/deps.py)
@@ -353,6 +367,9 @@ class FileMetrics:
     is_defect: bool = False  # defect-prone: fix ratio in the top decile, enough commits to say so
     trend: int = 0  # -1 cooling, 0 steady, 1 rising: last quarter's commits against the one before
     is_rising_hotspot: bool = False  # a hotspot that is getting busier
+    # A zombie: old, imported by nobody, covered by no test, and not a way in.
+    # What `age_days` was measured for; see `_finalize_zombies`.
+    zombie: bool = False
     is_hub: bool = False  # top decile of both fan-in and fan-out: a change ripples both ways
     import_depth: int = 0  # longest chain of imports reachable from this file (cycles collapsed)
     debt: list[tuple[int, str, str]] = field(default_factory=list)  # (line, marker, text)
@@ -456,6 +473,11 @@ class RepoAnalysis:
     hidden_couplings: list[tuple[str, str, int]] = field(default_factory=list)  # architecture.py
     baseline_summary: dict | None = None  # the summary the delta was taken against (emit.py)
     baseline_key: object = None  # how that summary keys files: path, or HMAC under --encrypt
+    # Containing folder -> normalised Gini of the added lines its authors hold
+    # (owners.finalize_owners). The folder is the file's parent path, "" at the
+    # root, the same convention `_finalize_impact` uses; districts are only
+    # assigned later, by build_layout.
+    folder_ownership_gini: dict[str, float] = field(default_factory=dict)
 
     @property
     def total_logical_loc(self) -> int:
@@ -466,10 +488,15 @@ class RepoAnalysis:
         return sum(1 for f in self.files if f.doc_ratio >= 0.1)
 
 
-def compute_flags(git: GitIndex) -> RepoFlags:
-    """Turn raw git numbers into explicit, testable confidence decisions."""
+def compute_flags(git: GitIndex | None) -> RepoFlags:
+    """Turn raw git numbers into explicit, testable confidence decisions.
+
+    ``git`` may be None (a directory that is not a repository at all, or a
+    caller with no history to offer): every signal that stands on history is
+    then simply off, with the reason stated once.
+    """
     flags = RepoFlags()
-    if not git.available:
+    if git is None or not git.available:
         flags.notes.append("No git history available - authorship, churn, recency and bridges are all disabled.")
         return flags
 
@@ -503,14 +530,20 @@ def compute_flags(git: GitIndex) -> RepoFlags:
 def analyze(
     root: str,
     entries: list[FileEntry],
-    git: GitIndex,
+    git: GitIndex | None = None,
     include_noise: bool = False,
 ) -> RepoAnalysis:
-    """Parse every file and assemble the metric set."""
+    """Parse every file and assemble the metric set.
+
+    ``git`` is optional so a directory that is not a repository -- or any other
+    caller with no history to offer -- still produces a city: every history
+    signal is off, with the reason in ``flags.notes``, and the rest (size, floors,
+    imports, complexity, ownership of nothing) is measured as usual.
+    """
     analysis = RepoAnalysis(root=root, git=git)
     # Weathering is measured back from the repo's own newest commit, like age
     # and heat: the same clone must build the same city on any day.
-    now = git.last_ts if git.available and git.last_ts else None
+    now = git.last_ts if git is not None and git.available and git.last_ts else None
 
     for entry in entries:
         result = parse_pkg.parse_file(entry.abs, entry.name, entry.is_binary)
@@ -573,13 +606,18 @@ def analyze(
 
         record.raw_imports = result.imports
         record.packages = list(result.packages)  # brace languages; deps.py adds Python's
-        record.debt_markers = result.debt_markers
+        # The same count the parsers report as `debt`: a marker written down as
+        # a marker, at most one per line. `ParseResult.debt_markers` is a raw
+        # word count over comment text (`DEBT_MARKER.findall`), so a comment
+        # that merely *mentions* TODO in prose would put potholes on a building
+        # the report says has no debt, and the two numbers would never agree.
+        record.debt_markers = len(result.debt)
         record.class_count = result.class_count
         record.abstract_count = result.abstract_count
         record.debt = list(result.debt)
         record.fingerprints = result.fingerprints
 
-        file_git = git.files.get(entry.rel)
+        file_git = git.files.get(entry.rel) if git is not None else None
         if file_git is not None:
             record.commits = file_git.commits
             record.churn = file_git.churn
@@ -597,6 +635,10 @@ def analyze(
             record.revert_commits = file_git.revert_commits
             record.author_buckets = {a: set(b) for a, b in file_git.author_buckets.items()}
             record.fix_ratio = round(file_git.fix_commits / file_git.commits, 3) if file_git.commits else 0.0
+            # Reverting is its own signal, exact (gitmeta.REVERT_RE): a commit
+            # whose subject begins "revert" or "back out". Nothing derived from
+            # `revert_commits` existed before this; the ratio is the first.
+            record.revert_ratio = round(file_git.revert_commits / file_git.commits, 3) if file_git.commits else 0.0
         else:
             record.confidence["authorship"] = "unknown"
 
@@ -606,7 +648,7 @@ def analyze(
 
     analysis.flags = compute_flags(git)
     assign_code_archetypes(analysis.files)
-    if git.available:
+    if git is not None and git.available:
         for record in analysis.files:
             record.recency_days = days_since(record.last_ts, now) if record.last_ts else 0.0
         _finalize_time_signals(analysis, git)
@@ -615,6 +657,9 @@ def analyze(
         # Bus-factor-1 (S12): one author owns almost all of a file's lines, in
         # a repo where "one author" is not just everyone -- only meaningful
         # once RepoFlags.authorship already says ownership means something.
+        # The share stays the gate (the legend means exactly ">= 90% of the
+        # lines"); `owners.ownership_gini` is the shape-aware companion for
+        # anything that would rather ask how evenly the file is shared.
         for record in analysis.files:
             record.sole_tenant = record.ownership_share >= SOLE_TENANT_SHARE and record.commits >= SOLE_TENANT_MIN_COMMITS
     from .deps import finalize_deps
@@ -629,6 +674,8 @@ def analyze(
     finalize_tests(analysis)
     finalize_deps(analysis)
     finalize_clones(analysis)
+    # Last, because it reads the impact (health) and test links (testmap) above.
+    _finalize_zombies(analysis)
     return analysis
 
 
@@ -752,22 +799,49 @@ def _resolve_relative_path_import(spec: str, importer_rel: str, path_set: set[st
 
 
 def _percentile_ranks(values: dict[str, float]) -> dict[str, float]:
-    """Rank-based percentile, 0..1, ties broken by stable sort order.
+    """Percentile rank 0..1 of positive values; ties share the higher rank.
+
+    A thin wrapper over `health._rank`, the one percentile implementation in the
+    analyzer. The two used to disagree about ties: this one broke them by
+    position, and the dict it was handed is filled in ``git ls-files`` order --
+    so whether a tied file counted as downtown came down to where its path
+    happened to sort. Both names stay, because other modules import them, and
+    both now return the same rank for the same input.
 
     Rank rather than raw value, so one enormous outlier (a util file imported
     everywhere) does not compress every other file's score toward zero.
     """
-    positive = sorted((key for key, v in values.items() if v > 0), key=lambda k: values[k])
-    total = len(positive)
-    return {key: (rank + 1) / total for rank, key in enumerate(positive)}
+    return _rank(list(values.items()))
 
 
-def _finalize_downtown(analysis: "RepoAnalysis", git: GitIndex) -> None:
+def district_revert_ratio(members) -> float:
+    """A folder's revert ratio: its reverted commits over all of its commits.
+
+    Weighted by commits, never an average of the per-file ratios: a folder of
+    one heavily-reverted file and nine untouched ones has one revert, and its
+    ratio is that one revert over the whole folder's history. 0.0 when nothing
+    in the folder has any commits.
+    """
+    commits = sum(f.commits for f in members)
+    if commits <= 0:
+        return 0.0
+    return round(sum(f.revert_commits for f in members) / commits, 4)
+
+
+def _finalize_downtown(analysis: "RepoAnalysis", git: GitIndex | None) -> None:
     """Score every file's centrality and mark the top slice as downtown.
 
     Weights are dropped and the rest renormalised when a component has
     nothing to say -- a single-author repo still gets a downtown from
     coupling and imports alone, just not from ownership breadth.
+
+    The *ranking* runs over code files only (`health._is_code`, which also
+    leaves vendored paths out), because downtown is a claim about code: a CSV,
+    a README and a minified bundle are not competing for towers, and a vendored
+    library that everything imports would otherwise own the whole skyline.
+    In-degree is still measured for every file -- that is a property of the
+    file whatever it is -- but a file that cannot hold a tower is left with a
+    centrality of 0.0 and is never downtown.
     """
     files = analysis.files
     if not files:
@@ -794,32 +868,89 @@ def _finalize_downtown(analysis: "RepoAnalysis", git: GitIndex) -> None:
         record.import_in_degree = in_degree.get(record.rel, 0)
 
     coupling_degree: dict[str, int] = {}
-    if analysis.flags.coupling and git.coupling:
+    if analysis.flags.coupling and git is not None and git.coupling:
         for path_a, path_b in git.coupling:
             coupling_degree[path_a] = coupling_degree.get(path_a, 0) + 1
             coupling_degree[path_b] = coupling_degree.get(path_b, 0) + 1
 
+    code = [f for f in files if _is_code(f)]
+
     components: list[tuple[float, dict[str, float]]] = []
     if coupling_degree:
-        components.append((0.35, _percentile_ranks({f.rel: coupling_degree.get(f.rel, 0) for f in files})))
+        components.append((0.35, _percentile_ranks({f.rel: coupling_degree.get(f.rel, 0) for f in code})))
     if edge_count:
-        components.append((0.35, _percentile_ranks({f.rel: float(in_degree.get(f.rel, 0)) for f in files})))
+        components.append((0.35, _percentile_ranks({f.rel: float(in_degree.get(f.rel, 0)) for f in code})))
     if analysis.flags.churn:
-        components.append((0.20, _percentile_ranks({f.rel: f.heat for f in files})))
+        components.append((0.20, _percentile_ranks({f.rel: f.heat for f in code})))
     if analysis.flags.authorship:
-        components.append((0.10, _percentile_ranks({f.rel: float(len(f.authors)) for f in files})))
+        components.append((0.10, _percentile_ranks({f.rel: float(len(f.authors)) for f in code})))
 
     analysis.flags.centrality = bool(coupling_degree) or bool(edge_count)
     if not analysis.flags.centrality:
         analysis.flags.notes.append("No coupling data or resolvable imports - downtown disabled.")
         return
+    if not code:
+        analysis.flags.centrality = False
+        analysis.flags.notes.append("No code files to rank - downtown disabled.")
+        return
 
     weight_total = sum(w for w, _ in components)
-    for record in files:
+    if not weight_total:
+        return
+    for record in code:
         record.centrality = sum(w * ranks.get(record.rel, 0.0) for w, ranks in components) / weight_total
 
-    ranked = sorted(files, key=lambda f: -f.centrality)
-    cutoff = max(DOWNTOWN_MIN_FILES, round(len(files) * DOWNTOWN_FRACTION))
+    ranked = sorted(code, key=lambda f: -f.centrality)
+    cutoff = max(DOWNTOWN_MIN_FILES, round(len(code) * DOWNTOWN_FRACTION))
     for record in ranked[:cutoff]:
         if record.centrality > 0:
             record.downtown = True
+
+
+# --------------------------------------------------------------------------
+# Zombies: what `age_days` is for.  Run last, from analyze(), because it reads
+# the blast radius (health.py) and the test links (testmap.py) as well as the
+# age above.
+# --------------------------------------------------------------------------
+
+ZOMBIE_AGE_PERCENTILE = 0.75
+
+
+def _finalize_zombies(analysis: "RepoAnalysis") -> None:
+    """A zombie: old, imported by nobody, covered by no test, and not a way in.
+
+    Each half is a question nobody is asking any more. The file is in the oldest
+    quarter of this repository's own lifetime (a percentile of `age_days`, the
+    number that was already being computed and emitted for the era lens and had
+    no consumer), nothing reaches it, so a change there breaks nothing; no test
+    links to it, so a change there is not checked; and it is not an entry point,
+    so nothing starts there either. Any one of those alone is ordinary. All four
+    together is a file the project has been keeping out of habit.
+
+    Gated on the flags that make the halves true rather than merely zero:
+    ``age`` (every file born on the same day has no age to speak of), ``imports``
+    (with nothing resolved, "nothing imports it" is silence, not evidence) and
+    ``tests`` (with no link resolvable, "no test covers it" says nothing either).
+    """
+    flags = analysis.flags
+    if not (flags.age and flags.imports and flags.tests):
+        return
+
+    dated = sorted((f for f in analysis.files if f.age_days), key=lambda f: (f.age_days, f.rel))
+    if not dated:
+        return
+    # The oldest quarter, ties included -- the same position-based reading as the
+    # era tertiles above: a repository where most files share one birth date has
+    # one large old cohort, and all of it is in.
+    cut = dated[min(len(dated) - 1, max(0, round(len(dated) * ZOMBIE_AGE_PERCENTILE) - 1))].age_days
+
+    for record in analysis.files:
+        if not _is_code(record) or record.age_days < cut:
+            continue
+        if record.impact or not record.is_untested:
+            continue
+        if record.name in CONVENTIONAL_ENTRY_NAMES:
+            continue
+        if any(fl.is_entrypoint for fl in record.floors):
+            continue
+        record.zombie = True

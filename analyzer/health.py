@@ -16,8 +16,11 @@ each is gated on the same degeneration flag as the data it stands on:
 - **Orphan candidate**: nothing in the repo imports it, it is not an entry
   point, and it has sat untouched for months. Import resolution is
   best-effort (Python `ast`, relative JS/TS paths), so this is a question to
-  ask, never a verdict -- and it is only raised for languages where at least
-  one import in this repo *did* resolve.
+  ask, never a verdict -- and it is raised only for a language something else
+  in this repo is imported *into* (``resolved_languages``, built from the
+  languages of the resolved *targets*). If nothing in that language is ever an
+  import target, the resolver learned nothing about the language, and
+  "nothing imports it" would be its silence rather than evidence.
 - **Import cycle**: strongly connected components of the resolved import
   graph with more than one member.
 - **Blast radius** (impact): how many files transitively import this one --
@@ -34,7 +37,9 @@ each is gated on the same degeneration flag as the data it stands on:
   and only when the repo's commit subjects say "fix" often enough to mean it.
 - **Trend**: the last quarter's commits against the quarter before; a
   hotspot that is *rising* is the refactor that gets more expensive by the
-  week.
+  week. The shape needs only the two buckets; the hotspot behind it also needs
+  the churn gate, so a single-file-commit history gets a live trend lens and
+  an empty rising list.
 - **Hub**: top decile of both fan-in and fan-out -- a change there ripples
   up and down the import graph at once.
 - **Import depth**: the longest chain of imports reachable from a file, with
@@ -71,6 +76,18 @@ TREND_MONTHS = 3  # a quarter, in gitmeta's 30-day buckets
 TREND_MIN_SPAN_DAYS = 150.0
 HUB_PERCENTILE = 0.9
 HUB_MIN_DEGREE = 3
+# The defect layer's repository gate, deliberately mirroring the per-file one it
+# feeds (`DEFECT_MIN_COMMITS`, `DEFECT_MIN_FIXES`, `DEFECT_MIN_RATIO`): a repo
+# with too little history, or a single fix-shaped commit in a thousand, cannot
+# say a file keeps breaking, and a legend row that can only be empty is a worse
+# lie than no row at all. The commit floor is `DEFECT_MIN_COMMITS` -- no file can
+# be defect-prone below it, so a stricter gate would switch off a signal that had
+# something to say; the fix floor is one commit above what any *single* file
+# needs, so more than one file could qualify; and the ratio keeps a big
+# repository from being called defect-prone on three fixes.
+REPO_DEFECT_MIN_COMMITS = DEFECT_MIN_COMMITS
+REPO_DEFECT_MIN_FIXES = DEFECT_MIN_FIXES + 1
+REPO_DEFECT_MIN_RATIO = 0.05
 
 # Third-party code copied into the tree: not this repository's to refactor, so
 # it is never a hotspot, oversized, an orphan or a knowledge risk.
@@ -99,7 +116,16 @@ def _is_code(record) -> bool:
 
 
 def _rank(values: list[tuple[str, float]]) -> dict[str, float]:
-    """Percentile rank 0..1 of positive values; ties share the higher rank."""
+    """Percentile rank 0..1 of positive values; ties share the higher rank.
+
+    The one percentile implementation in the analyzer. ``metrics._percentile_ranks``
+    delegates here, because the two used to disagree about ties: a tie broken by
+    position (sort order, or the order a dict was filled in) makes a file's score
+    depend on where its path happened to sort -- `git ls-files` order, for the
+    downtown components -- which is not a property of the file. Ties share the
+    higher rank, so equal inputs always produce equal output, from both entry
+    points and whatever order the caller collected them in.
+    """
     positive = sorted((v, k) for k, v in values if v > 0)
     total = len(positive)
     ranks: dict[str, float] = {}
@@ -130,9 +156,17 @@ def bus_factor(authors: dict[str, int]) -> int:
 def strongly_connected(edges: dict[str, set[str]], all_components: bool = False) -> list[list[str]]:
     """Tarjan's algorithm, iterative so a deep import chain cannot hit the
     recursion limit. Returns only components with more than one member,
-    largest first -- or, with ``all_components``, every component in the
-    order Tarjan finishes them: a component always after every component it
-    has an edge to."""
+    largest first -- or, with ``all_components``, every component in the order
+    Tarjan finishes them.
+
+    ``edges[a]`` holds the nodes ``a`` points at, so a component is emitted
+    *after* every component it imports (everything reachable along its
+    outgoing edges). That is the whole ordering guarantee, and it is the
+    opposite direction from what a reader usually wants: to visit a node's
+    *importers* you must walk this list backwards, which is exactly what
+    :func:`_finalize_impact` does. Anyone treating the list as "dependents
+    first" will silently compute the wrong blast radius.
+    """
     index_of: dict[str, int] = {}
     low: dict[str, int] = {}
     on_stack: set[str] = set()
@@ -301,12 +335,19 @@ def _finalize_defects(analysis, git, code) -> None:
     """
     flags = analysis.flags
     fixes = git.fix_commits if git is not None and git.available else 0
-    # Its own rule, not the crane's: a run of single-file fix commits still
-    # says a file keeps breaking even where churn cannot call a hotspot.
-    flags.defects = fixes >= 1
+    commits = git.commit_count if git is not None and git.available else 0
+    # Its own rule, not the crane's, but a floor like every other one: a run of
+    # single-file fix commits still says a file keeps breaking, and one "fix"
+    # subject in a repository's whole history says nothing at all.
+    flags.defects = (
+        fixes >= REPO_DEFECT_MIN_FIXES
+        and commits >= REPO_DEFECT_MIN_COMMITS
+        and fixes >= REPO_DEFECT_MIN_RATIO * commits
+    )
     if not flags.defects:
         flags.notes.append(
-            "No commit subject names a fix (fix, bug, hotfix, regression) - bug-prone smoke disabled."
+            f"Too little fix history to judge defect-prone files ({fixes} fix commit(s) in {commits}) "
+            f"- bug-prone smoke disabled."
         )
         return
     for record in code:
@@ -331,7 +372,16 @@ def _finalize_defects(analysis, git, code) -> None:
 
 
 def _finalize_trend(analysis, git, code) -> None:
-    """Rising, steady or cooling: the last quarter against the one before."""
+    """Rising, steady or cooling: the last quarter against the one before.
+
+    ``trend`` is a gate on the *shape over time* only: the per-file `trend`
+    value is a comparison of two activity buckets and needs no crane, no
+    co-change and no hotspot. `is_rising_hotspot` is a different thing -- a
+    hotspot that is rising -- and it can only be true where `flags.churn` let a
+    hotspot exist at all. So a repository that clears `trend` without clearing
+    `churn` still has a working trend lens and an empty rising list; the note
+    below says so, rather than the row looking broken.
+    """
     flags = analysis.flags
     available = git is not None and git.available
     span = (git.last_ts - git.first_ts) / 86400.0 if available else 0.0
@@ -340,6 +390,10 @@ def _finalize_trend(analysis, git, code) -> None:
     flags.trend = bool(available and git.commit_count >= MIN_HISTORY_COMMITS and span >= TREND_MIN_SPAN_DAYS)
     if not flags.trend:
         return
+    if not flags.churn:
+        flags.notes.append(
+            "Too little churn history for hotspots - the trend lens is live, but no file can be a rising hotspot."
+        )
     for record in code:
         activity = record.activity or []
         recent = sum(activity[:TREND_MONTHS])

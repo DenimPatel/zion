@@ -40,33 +40,6 @@ def _comments(source: str) -> tuple[set[int], int]:
     return found, debt
 
 
-# Base classes and metaclasses that make a class abstract: an interface to be
-# implemented rather than code to be run.
-_ABSTRACT_BASES = {"ABC", "ABCMeta", "Protocol"}
-
-
-def _dotted_tail(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Subscript):  # Protocol[T], Generic[T]
-        return _dotted_tail(node.value)
-    return ""
-
-
-def _is_abstract_class(node: ast.ClassDef) -> bool:
-    if any(_dotted_tail(base) in _ABSTRACT_BASES for base in node.bases):
-        return True
-    if any(kw.arg == "metaclass" and _dotted_tail(kw.value) == "ABCMeta" for kw in node.keywords):
-        return True
-    for child in node.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if any(_dotted_tail(d) in ("abstractmethod", "abstractproperty") for d in child.decorator_list):
-                return True
-    return False
-
-
 def _docstring_lines(tree: ast.AST) -> set[int]:
     """Line numbers covered by module, class and function docstrings."""
     covered: set[int] = set()
@@ -103,25 +76,25 @@ def _floor_from(node: ast.AST, kind: str, depth: int, docstring: str) -> Floor:
     )
 
 
-def _imports_from(tree: ast.AST, classes: list | None = None) -> list[str]:
+def _imports_from(tree: ast.AST, alts: dict | None = None) -> list[str]:
     """Raw import specifiers, resolved to repo paths later (metrics.py).
 
-    The same walk collects every ``ClassDef`` into ``classes`` when given, so
-    abstractness costs no second pass over the tree.
+    ``alts``, when given, is filled with the *other* reading of each
+    ``from ... import name`` specifier: `from pkg import utils` may mean the
+    submodule ``pkg.utils`` or the name ``utils`` inside ``pkg/__init__.py``,
+    and only the resolver can say which.  ``imports`` keeps the longer form.
 
     ``import a.b.c`` yields ``"a.b.c"``. ``from a.b import c`` yields
-    ``"a.b"`` -- the module, not the names pulled from it, since a symbol
-    inside a module does not change which *file* the import points at.
-    A relative ``from . import x`` / ``from ..pkg import y`` yields the
-    literal leading dots plus whatever module followed them (``"."``,
-    ``"..pkg"``), which metrics.py resolves against the importing file's own
-    package directory.
+    ``"a.b.c"`` -- the module the name most likely came from, not the name
+    itself, since a symbol inside a module does not change which *file* the
+    import points at.  A relative ``from . import x`` / ``from ..pkg import y``
+    yields the literal leading dots plus whatever module followed them
+    (``"."``, ``"..pkg"``), which metrics.py resolves against the importing
+    file's own package directory.
     """
     imports: list[str] = []
     for node in ast.walk(tree):
-        if classes is not None and isinstance(node, ast.ClassDef):
-            classes.append(node)
-        elif isinstance(node, ast.Import):
+        if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.append(alias.name)
         elif isinstance(node, ast.ImportFrom):
@@ -131,15 +104,19 @@ def _imports_from(tree: ast.AST, classes: list | None = None) -> list[str]:
                 continue
             # `from pkg import utils` is ambiguous between "the submodule
             # pkg.utils" and "the name utils inside pkg/__init__.py" without
-            # deeper resolution than this parser does. Trying base.name first
-            # (metrics.py's resolver falls back to shorter prefixes) covers
-            # the more common submodule case while still finding the package
-            # itself if that name is not actually a file. A dot separator is
-            # only inserted between two non-empty parts, so `from . import x`
-            # (dots=".", module="") yields ".x", not "..x".
+            # deeper resolution than this parser does.  The longer form goes
+            # into `imports` (the more common submodule case) and the package
+            # itself into `alts`, so the resolver can fall back to it without
+            # re-parsing the file.  A dot separator is only inserted between two
+            # non-empty parts, so `from . import x` (dots=".", module="")
+            # yields ".x", not "..x".
             names = [alias.name for alias in node.names if alias.name != "*"]
             if names:
-                imports.extend(f"{dots}{module}.{name}" if module else f"{dots}{name}" for name in names)
+                for name in names:
+                    spec = f"{dots}{module}.{name}" if module else f"{dots}{name}"
+                    imports.append(spec)
+                    if alts is not None and spec not in alts:
+                        alts[spec] = f"{dots}{module}"
             else:
                 imports.append(f"{dots}{module}")
     return imports
@@ -187,6 +164,8 @@ def _entrypoint_names(tree: ast.AST) -> set[str]:
     return names
 
 
+# Base classes and metaclasses that make a class abstract: an interface to be
+# implemented rather than code to be run.
 _ABSTRACT_BASES = {"ABC", "ABCMeta", "Protocol"}
 
 
@@ -242,27 +221,23 @@ def parse_python(source: str) -> ParseResult:
 
     entrypoints = _entrypoint_names(tree)
     floors: list[Floor] = []
-    symbols = 0
-    classes: list[ast.ClassDef] = []
-    imports = _imports_from(tree, classes)
+    alts: dict[str, str] = {}
+    imports = _imports_from(tree, alts)
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             floor = _floor_from(node, "function", 0, ast.get_docstring(node) or "")
             floor.complexity = _complexity_of(node)
             floor.is_entrypoint = node.name in entrypoints
             floors.append(floor)
-            symbols += 1
         elif isinstance(node, ast.ClassDef):
             floor = _floor_from(node, "class", 0, ast.get_docstring(node) or "")
             floor.complexity = _complexity_of(node)
             floors.append(floor)
-            symbols += 1
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     method = _floor_from(child, "method", 1, ast.get_docstring(child) or "")
                     method.complexity = _complexity_of(child)
                     floors.append(method)
-                    symbols += 1
 
     class_count, abstract = _abstractness(tree)
     return ParseResult(
@@ -273,6 +248,7 @@ def parse_python(source: str) -> ParseResult:
         doc_lines=len(comments | docstrings),
         confidence="high",
         imports=imports,
+        import_alts=alts,
         debt_markers=debt,
         class_count=class_count,
         abstract_count=abstract,

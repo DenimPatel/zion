@@ -14,9 +14,16 @@
  * few hundred rectangles, and a canvas is cheap, sharp at any pixel ratio, and
  * independent of what is resident.
  *
+ * The map is reachable without a mouse: it takes focus, the arrow keys pan it
+ * the way a drag does, and Enter flies to the middle of the map -- the same two
+ * calls a click makes, so a keyboard gesture and a pointer gesture cannot
+ * disagree about where the camera went.
+ *
  * Nothing here reads a name except through `host.districtLabel`, which already
  * respects a locked city.
  */
+
+import { LINK_CSS } from './selection.js';
 
 const STORAGE_KEY = 'zion.minimap.collapsed';
 const ZOOM_MIN = 1;
@@ -83,11 +90,24 @@ export class MiniMap {
     root.querySelector('.minimap-zoom-out').addEventListener('click', () => this.setZoom(this.zoom / 2));
 
     const canvas = this.canvas;
+    // The plan has no text alternative of its own, so the label says what the
+    // map is and what a keyboard can do with it. The district list in City
+    // Hall is the same information in words.
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('tabindex', '0');
+    canvas.setAttribute(
+      'aria-label',
+      'Plan of the city, tinted by the current colour lens, with the filter matches, ' +
+        'your notes and the current selection marked. Click to fly there, drag to scrub, ' +
+        'Shift-click to frame a folder. With the keyboard: the arrow keys pan the map, ' +
+        'Enter or Space flies to the middle of it, Shift-Enter frames the folder there.'
+    );
     canvas.addEventListener('pointerdown', (event) => this._down(event));
     canvas.addEventListener('pointermove', (event) => this._move(event));
     canvas.addEventListener('pointerup', (event) => this._up(event));
     canvas.addEventListener('pointercancel', () => { this.drag = null; });
     canvas.addEventListener('pointerleave', () => { this.tip.hidden = true; });
+    canvas.addEventListener('keydown', (event) => this._key(event));
     canvas.addEventListener('wheel', (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -243,10 +263,45 @@ export class MiniMap {
       /* nothing to release */
     }
     if (!drag || drag.moved > 4) return;
-    const world = this.toWorld(event);
-    const district = event.shiftKey ? this.districtAt(world) : null;
+    this._activate(this.toWorld(event), event.shiftKey);
+  }
+
+  /**
+   * A point on the map was chosen: fly there, or frame the folder under it.
+   * Shared by the click and the keyboard so both take exactly the same route
+   * through the viewer.
+   */
+  _activate(world, frame) {
+    const district = frame ? this.districtAt(world) : null;
     if (district) this.host.navigate(world.x, world.z, { district });
     else this.host.navigate(world.x, world.z, 'fly');
+  }
+
+  /**
+   * Keyboard: the arrows pan by the same call a drag makes, and Enter flies to
+   * the middle of what the map is currently showing. The keydown on the root
+   * below stops these from also reaching the camera's own key handler.
+   */
+  _key(event) {
+    const [wx, wz, ww, wh] = this._window();
+    const centre = { x: wx + ww / 2, z: wz + wh / 2 };
+    const step = Math.max(ww, wh) * 0.12;
+    const moves = {
+      ArrowUp: { x: 0, z: -step },
+      ArrowDown: { x: 0, z: step },
+      ArrowLeft: { x: -step, z: 0 },
+      ArrowRight: { x: step, z: 0 },
+    };
+    if (moves[event.key]) {
+      event.preventDefault();
+      const { x, z } = moves[event.key];
+      this.host.navigate(centre.x + x, centre.z + z, 'scrub');
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+      event.preventDefault();
+      this._activate(centre, event.shiftKey);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -445,7 +500,7 @@ export class MiniMap {
       const nz = dx / length;
       const mx = (ax + bx) / 2 + nx * length * 0.18;
       const mz = (az + bz) / 2 + nz * length * 0.18;
-      ctx.strokeStyle = flow.violates ? '#ff3b30' : '#4da3ff';
+      ctx.strokeStyle = flow.violates ? LINK_CSS.violation : LINK_CSS.out;
       ctx.fillStyle = ctx.strokeStyle;
       ctx.lineWidth = (0.8 + 2 * Math.sqrt(flow.weight / heaviest)) * ratio;
       ctx.beginPath();

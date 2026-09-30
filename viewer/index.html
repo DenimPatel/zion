@@ -43,6 +43,12 @@
       </div>
     </div>
     <div id="guide-read" role="tabpanel" aria-labelledby="guide-tab-read">
+      <!-- The brief, before the legend: what this repository appears to be,
+           where to start, who to ask, what to fear, and -- the half that matters
+           most -- what this city cannot tell you. Emitted by
+           analyzer/emit.py::_orientation; rendered by main.js::renderOrientation. -->
+      <div id="orientation-card" class="health-card" role="group" aria-label="What this repository is" hidden></div>
+      <div id="blind-card" class="health-card" role="group" aria-label="What this city cannot tell you" hidden></div>
       <p class="hint guide-intro">Every shape, colour and prop is a measurement. Click a row to learn
         what it means; flip its switch to show or hide that layer.</p>
       <!-- Colour the city by any attribute: the same lens as the Filter tab's,
@@ -52,6 +58,9 @@
         <select id="guide-lens" title="Colour every building by one of its attributes"></select>
         <select id="guide-lens-author" title="whose territory" hidden></select>
         <div id="guide-lens-key" class="hint"></div>
+        <p class="hint guide-denominator">These key counts are the buildings <em>in view</em> &mdash; not
+          the filter, and not the whole repository. The row counts under the legend are the other
+          denominator, and say which they are.</p>
       </div>
       <div id="guide-list"></div>
       <button id="guide-reset" type="button" hidden>Show every layer</button>
@@ -60,23 +69,23 @@
     <div id="guide-health" role="tabpanel" aria-labelledby="guide-tab-health" hidden></div>
     <div id="guide-filter" role="tabpanel" aria-labelledby="guide-tab-filter" hidden>
       <div id="filter" aria-label="Filter">
+        <label class="filter-label" for="filter-input">Search the city
+          <span class="filter-label-hint">or press <kbd>/</kbd> to jump to a file by name</span>
+        </label>
         <input id="filter-input" type="text" placeholder="ext:py is:hotspot loc&gt;500 path:src/** OR is:cycle">
         <details id="filter-help" class="hint">
           <summary>Query words</summary>
-          <p><code>ext:py</code> <code>lang:python</code> <code>name:README.md</code> <code>path:src/**</code>
-            <code>district:analyzer</code> <code>owner:ada</code> <code>archetype:tower</code></p>
-          <p><code>imports:analyzer/health.py</code> files that import it · <code>importedby:zion.py</code> files it imports</p>
-          <p><code>loc&gt;500</code> <code>cx&gt;=15</code> <code>fanin&gt;10</code> <code>fanout&gt;5</code> <code>age&lt;30</code>
-            <code>heat&gt;0.8</code> <code>delta&gt;50</code></p>
-          <p><code>is:hotspot</code> <code>is:cycle</code> <code>is:violation</code> <code>is:untested</code>
-            <code>is:untestedrisk</code> <code>is:braced</code> <code>is:drift</code> <code>is:unowned</code>
-            <code>is:added</code> <code>is:grown</code> <code>is:new</code> <code>is:orphan</code> <code>is:knowledge</code></p>
-          <p><code>is:defect</code> <code>is:rising</code> <code>is:warming</code> <code>is:cooling</code> <code>is:hub</code>
-            <code>is:clone</code> <code>is:hiddencoupling</code> <code>is:debt</code> <code>is:deep</code>
-            <code>fixes&gt;3</code> <code>todo&gt;2</code> <code>depth&gt;=5</code></p>
+          <!-- Generated from viewer/js/facets.js::HELP and the token tables it
+               is built from, so a word the parser understands and the help
+               does not cannot happen: the self-test reads this list back and
+               fails on the difference. Nothing is written here by hand. -->
+          <div id="filter-help-body"></div>
           <p>Words are ANDed; <code>-</code> negates; <code>OR</code> joins alternatives.</p>
         </details>
         <p id="filter-summary" class="hint">every building shown</p>
+        <!-- The query answered *which*, not just *how many*: the ids
+             runQuery() already returned, ranked and keyboard-navigable. -->
+        <ol id="filter-results" role="listbox" aria-label="Filter results" hidden></ol>
         <div id="filter-chips"></div>
         <select id="lens-select" title="colour by">
           <optgroup label="What it is">
@@ -120,9 +129,14 @@
     <h2 id="inspector-title">&mdash;</h2>
     <p id="inspector-path"></p>
     <div id="inspector-metrics"></div>
+    <!-- What the selection is connected to, as a key: one row per
+         relationship type with what it drew of what it had, so a draw cap
+         shows up as a number instead of a line silently missing. Fed by
+         selection.js::linkSummary() through main.js::renderRelationshipKey. -->
+    <div id="relationship-key" role="group" aria-label="Relationships of the selection" hidden></div>
     <div id="inspector-floors"></div>
     <p id="inspector-source-hint" class="hint"></p>
-    <button id="inspector-open-detail" hidden>Open details &#8599;</button>
+    <button id="inspector-open-detail" hidden aria-controls="detail-overlay">Open details &#8599;</button>
   </section>
 
   <section id="cityhall" hidden aria-label="City Hall">
@@ -152,7 +166,7 @@
       <span id="tour-label"></span>
       <button id="tour-pause" type="button" aria-pressed="false" title="Pause the tour (K)">Pause</button>
     </div>
-    <p id="tour-caption"></p>
+    <p id="tour-caption" aria-live="polite"></p>
     <div id="tour-progress"><div id="tour-progress-bar"></div></div>
     <p id="tour-hint"></p>
   </div>
@@ -185,7 +199,7 @@
   </div>
 
   <div id="map-labels" aria-hidden="true"></div>
-  <div id="prompt" hidden></div>
+  <div id="prompt" hidden aria-live="polite"></div>
   <div id="crosshair" aria-hidden="true"></div>
   <div id="tooltip" hidden>
     <strong id="tooltip-title"></strong>
@@ -223,20 +237,17 @@
     </div>
     <div class="keys">
       <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</span>
-      <span><kbd>Q</kbd><kbd>E</kbd> down/up</span>
+      <span><kbd>Q</kbd> down &middot; <kbd>E</kbd> up, or enter</span>
       <span><kbd>Shift</kbd> faster &middot; <kbd>Alt</kbd> slower</span>
       <span>wheel to zoom</span>
       <span><kbd>V</kbd> fly/walk</span>
       <span><kbd>F</kbd> capture mouse</span>
-      <span><kbd>E</kbd> enter</span>
-      <span><kbd>T</kbd> tour</span>
-      <span><kbd>N</kbd> next stop</span>
-      <span><kbd>K</kbd> pause/resume tour</span>
-      <span><kbd>C</kbd> city hall</span>
-      <span><kbd>O</kbd> orbit city</span>
-      <span><kbd>P</kbd> plan view</span>
-      <span><kbd>M</kbd> map</span>
-      <span><kbd>Ctrl</kbd><kbd>K</kbd> go to</span>
+      <span><kbd>[</kbd><kbd>]</kbd> floor down/up inside</span>
+      <span><kbd>T</kbd> tour &middot; <kbd>N</kbd> next stop &middot; <kbd>K</kbd> pause</span>
+      <span><kbd>C</kbd> city hall &middot; <kbd>O</kbd> orbit &middot; <kbd>P</kbd> plan &middot; <kbd>M</kbd> map</span>
+      <span><kbd>R</kbd> re-frame</span>
+      <span><kbd>L</kbd> guide</span>
+      <span><kbd>Ctrl</kbd><kbd>K</kbd> or <kbd>/</kbd> go to</span>
       <span><kbd>U</kbd> unlock</span>
       <span><kbd>Esc</kbd> release</span>
     </div>

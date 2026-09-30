@@ -54,6 +54,7 @@ export class GoToPalette {
     this.items = [];
     this.results = [];
     this.index = 0;
+    this.invoker = null; // focused element to hand focus back to on close
     this.input.addEventListener('input', () => this.search());
     this.input.addEventListener('keydown', (event) => this._key(event));
     root.addEventListener('mousedown', (event) => {
@@ -66,6 +67,10 @@ export class GoToPalette {
   }
 
   open() {
+    // Whatever had focus when the palette was summoned gets it back on close.
+    // Focusing the input and blurring it again otherwise drops focus onto the
+    // body, and the next Tab starts again from the top of the page.
+    this.invoker = document.activeElement;
     this.items = this.host.candidates().map((item) => ({ ...item, hay: item.text.toLowerCase() }));
     this.note.textContent = this.host.locked()
       ? 'Locked city: only folders can be found, by their labels. Press U to unlock.'
@@ -79,6 +84,11 @@ export class GoToPalette {
   close() {
     this.root.hidden = true;
     this.input.blur();
+    const invoker = this.invoker;
+    this.invoker = null;
+    if (invoker && invoker !== document.body && invoker.isConnected && typeof invoker.focus === 'function') {
+      invoker.focus();
+    }
   }
 
   search() {

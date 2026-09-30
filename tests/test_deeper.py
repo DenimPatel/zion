@@ -183,10 +183,12 @@ class DeeperSignalTests(TempRepoCase):
         self.assertEqual(by["src/rising.py"].trend, 1)
         self.assertEqual(by["src/cooling.py"].trend, -1)
         self.assertEqual(by["src/steady.py"].trend, 0)
-        # Index columns carry them, appended at the end.
+        # Index columns carry them, and the block that shipped with the deeper
+        # signals keeps the place it shipped with: pinned by position, because
+        # the contract is append-only and later columns would move a suffix.
         manifest = read_json(os.path.join(result.out_dir, "city.json"))
         columns = manifest["indexColumns"]
-        self.assertEqual(columns[-4:], ["fixes", "trend", "debt", "depth"])
+        self.assertEqual(columns[16:21], ["impact", "fixes", "trend", "debt", "depth"])
         rows = read_json(os.path.join(result.out_dir, "index.json"))
         path_col = columns.index("id")
         self.assertTrue(any(row[columns.index("trend")] == 1 for row in rows))

@@ -1,6 +1,6 @@
 /**
- * Civic and landmark detail: the five forms a repository reads as public
- * buildings rather than as offices.
+ * Civic and landmark detail: the forms a repository reads as public buildings
+ * and public furniture rather than as offices.
  *
  * A town hall, a grain silo, a monument, a downtown spire and a bus-factor
  * flag are the archetypes whose silhouette is doing all the talking -- an
@@ -9,6 +9,13 @@
  * the City Hall landmark spends on its own massing, at a fraction of the
  * triangle budget, so the few tiles the city means as civic actually read that
  * way from a street away.
+ *
+ * The plaza's furniture lives here too, because it is the same question asked
+ * at a different scale: what a city puts in public so a reader can see a number
+ * without opening a report. A crate on the quay (harbourCrateGeometry), a
+ * survey mast carrying a folder's health grade (gradeMastGeometry), a column in
+ * the census (censusColumnGeometry) and the pin that plots one folder on the
+ * main sequence (mainSequenceDotGeometry).
  *
  * Every builder still lives in the unit box the massing primitives do: X and Z
  * in [-0.5, 0.5], Y in [0, 1], scaled per instance by (width, height, depth).
@@ -525,5 +532,122 @@ export function soleTenantMarkerGeometry(THREE) {
     }),
     tag(new THREE.SphereGeometry(0.03, 6, 4).translate(0, 0.855, 0), PART_CROWN, 0.83, 0.89),
     pennant(THREE, { poleX: 0, y0: 0.58, y1: 0.8, length: 0.3, part: PART_CROWN }),
+  ]);
+}
+
+/**
+ * A crate of third-party imports, stacked on the quay.
+ *
+ * The waterfront used to be a table in a card and nothing else: `externals`
+ * had a whole column in the manifest and no form in the city, which is the one
+ * place a reader can see that a repository leans on things it does not own.
+ * Unit X/Z in [-0.5, 0.5], Y in [0, 1] -- the caller scales Y by how many files
+ * import this package, so a crate's height is its reach.
+ *
+ * The quay pad, the corner posts and the ribbon are all PART_FIXED: this is a
+ * crate, not a massing, and the massing shader must never move a piece of it.
+ * The ribbon is red on every crate, and the *instance* colour is what
+ * separates a declared package from one that is imported but missing from
+ * requirements / pyproject / package.json.
+ */
+export function harbourCrateGeometry(THREE) {
+  const TIMBER = [0.62, 0.47, 0.31];
+  const TIMBER_DARK = [0.44, 0.32, 0.2];
+  const RIBBON = [0.9, 0.2, 0.26];
+  const STEEL = [0.5, 0.51, 0.54];
+  // Slatted sides, four courses, so the stack reads as boards. Their pitch
+  // stretches with the stack's height, which is the trade for one shared
+  // geometry: at a quay this is a ribbed box, and that is what a container
+  // stack reads as from the far side of a city.
+  const course = (y, flip) => [
+    paint(THREE, box(THREE, { w: 0.92, d: 0.06, y0: y, y1: y + 0.16, z: 0.45, part: PART_FIXED }), flip ? TIMBER_DARK : TIMBER),
+    paint(THREE, box(THREE, { w: 0.92, d: 0.06, y0: y, y1: y + 0.16, z: -0.45, part: PART_FIXED }), flip ? TIMBER : TIMBER_DARK),
+    paint(THREE, box(THREE, { w: 0.06, d: 0.92, y0: y, y1: y + 0.16, x: 0.45, part: PART_FIXED }), flip ? TIMBER : TIMBER_DARK),
+    paint(THREE, box(THREE, { w: 0.06, d: 0.92, y0: y, y1: y + 0.16, x: -0.45, part: PART_FIXED }), flip ? TIMBER_DARK : TIMBER),
+  ];
+  const post = ([x, z]) =>
+    paint(THREE, box(THREE, { w: 0.09, d: 0.09, y0: 0.03, y1: 1.0, x, z, part: PART_FIXED }), TIMBER_DARK);
+  return mergeColouredParts(THREE, [
+    // The pad it stands on, so a crate never looks like it is floating on the
+    // plinth it was placed on.
+    paint(THREE, box(THREE, { w: 1.06, d: 1.12, y0: 0, y1: 0.03, part: PART_FIXED }), [0.44, 0.45, 0.48]),
+    ...course(0.08, false), ...course(0.28, true), ...course(0.48, false), ...course(0.68, true),
+    paint(THREE, box(THREE, { w: 0.98, d: 0.98, y0: 0.03, y1: 0.08, part: PART_FIXED }), STEEL),
+    paint(THREE, box(THREE, { w: 0.98, d: 0.98, y0: 0.93, y1: 0.98, part: PART_FIXED }), TIMBER_DARK),
+    // Corner posts, taller than the courses they hold.
+    ...[[0.45, 0.45], [0.45, -0.45], [-0.45, 0.45], [-0.45, -0.45]].map(post),
+    // The quarantine ribbon: one band round the stack and a knot on the lid.
+    paint(THREE, box(THREE, { w: 1.0, d: 1.0, y0: 0.55, y1: 0.63, part: PART_FIXED }), RIBBON),
+    paint(THREE, box(THREE, { w: 0.16, d: 0.16, y0: 0.98, y1: 1.06, part: PART_CROWN }), RIBBON),
+  ]);
+}
+
+/**
+ * A survey mast carrying one folder's health grade.
+ *
+ * The grade has been a letter on a DOM label, which is a good place to read it
+ * and no place to see it: a city whose good and bad quarters are all the same
+ * height says nothing about itself from the air. The mast is the smallest
+ * possible object that can hold a height -- a shaft and a cap plate -- so it
+ * is visible over a district without standing in front of anything, and the
+ * grade is the plate's colour rather than a texture, so it reads at any range.
+ *
+ * Unit X/Z in [-0.5, 0.5], Y in [0, 1]; the caller scales Y by the district's
+ * own grade. The paint is near-white over a grey shaft so the instance colour
+ * *is* the grade, with no second multiplier to muddy it.
+ */
+export function gradeMastGeometry(THREE) {
+  const SHAFT = [0.78, 0.79, 0.82];
+  const PLATE = [1.0, 1.0, 1.0];
+  const COLLAR = [0.6, 0.61, 0.64];
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 0.34, d: 0.34, y0: 0, y1: 0.03, part: PART_FIXED }), COLLAR),
+    paint(THREE, box(THREE, { w: 0.16, d: 0.16, y0: 0.03, y1: 0.06, part: PART_FIXED }), COLLAR),
+    // The shaft: three tapering courses, so it reads as a mast and not as a
+    // post, and so a tall one has a silhouette rather than a rule.
+    paint(THREE, box(THREE, { w: 0.075, d: 0.075, y0: 0.06, y1: 0.42, part: PART_FIXED }), SHAFT),
+    paint(THREE, box(THREE, { w: 0.06, d: 0.06, y0: 0.42, y1: 0.72, part: PART_FIXED }), SHAFT),
+    paint(THREE, box(THREE, { w: 0.045, d: 0.045, y0: 0.72, y1: 0.95, part: PART_FIXED }), SHAFT),
+    // The cap plate: a wide, thin slab, the one part meant to be read.
+    paint(THREE, box(THREE, { w: 0.46, d: 0.46, y0: 0.95, y1: 0.98, part: PART_FIXED }), PLATE),
+    paint(THREE, box(THREE, { w: 0.3, d: 0.3, y0: 0.98, y1: 1.0, part: PART_FIXED }), PLATE),
+  ]);
+}
+
+/**
+ * One column of the census: a ledger pillar with a stepped cap, standing where
+ * a reader can walk between two builds and see the change.
+ *
+ * Unit X/Z in [-0.5, 0.5], Y in [0, 1]; the caller scales Y by that build's
+ * total for this signal. The plinth and the cap are wider than the shaft so a
+ * short column still reads as a column and a tall one still reads as a
+ * record rather than as a crane.
+ */
+export function censusColumnGeometry(THREE) {
+  const STONE = [0.7, 0.68, 0.63];
+  const STONE_DARK = [0.52, 0.5, 0.47];
+  const CAP = [0.9, 0.87, 0.8];
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 0.86, d: 0.86, y0: 0, y1: 0.035, part: PART_FIXED }), STONE_DARK),
+    paint(THREE, box(THREE, { w: 0.68, d: 0.68, y0: 0.035, y1: 0.07, part: PART_FIXED }), STONE),
+    paint(THREE, box(THREE, { w: 0.56, d: 0.56, y0: 0.07, y1: 0.94, part: PART_FIXED }), STONE),
+    paint(THREE, box(THREE, { w: 0.66, d: 0.66, y0: 0.94, y1: 0.97, part: PART_FIXED }), STONE_DARK),
+    paint(THREE, box(THREE, { w: 0.78, d: 0.78, y0: 0.97, y1: 1.0, part: PART_FIXED }), CAP),
+  ]);
+}
+
+/**
+ * One folder, plotted on the main sequence: a low disc with a raised rim, the
+ * marker a scatter plot is made of, sized by how many files the folder holds.
+ *
+ * Unit X/Z in [-0.5, 0.5], Y in [0, 0.5] so the dot sits on the plane it is
+ * plotted against rather than standing off it as a building would.
+ */
+export function mainSequenceDotGeometry(THREE) {
+  const DOME = [0.94, 0.95, 0.98];
+  const RIM = [0.6, 0.63, 0.68];
+  return mergeColouredParts(THREE, [
+    paint(THREE, cylinder(THREE, { rTop: 0.5, rBottom: 0.5, y0: 0, y1: 0.06, segments: 14, part: PART_FIXED }), RIM),
+    paint(THREE, dome(THREE, { radius: 0.44, y0: 0.06, height: 0.44, part: PART_FIXED }), DOME),
   ]);
 }

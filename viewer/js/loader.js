@@ -184,14 +184,40 @@ export class CitySource {
     return this.strings;
   }
 
-  /** Fetch one district chunk, memoised. */
+  /**
+   * Fetch one district chunk. The memo holds the promise, not the parsed
+   * chunk, so two callers that want the same district at the same moment
+   * share one request; a failure is not memoised.
+   */
   async chunk(districtId) {
-    if (this._chunks.has(districtId)) return this._chunks.get(districtId);
+    const held = this._chunks.get(districtId);
+    if (held) return held;
     const district = this.districts.find((d) => d.id === districtId);
     if (!district) return null;
-    const chunk = await getJSON(this.base, district.chunk);
-    this._chunks.set(districtId, chunk);
-    return chunk;
+    const pending = getJSON(this.base, district.chunk);
+    this._chunks.set(districtId, pending);
+    try {
+      const chunk = await pending;
+      this._chunks.set(districtId, chunk);
+      return chunk;
+    } catch (error) {
+      this._chunks.delete(districtId);
+      throw error;
+    }
+  }
+
+  /**
+   * Forget one district chunk. The streamer calls this as a district leaves
+   * the camera-resident working set: holding every chunk for the life of the
+   * page is what made a streaming city a loaded one.
+   */
+  release(districtId) {
+    this._chunks.delete(districtId);
+  }
+
+  /** Districts whose chunk is currently held. */
+  chunked() {
+    return [...this._chunks.keys()];
   }
 
   districtName(district) {

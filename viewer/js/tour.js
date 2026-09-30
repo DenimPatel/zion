@@ -5,10 +5,18 @@
  * file, it is the repo's own report card. Its table is the search affordance:
  * clicking a row flies you to that building.
  *
+ * It also opens with the orientation brief (analyzer/emit.py::_orientation):
+ * what the repository appears to be, where to start reading it, who to ask, the
+ * files to worry about, and -- the half that matters most -- what the analyzer
+ * was unable to tell the reader about this particular history.
+ *
  * The tour is the 30-second "show me this repo" answer: one cinematic stop per
  * district, with a caption built from the same numbers the skyline is built
  * from.
  */
+
+import { columnIndex } from './facets.js';
+import { CENSUS_SIGNALS } from './city.js';
 
 export class CityHall {
   constructor(source, dom) {
@@ -53,12 +61,22 @@ export class CityHall {
 
     const summary = document.createElement('p');
     summary.className = 'hall-summary';
+    // Documentation is not repeated here: the orientation block below answers
+    // it with a count and something to do about it, and a number that appears
+    // twice in one report reads as emphasis rather than as a second answer.
     summary.textContent =
       `${stats.fileCount.toLocaleString()} buildings in ${stats.districtCount} districts · ` +
       `${stats.logicalLoc.toLocaleString()} logical lines · ` +
-      `${Math.round(stats.docCoverage * 100)}% of files documented · ` +
       `${stats.districtsWithReadme} of ${stats.districtsTotal} districts have a README.`;
     this.body.append(summary);
+
+    // The brief, before the grade and the tables: it is the question a reader
+    // walked into this building to ask.
+    const orientation = manifest.orientation;
+    if (orientation) {
+      this._orientation(orientation, s);
+      this._cloneCoverage(manifest, s);
+    }
 
     // The whole city's grade, by the same rule as every folder's.
     const cityGrade = manifest.grade;
@@ -175,10 +193,296 @@ export class CityHall {
     this._dependencyMatrix(manifest, s);
     this._folderHealth(manifest);
     this._harbour(manifest, s);
+    this._census(manifest);
 
     this.panel.hidden = false;
   }
 }
+
+/**
+ * The orientation brief (analyzer/emit.py::_orientation): what this city is,
+ * where to start, who to ask, what to fear, and -- the half that matters most --
+ * what the analyzer could not tell the reader about this repository's history.
+ *
+ * Every name passes through the string table, and every row that names a file
+ * holds that file's building id rather than its path, so this block reads the
+ * same way a locked city's every other panel does: names withheld, numbers and
+ * structure intact. The name behind an id lives in `index.json`
+ * (`analyzer/emit.py::INDEX_COLUMNS`), which main.js fetches before City Hall
+ * can be opened, so the tables fill on a resolved promise rather than a load.
+ *
+ * `heaviest` is deliberately not rendered: the "Largest files" table below is
+ * the same ten files by the same rule, and a report that lists them twice reads
+ * as two findings rather than as one restated.
+ */
+CityHall.prototype._orientation = function _orientation(o, s) {
+  // The analyzer's own words for a risk are legend ids ("hotspots oversized",
+  // `_risk_reasons`), so the reader is told which signals fired and can look
+  // each one up in the City Guide instead of being told "risky" and nothing
+  // else. `LEGEND_SPEC`'s labels are whole sentences and would fill the table,
+  // so these are the short names -- one per id the analyzer can put there.
+  const RISK_SIGNALS = {
+    zombie: 'a zombie', hotspots: 'a hotspot', oversized: 'oversized',
+    defects: 'defect-prone', untested: 'risky and untested', hubs: 'a hub',
+    cycles: 'in an import cycle', orphans: 'possibly dead code',
+    knowledge: 'its owner has left', codes: 'breaks a declared building code',
+    debt: 'written-down debt',
+  };
+  const why = (reasonIdx) =>
+    s(reasonIdx)
+      .split(' ')
+      .map((id) => RISK_SIGNALS[id] || id)
+      .join(' · ');
+
+  const heading = document.createElement('h3');
+  heading.textContent = 'What this city is';
+  this.body.append(heading);
+  const purpose = o.purpose >= 0 ? s(o.purpose) : '';
+  const lede = document.createElement('p');
+  lede.className = 'hall-summary';
+  lede.textContent = purpose
+    ? `Its own README opens with “${purpose}”. Everything below is measured from the code, not taken from that sentence.`
+    : 'No top-level README, so nobody has written down what this repository is for. What follows is measured from the code.';
+  this.body.append(lede);
+
+  const glance = document.createElement('table');
+  glance.className = 'hall-table';
+  for (const [label, value] of [
+    ['Documented', `${Math.round((o.docCoverage || 0) * 100)}%`],
+    ['Where to start', `${(o.entryPoints || []).length} files`],
+    ['Top risks', `${(o.topRisks || []).length} files`],
+  ]) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${escapeHtml(label)}</td><td class="num">${escapeHtml(value)}</td>`;
+    glance.append(tr);
+  }
+  this.body.append(glance);
+
+  const entries = (o.entryPoints || []).filter((id) => id >= 0);
+  if (entries.length) {
+    const h = document.createElement('h3');
+    h.textContent = 'Where to start (click a file to fly there)';
+    this.body.append(h);
+    const note = document.createElement('p');
+    note.className = 'hall-note';
+    note.textContent =
+      'The files that declare an entry point, most depended-on first. Everything else in the city hangs off these; ' +
+      'they are the shortest route from a newcomer to the shape of the thing.';
+    this.body.append(note);
+    this._buildingTable(entries, [
+      { label: 'file', path: true },
+      { label: 'lines', value: (row, col) => (row[col.loc] || 0).toLocaleString() },
+      { label: 'imported by', value: (row, col) => String(row[col.fanin] || 0) },
+      { label: 'documented', value: (row, col) => `${Math.round((row[col.doc] || 0) * 100)}%` },
+    ]);
+  }
+
+  const risks = (o.topRisks || []).filter(([id]) => id >= 0);
+  if (risks.length) {
+    const h = document.createElement('h3');
+    h.textContent = 'Top risks (click a file to fly there)';
+    this.body.append(h);
+    const note = document.createElement('p');
+    note.className = 'hall-note';
+    note.textContent =
+      'The files carrying the most architect’s signals at once. Each row names the signals, not a verdict: ' +
+      'the City Guide explains what every one of them means.';
+    this.body.append(note);
+    this._buildingTable(
+      risks.map(([id]) => id),
+      [
+        { label: 'file', path: true },
+        { label: 'lines', value: (row, col) => (row[col.loc] || 0).toLocaleString() },
+        { label: 'why', text: (row, col, id) => why((o.topRisks.find((r) => r[0] === id) || [])[1]) },
+      ]
+    );
+  }
+
+  const ask = (o.whoToAsk || []).filter(([name]) => name >= 0);
+  if (ask.length) {
+    const h = document.createElement('h3');
+    h.textContent = 'Who to ask';
+    this.body.append(h);
+    const note = document.createElement('p');
+    note.className = 'hall-note';
+    note.textContent =
+      'Recency-weighted authorship across the whole repository: what each person wrote, halved for every six ' +
+      'months since they last committed. The first name is the one to interrupt.';
+    this.body.append(note);
+    const table = document.createElement('table');
+    table.className = 'hall-table';
+    for (const [name, share] of ask) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${escapeHtml(s(name))}</td><td class="num">${Math.round((share || 0) * 100)}%</td>`;
+      table.append(tr);
+    }
+    this.body.append(table);
+  }
+
+  // The half no other surface says out loud: every legend entry the degeneration
+  // rules switched off, and where the analyzer gave a reason, the reason. An
+  // empty row in a city is otherwise indistinguishable from a quiet one.
+  const blind = (o.blind || []).map((idx) => s(idx)).filter(Boolean);
+  if (blind.length) {
+    const h = document.createElement('h3');
+    h.textContent = 'What this city cannot tell you';
+    this.body.append(h);
+    // The analyzer's reason for a disabled entry is one of its own `flags.notes`,
+    // and those notes are printed in full a few lines below. Repeating the
+    // sentence here would print the same paragraph twice on one screen, so a
+    // reason already on the page is left to the note and the line keeps the id.
+    const alreadySaid = new Set((this.source.manifest.stats.notes || []).map((idx) => s(idx)));
+    const said = blind.map((entry) => {
+      const cut = entry.indexOf(': ');
+      return cut >= 0 && alreadySaid.has(entry.slice(cut + 2)) ? entry.slice(0, cut) : entry;
+    });
+    const note = document.createElement('p');
+    note.className = 'hall-note';
+    note.textContent =
+      'This repository’s history is too degenerate for the following measurements, so the city draws nothing for ' +
+      'them and every table above is silent on them. Each line is a legend id; where the analyzer gave a reason, ' +
+      'the sentence itself is one of the notes printed below:';
+    this.body.append(note);
+    for (const entry of said) {
+      const p = document.createElement('p');
+      p.className = 'hall-summary';
+      p.textContent = entry;
+      this.body.append(p);
+    }
+  }
+};
+
+/**
+ * The clone pass's blind spots, stated where the twin links are read
+ * (`manifest.clones`, analyzer/emit.py::_clones_meta).
+ *
+ * A twin list that silently dropped pairs or skipped the biggest files is the one
+ * thing this project promises never to show, so the two limits are printed here
+ * rather than left for the reader to assume away. Neither threshold is quoted:
+ * the byte cap the analyzer used is not in the manifest, so the copy says "too
+ * large" instead of inventing a number.
+ */
+CityHall.prototype._cloneCoverage = function _cloneCoverage(manifest, s) {
+  const meta = manifest.clones;
+  if (!meta) return;
+  const dropped = meta.pairsTruncated || 0;
+  const skipped = (meta.oversizedSources || []).map((idx) => s(idx)).filter(Boolean);
+  if (!dropped && !skipped.length) return;
+  const h = document.createElement('h3');
+  h.textContent = 'Copied code: what was never compared';
+  this.body.append(h);
+  const note = document.createElement('p');
+  note.className = 'hall-summary';
+  const parts = [`${meta.pairs || 0} twin pairs found.`];
+  if (dropped) {
+    parts.push(
+      `Pairs are ranked and the strongest ${meta.pairCap} kept, so ${dropped} further ` +
+        `${dropped === 1 ? 'pair was' : 'pairs were'} dropped: the twin links in this city are the clearest ones, not all of them.`
+    );
+  }
+  if (skipped.length) {
+    parts.push(
+      `${skipped.length} source ${skipped.length === 1 ? 'file was' : 'files were'} too large to fingerprint at all, ` +
+        `so no twin could ever be found for ${skipped.length === 1 ? 'it' : 'them'}: ${skipped.join(', ')}.` +
+        (skipped.length >= meta.oversizedLimit ? ` That list is itself capped at ${meta.oversizedLimit}, so there may be more.` : '')
+    );
+  }
+  note.textContent = parts.join(' ');
+  this.body.append(note);
+};
+
+/**
+ * A table with one clickable row per building id.
+ *
+ * `columns` is `[{label, path?, text | value}]`: a `path` column takes the
+ * file's own path, a `text` column returns a string, and a `value` column is
+ * right-aligned as a number. Each column reads the index by name, never by
+ * position (`analyzer/emit.py::INDEX_COLUMNS`).
+ */
+CityHall.prototype._buildingTable = function _buildingTable(ids, columns) {
+  const source = this.source;
+  const table = document.createElement('table');
+  table.className = 'hall-table';
+  const head = document.createElement('tr');
+  for (const column of columns) {
+    // A right-aligned column's heading is right-aligned with it, the way the
+    // tables below this one do it.
+    const th = document.createElement('td');
+    if (column.value) th.className = 'num';
+    th.textContent = column.label;
+    head.append(th);
+  }
+  table.append(head);
+  this.body.append(table);
+  // A row that cannot be resolved is left out rather than filled with a zero:
+  // an unresolvable id is an emitter's problem, and printing "0 lines" for it
+  // would be a number the analyzer never produced.
+  source.index().then(
+    (rows) => {
+      const col = columnIndex(source.manifest.indexColumns);
+      const byId = new Map(rows.map((row) => [row[col.id], row]));
+      let missing = 0;
+      for (const id of ids) {
+        const row = byId.get(id);
+        if (!row) {
+          missing++;
+          continue;
+        }
+        const tr = document.createElement('tr');
+        tr.className = 'clickable';
+        tr.dataset.buildingRow = String(id);
+        const cell = (text, cls) => {
+          const td = document.createElement('td');
+          if (cls) td.className = cls;
+          td.textContent = text;
+          tr.append(td);
+        };
+        for (const column of columns) {
+          if (column.path) cell(source.s(row[col.path]) || source.s(row[col.name]) || `building ${id}`, 'path');
+          else if (column.text) cell(column.text(row, col, id), null);
+          else cell(column.value(row, col, id), 'num');
+        }
+        tr.addEventListener('click', () => this._flyToBuilding(id));
+        table.append(tr);
+      }
+      if (missing) {
+        const p = document.createElement('p');
+        p.className = 'hall-note';
+        p.textContent = `${missing} of ${ids.length} entries could not be resolved to a building and are not listed.`;
+        this.body.append(p);
+      }
+    },
+    () => {
+      // index.json is geometry, not text, and is present in every build; if it
+      // genuinely did not load there is nothing honest to put in these rows.
+    }
+  );
+  return table;
+};
+
+/**
+ * Fly to a building named by id.
+ *
+ * A building's record lives in its district's chunk, so a file the streamer has
+ * not made resident yet is reached through its own folder instead: the row
+ * still gets the reader to the right block, and the building opens itself as
+ * that block streams in.
+ */
+CityHall.prototype._flyToBuilding = function _flyToBuilding(id) {
+  if (!this.onTeleport) return;
+  const source = this.source;
+  const building = source.buildings.find((b) => b.id === id);
+  if (building) {
+    this.onTeleport({ kind: 'building', building });
+    return;
+  }
+  source.index().then((rows) => {
+    const col = columnIndex(source.manifest.indexColumns);
+    const row = rows.find((r) => r[col.id] === id);
+    const district = row && source.manifest.districts[row[col.district]];
+    if (district) this.onTeleport({ kind: 'district', district });
+  }, () => {});
+};
 
 /**
  * The dependency structure matrix: rows import columns. Only the folders with
@@ -334,10 +638,152 @@ CityHall.prototype._harbour = function _harbour(manifest, s) {
   this.body.append(table);
 };
 
+/**
+ * The census: this repository's own history, build over build.
+ *
+ * `census.json` keeps the totals of the last thirty builds into the *output
+ * directory*, one per commit, counts only. A first build therefore has exactly
+ * one entry, and the honest thing to print for one entry is a sentence saying
+ * so -- a one-row table of the current totals reads as a trend that does not
+ * exist yet, and a heading with nothing under it reads as a bug. The road map
+ * item was "census in City Hall and the report"; this is the City Hall half,
+ * and the empty case is stated rather than drawn.
+ *
+ * The signal names are `CENSUS_SIGNALS` from city.js, which is the one list
+ * that maps `analyzer/history.py::SIGNALS` to the key `history.py::totals`
+ * files it under -- schema, so it reads the same while the city is locked. A
+ * signal absent from this build's history is left out rather than drawn as
+ * zero, for the same reason the colonnade leaves it out.
+ */
+CityHall.prototype._census = function _census(manifest) {
+  const builds = manifest.census || [];
+  const h = document.createElement('h3');
+  h.textContent = 'Census: how this repository has been getting';
+  this.body.append(h);
+  if (builds.length < 2) {
+    const note = document.createElement('p');
+    note.className = 'hall-note';
+    note.textContent = builds.length
+      ? 'This is the first build in this output directory. Rebuild to start a census: every later build ' +
+        'into the same directory adds one row, and the columns below are what they will be compared on.'
+      : 'No census yet. Build this repository again into the same output directory and every build from ' +
+        'then on is counted here.';
+    this.body.append(note);
+    return;
+  }
+  const first = builds[0].totals || {};
+  const last = builds[builds.length - 1].totals || {};
+  // A census is a change, so a column that has never moved is not news; a
+  // signal the history does not carry at all is a different thing again and is
+  // left out entirely, rather than drawn as a column of zeroes.
+  const carried = CENSUS_SIGNALS.filter((signal) => builds.some((build) => signal.key in (build.totals || {})));
+  const columns = carried.filter((signal) => Number(last[signal.key] || 0) !== Number(first[signal.key] || 0));
+  const note = document.createElement('p');
+  note.className = 'hall-note';
+  note.textContent = `The last ${builds.length} builds into this output directory, oldest first. ` +
+    (columns.length
+      ? `${columns.length} of ${carried.length} tracked signals have moved since the first of them.`
+      : `None of the ${carried.length} tracked signals has moved since the first of them.`);
+  this.body.append(note);
+  if (!columns.length) return;
+  const table = document.createElement('table');
+  table.className = 'hall-table';
+  const head = document.createElement('tr');
+  head.innerHTML = '<td>signal</td><td class="num">first</td><td class="num">now</td><td class="num">change</td>';
+  table.append(head);
+  for (const signal of columns) {
+    const from = Number(first[signal.key] || 0);
+    const to = Number(last[signal.key] || 0);
+    const change = to - from;
+    const tr = document.createElement('tr');
+    // Rising is worse for every signal here; `files` and `loc` are in the table
+    // too and rising is not worse for them, so they are marked apart.
+    const neutral = signal.key === 'files' || signal.key === 'loc';
+    tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
+    tr.innerHTML = `<td>${escapeHtml(signal.name)}</td><td class="num">${from.toLocaleString()}</td>` +
+      `<td class="num">${to.toLocaleString()}</td>` +
+      `<td class="num">${change > 0 ? '+' : ''}${change.toLocaleString()}</td>`;
+    table.append(tr);
+  }
+  this.body.append(table);
+};
+
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
   );
+}
+
+/** "3 hotspots" / "1 hotspot": the caption's inline counts. */
+const files = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
+
+/**
+ * One sentence about a district, carrying the most interesting true thing about
+ * it.
+ *
+ * The caption used to be six counts in a row, which described a district the
+ * way a spreadsheet does. A tour is read once, in motion, so each stop gets the
+ * one thing a newcomer would want told about it, and the shape of the block
+ * only when nothing is wrong with it. Every claim below is a field on the
+ * district record (`analyzer/emit.py::_district_extras` and `_grade_fields`);
+ * where the record cannot support a claim the clause is not written, which is
+ * why the list is a ladder of `if`s rather than a template with holes in it.
+ */
+function districtCaption(district, s) {
+  const name = s(district.key) || `District ${district.id}`;
+  const claims = [];
+
+  if (district.zone === 'pain') {
+    claims.push('everything leans on it and almost none of it is abstract — the zone of pain, a listed building nobody can renovate without a flood map');
+  }
+  if (district.grade) {
+    // A grade is recomputed at the baseline the same way, so the pair says
+    // which way the folder is going rather than only where it is.
+    const score = district.score - district.baselineScore;
+    const moved = district.baselineGrade && district.baselineGrade !== district.grade
+      ? `, ${score > 0.5 ? 'up' : score < -0.5 ? 'down' : 'unchanged'} from ${district.baselineGrade} at the baseline`
+      : '';
+    claims.push(`health grade ${district.grade}${moved}`);
+  }
+  if (district.knowledgeRisks) {
+    claims.push(`${files(district.knowledgeRisks, 'file')} written by someone who has not committed here in six months, so the next change to ${district.knowledgeRisks === 1 ? 'it' : 'them'} is unguided`);
+  }
+  if (district.hotspots) {
+    claims.push(`${files(district.hotspots, 'hotspot')} — big, and changing faster than anything else around ${district.hotspots === 1 ? 'it' : 'them'}`);
+  }
+  if (district.cohesion === -1) {
+    claims.push('an island: nothing imports it and it imports nothing');
+  } else if (district.cohesion >= 0 && district.cohesion < 0.3) {
+    const share = Math.round(district.cohesion * 100);
+    claims.push(
+      `barely wired to itself — ${share < 1 ? 'almost none' : `only ${share}%`} of the imports touching this folder stay inside it, which is what a folder that wants splitting looks like`
+    );
+  }
+  if (district.untestedRisk) {
+    claims.push(`${files(district.untestedRisk, 'risky file')} in ${district.untestedRisk === 1 ? 'it' : 'them'} with no test at all`);
+  }
+  if (district.cycles) {
+    claims.push(`${files(district.cycles, 'import cycle')} running through it`);
+  }
+  if (!district.hasReadme && district.buildings) {
+    claims.push(
+      district.documented < district.buildings
+        ? `no README, and only ${district.documented} of ${district.buildings} files documented — nothing in here explains itself to a newcomer`
+        : 'no README — nothing in this folder explains itself to a newcomer'
+    );
+  }
+
+  if (!claims.length) {
+    return (
+      `${name} — ${files(district.buildings, 'building')} and ` +
+      `${district.logicalLoc.toLocaleString()} logical lines, ${district.documented} of them documented. ` +
+      'An ordinary block: no hotspot, no absent owner, no cycle and no untested-risk file among them.'
+    );
+  }
+  // One claim is the headline; a second is its own sentence, so a stop reads as
+  // two thoughts rather than as a list with commas in it.
+  const second = claims[1] ? ` ${claims[1][0].toUpperCase()}${claims[1].slice(1)}.` : '';
+  return `${name} — ${claims[0]}.${second}`;
 }
 
 /**
@@ -407,17 +853,28 @@ export class Tour {
     this.route = null;
     this.phase = 'lead';
     this.elapsed = 0;
+    // The memo behind `stops`, and the `source.locked` value it was built at.
+    this._stops = null;
+    this._stopsLocked = null;
   }
 
   /**
-   * One stop per district, carrying that district's numbers as the caption.
+   * One stop per district, carrying a sentence about it as the caption.
    *
    * Capped at `MAX_TOUR_STOPS`, sampled evenly, because a 320-district city
    * should still produce a watchable tour.
+   *
+   * Memoised, because this rebuilt every stop, eye point, target and caption on
+   * every read -- and the self-test reads it three times. The memo is keyed on
+   * `source.locked` as well, because the captions carry district names: without
+   * that, a reader who unlocked the city mid-session would be left touring a
+   * set of captions that still said "(locked)" forever.
    */
   get stops() {
-    const manifest = this.source.manifest;
-    const s = (i) => this.source.s(i);
+    const source = this.source;
+    if (this._stops && this._stopsLocked === source.locked) return this._stops;
+    const manifest = source.manifest;
+    const s = (i) => source.s(i);
     const all = manifest.districts;
     const districts =
       all.length <= MAX_TOUR_STOPS
@@ -426,7 +883,7 @@ export class Tour {
             all[Math.floor((i * all.length) / MAX_TOUR_STOPS)]
           );
     this.sampledFrom = all.length;
-    return districts.map((district) => {
+    const stops = districts.map((district) => {
       const [x, z, w, h] = district.rect;
       const span = Math.max(w, h);
       const height = Math.max(24, district.skyline.maxHeight);
@@ -434,15 +891,12 @@ export class Tour {
         district,
         eye: [x + w / 2 - span * 0.42, height * 1.35 + 18, z + h / 2 + span * 0.5],
         target: [x + w / 2, height * 0.35, z + h / 2],
-        caption:
-          `${s(district.key)} — ${district.buildings} buildings, ` +
-          `${district.logicalLoc.toLocaleString()} logical lines, ` +
-          `${district.documented} documented, ` +
-          `${district.testFiles} test files, ` +
-          `${district.dataFiles} data files, ` +
-          `${district.hasReadme ? 'has a README' : 'no README'}.`,
+        caption: districtCaption(district, s),
       };
     });
+    this._stops = stops;
+    this._stopsLocked = source.locked;
+    return stops;
   }
 
   start() {

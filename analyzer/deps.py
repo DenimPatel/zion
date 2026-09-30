@@ -53,7 +53,7 @@ NODE_BUILTINS = {
     "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
     "worker_threads", "zlib",
 }
-# `sys.stdlib_module_names` is Python 3.10+; the fallback keeps a 3.9 build
+# `sys.stdlib_module_names` is Python 3.10+; the fallback keeps a 3.9/3.10 build
 # from mistaking the standard library for third-party trade.
 _FALLBACK_STDLIB = {
     "abc", "argparse", "array", "ast", "asyncio", "base64", "binascii", "bisect", "builtins", "bz2",
@@ -69,8 +69,22 @@ _FALLBACK_STDLIB = {
     "traceback", "tracemalloc", "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv",
     "warnings", "wave", "weakref", "webbrowser", "xml", "xmlrpc", "zipfile", "zipimport", "zlib", "zoneinfo",
 }
+# What 3.10, 3.11 and 3.12 added on top of the 3.9 set.  (3.12 added no new
+# top-level module: it removed distutils, imp, asynchat, asyncore and smtpd.)
+# `_asyncio` is a private C module of the 3.10+ set, and `graphlib`/`tomllib`
+# are the public ones a 3.9 fallback most often mistakes for third-party trade.
+_LATER_STDLIB = {
+    "aifc", "asynchat", "asyncore", "audioop", "cgitb", "chunk", "crypt", "graphlib",
+    "imghdr", "mailcap", "msilib", "nis", "nntplib", "ossaudiodev", "pipes", "smtpd",
+    "sndhdr", "spwd", "sunau", "telnetlib", "tomllib", "uu", "xdrlib", "_asyncio",
+}
 _stdlib = getattr(sys, "stdlib_module_names", None)
-PY_STDLIB = (set(_stdlib) if _stdlib is not None else _FALLBACK_STDLIB) | {"__future__"}
+# Every builtin C module is standard library on any interpreter, so a 3.9/3.10
+# build gets the private names (`_abc`, `_io`, `_sre`, ...) for free.
+PY_STDLIB = (
+    set(_stdlib) if _stdlib is not None
+    else _FALLBACK_STDLIB | _LATER_STDLIB | set(sys.builtin_module_names)
+) | {"__future__"}
 # Namespace packages whose distribution name is the first three segments.
 PY_NAMESPACES = {"google", "azure"}
 # Declared to be run, not imported: never "unused".
@@ -121,8 +135,8 @@ def _requirements(text: str) -> set[str]:
 def _pyproject(text: str) -> set[str]:
     try:
         import tomllib
-    except ImportError:  # pragma: no cover - Python < 3.11
-        return set()
+    except ImportError:  # tomllib is Python 3.11+; this repo supports 3.9
+        return _pyproject_regex(text)["names"]
     try:
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, ValueError):
@@ -130,10 +144,17 @@ def _pyproject(text: str) -> set[str]:
     names: set[str] = set()
     project = data.get("project") or {}
     specs = list(project.get("dependencies") or [])
-    for group in (project.get("optional-dependencies") or {}).values():
-        specs.extend(group or [])
-    for group in (data.get("dependency-groups") or {}).values():
-        specs.extend(s for s in group or [] if isinstance(s, str))
+    optional = project.get("optional-dependencies") or {}
+    for group in (optional.values() if isinstance(optional, dict) else []):
+        specs.extend(s for s in (group or []) if isinstance(s, str))
+    # PEP 735 allows `[dependency-groups]` as a table or as an array of tables;
+    # a real parser reads both shapes, so neither may raise here.
+    groups = data.get("dependency-groups") or []
+    if isinstance(groups, dict):
+        groups = list(groups.values())
+    for group in groups:
+        entries = group.get("dependencies") or [] if isinstance(group, dict) else group or []
+        specs.extend(s for s in entries if isinstance(s, str))
     for spec in specs:
         if isinstance(spec, str):
             match = _REQ_LINE.match(spec)
@@ -146,6 +167,140 @@ def _pyproject(text: str) -> set[str]:
     for table in tables:
         names.update(normalize(key) for key in table if key.lower() != "python")
     return names
+
+
+# --------------------------------------------------------------------------
+# pyproject.toml without tomllib
+# --------------------------------------------------------------------------
+# This is a regex reader, not a TOML parser, and does not pretend to be one: it
+# reads the four tables that carry dependencies -- `[project].dependencies`, the
+# `[project.optional-dependencies]` groups, the PEP 735 `[dependency-groups]`
+# and `[tool.poetry]` -- and leaves everything else alone.  A malformed file
+# must not be able to fail the build, so every step is best-effort: whatever is
+# understood is returned and the rest is skipped.
+_TOML_TABLE = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+_TOML_PAIR = re.compile(r"^\s*(.+?)\s*=\s*(.*)$")
+_TOML_STRING = re.compile(r'"""(.*?)"""|"(?:[^"\\]|\\.)*"|\'[^\']*\'', re.DOTALL)
+_TOML_BARE_KEY = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# `name = ["a", "b"]` inside a one-line inline table (`optional-dependencies`).
+_TOML_INLINE_GROUP = re.compile(r"([A-Za-z0-9_.\-]+)\s*=\s*\[([^\]]*)\]")
+
+
+def _toml_key(raw: str) -> str:
+    """A table or key name, unquoted; "" when it is not one we can read."""
+    key = raw.strip()
+    if len(key) > 1 and key[0] == key[-1] and key[0] in "\"'":
+        key = key[1:-1].strip()
+    return key if _TOML_BARE_KEY.match(key) else ""
+
+
+def _toml_strings(text: str) -> list[str]:
+    """Every string literal in `text`, with the quotes off."""
+    out: list[str] = []
+    for match in _TOML_STRING.finditer(text):
+        raw = match.group(1)
+        if raw is None:
+            raw = match.group(0)[1:-1]
+        out.append(raw)
+    return out
+
+
+def _brackets(value: str) -> int:
+    """Unclosed `[` count: 0 once a multi-line array is complete."""
+    return value.count("[") - value.count("]")
+
+
+def _add_specs(names: set[str], text: str) -> None:
+    """Requirement strings -> distribution names, markers and extras and all.
+
+    `_REQ_LINE` stops at the first character that cannot be part of a name, so
+    `requests[socks]>=2` and `tomli; python_version < "3.11"` both name the
+    distribution they declare.  An inline table is not a requirement, so
+    everything from its opening brace on is another entry's business (PEP 735's
+    `{include-group = "lint"}` is a reference, not a distribution).
+    """
+    for spec in _toml_strings(text.split("{", 1)[0]):
+        match = _REQ_LINE.match(spec)
+        if match:
+            names.add(normalize(match.group(1)))
+
+
+def _is_poetry_table(table: tuple[str, ...]) -> bool:
+    """`[tool.poetry.dependencies]`, `[...dev-dependencies]`, a group."""
+    if table[:3] in (("tool", "poetry", "dependencies"), ("tool", "poetry", "dev-dependencies")):
+        return True
+    return table[:3] == ("tool", "poetry", "group") and table[4:5] == ("dependencies",)
+
+
+def _is_spec_table(table: tuple[str, ...], key: str) -> bool:
+    """A table whose values are requirement strings rather than names."""
+    if table[:2] == ("project", "optional-dependencies"):
+        return True
+    if table[:1] == ("dependency-groups",):
+        return True
+    return table == ("project",) and key in (
+        "dependencies", "dev-dependencies", "optional-dependencies", "requires",
+    )
+
+
+def _pyproject_regex(text: str) -> dict:
+    """`{"names": set[str], "requires_python": str}` read with regexes.
+
+    `requires_python` is read so it is never mistaken for a dependency (it is
+    the same reason the poetry tables skip their `python` entry).  Never raises.
+    """
+    names: set[str] = set()
+    requires = ""
+    table: tuple[str, ...] = ()
+    pending: tuple[str, ...] | None = None  # the multi-line array being collected
+    buffer = ""
+    for raw in text.splitlines():
+        if pending is not None:
+            # Inside an array: comment lines are the only ones to skip, and only
+            # a string literal could hide one (documented, not defended against).
+            if not raw.strip() or raw.strip().startswith("#"):
+                continue
+            buffer += " " + raw.strip()
+            if _brackets(buffer) <= 0:
+                _add_specs(names, buffer)
+                pending, buffer = None, ""
+            continue
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        header = _TOML_TABLE.match(line)
+        if header:
+            if pending is not None:  # the array never closed: keep what it had
+                _add_specs(names, buffer)
+                pending, buffer = None, ""
+            table = tuple(_toml_key(part) for part in header.group(1).split("."))
+            continue
+        pair = _TOML_PAIR.match(line)
+        if not pair:
+            continue
+        key = _toml_key(pair.group(1))
+        if not key:
+            continue
+        value = pair.group(2).strip()
+        if table == ("project",) and key == "requires-python":
+            requires = value.strip("\"'")
+            continue
+        if _is_poetry_table(table):
+            # Poetry writes `name = "^1.2"`, `name = {version = "^1.2"}` or
+            # `name = ["^1.2", "!=1.3"]`: the key is always the distribution.
+            if key.lower() not in ("python", "requires-python"):
+                names.add(normalize(key))
+            continue
+        if _is_spec_table(table, key):
+            if value.startswith("{"):
+                for group in _TOML_INLINE_GROUP.finditer(value):
+                    _add_specs(names, group.group(2))
+            elif value.startswith("["):
+                if _brackets(value) <= 0:
+                    _add_specs(names, value)
+                else:
+                    pending, buffer = table + (key,), value
+    return {"names": names, "requires_python": requires}
 
 
 def _package_json(text: str) -> set[str]:
@@ -238,6 +393,11 @@ def finalize_deps(analysis) -> None:
     packages: dict[tuple[str, str], Package] = {}
 
     for record in files:
+        # A vendored bundle is not this repository's trade: webpack's runtime in
+        # `*.min.js` would otherwise show up as a package the author chose.
+        if is_vendored(record.rel):
+            record.packages = []
+            continue
         found: list[tuple[str, str]] = []
         if record.language == "python":
             for spec in record.raw_imports:
@@ -251,8 +411,9 @@ def finalize_deps(analysis) -> None:
         names: list[str] = []
         for ecosystem, name in found:
             key = (ecosystem, normalize(name))
-            package = packages.setdefault(key, Package(name=name, ecosystem=ecosystem))
-            package.files.add(record.rel)
+            if key not in packages:
+                packages[key] = Package(name=name, ecosystem=ecosystem)
+            packages[key].files.add(record.rel)
             if name not in names:
                 names.append(name)
         record.packages = names

@@ -11,11 +11,13 @@ not count lines.  Silo height has to come from logical rows, so:
   * JSONL    -> record count.
 
 Files are read in chunks with a small state machine, so a multi-gigabyte data
-asset costs constant memory.
+asset costs constant memory -- and each file is read exactly **once**: the
+physical line count rides the same pass as the row count.
 """
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 
@@ -24,9 +26,41 @@ from . import ParseResult
 CHUNK = 1 << 16
 
 
-def _count_delimited(path: str, delimiter: str) -> int:
+class _LineTally:
+    """Physical lines, counted in the same pass that counts the rows.
+
+    A data file is streamed once; counting newlines in a second pass would
+    double the I/O of every silo in the city for a number only the report reads.
+    The two feeds differ in one place: a text-mode iterator already yields a
+    final line that has no newline of its own, while the byte-at-a-time JSON
+    scanner has to notice that itself.
+    """
+
+    __slots__ = ("lines", "partial", "seen")
+
+    def __init__(self) -> None:
+        self.lines = 0
+        self.partial = False
+        self.seen = False
+
+    def add_text_line(self) -> None:
+        """One line as yielded by a text-mode file iterator."""
+        self.seen = True
+        self.lines += 1
+
+    def add_chunk(self, chunk: bytes) -> None:
+        """One raw chunk, for the byte-at-a-time JSON scanner."""
+        self.seen = True
+        self.lines += chunk.count(b"\n")
+        self.partial = not chunk.endswith(b"\n")
+
+    def total(self) -> int:
+        return self.lines + 1 if self.partial and self.seen else self.lines
+
+
+def _count_delimited(path: str, delimiter: str, tally: _LineTally) -> int:
     with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
-        reader = csv.reader(fh, delimiter=delimiter)
+        reader = csv.reader(_tally_lines(fh, tally), delimiter=delimiter)
         total = 0
         try:
             for _ in reader:
@@ -36,20 +70,28 @@ def _count_delimited(path: str, delimiter: str) -> int:
     return max(0, total - 1)  # drop the header
 
 
-def _count_jsonl(path: str) -> int:
+def _tally_lines(fh, tally: _LineTally):
+    for line in fh:
+        tally.add_text_line()
+        yield line
+
+
+def _count_jsonl(path: str, tally: _LineTally) -> int:
     count = 0
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
+            tally.add_text_line()
             if line.strip():
                 count += 1
     return count
 
 
-def count_json_rows(path: str) -> tuple[int, int, int]:
+def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, int, int]:
     """Stream a JSON document and return (largest_top_level_array, keys, depth).
 
     ``largest_top_level_array`` is the row proxy; ``keys`` is the fallback for a
-    document that is a plain object of scalars.
+    document that is a plain object of scalars.  ``tally``, when given, collects
+    the physical line count from the same pass.
     """
     depth = 0
     in_string = False
@@ -68,12 +110,18 @@ def count_json_rows(path: str) -> tuple[int, int, int]:
     top_commas = 0
     top_has_element = False
 
+    # A multi-byte character split across two chunks decodes to a replacement
+    # character per chunk if each chunk is decoded on its own, so the decoder
+    # has to carry its state between chunks.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(CHUNK)
-            if not chunk:
-                break
-            for ch in chunk.decode("utf-8", errors="replace"):
+            text = decoder.decode(chunk, not chunk)
+            if tally is not None and chunk:
+                tally.add_chunk(chunk)
+            for ch in text:
                 if in_string:
                     if escape:
                         escape = False
@@ -136,6 +184,9 @@ def count_json_rows(path: str) -> tuple[int, int, int]:
                 if depth == 1 and root_is_object and ch == ",":
                     expecting_key = True
 
+            if not chunk:
+                break
+
     if root_is_object is False:
         length = top_commas + 1 if top_has_element else 0
         largest = max(largest, length)
@@ -144,17 +195,18 @@ def count_json_rows(path: str) -> tuple[int, int, int]:
 
 
 def parse_data_file(path: str, language: str, ext: str) -> ParseResult:
-    """Parse a data file from disk with constant memory."""
+    """Parse a data file from disk with constant memory, in a single pass."""
     rows = 0
+    tally = _LineTally()
     try:
         if ext == ".csv":
-            rows = _count_delimited(path, ",")
+            rows = _count_delimited(path, ",", tally)
         elif ext == ".tsv":
-            rows = _count_delimited(path, "\t")
+            rows = _count_delimited(path, "\t", tally)
         elif ext in {".jsonl", ".ndjson"}:
-            rows = _count_jsonl(path)
+            rows = _count_jsonl(path, tally)
         elif ext in {".json", ".jsonc"}:
-            largest, keys, _depth = count_json_rows(path)
+            largest, keys, _depth = count_json_rows(path, tally)
             rows = max(largest, keys)
         elif ext == ".parquet":
             rows = 0
@@ -164,6 +216,7 @@ def parse_data_file(path: str, language: str, ext: str) -> ParseResult:
     return ParseResult(
         language=language,
         logical_loc=rows,          # for silos, height is rows
+        physical_lines=tally.total(),
         floors=[],                 # data files have no floors
         comment_lines=0,
         doc_lines=0,

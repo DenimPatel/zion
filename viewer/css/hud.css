@@ -1181,3 +1181,181 @@ body.panels-hidden #minimap:not(.collapsed) { opacity: 0.85; }
 #guide-lens-author[hidden] { display: none; }
 #guide-lens-key { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 7px; }
 #guide-lens-key span { display: inline-flex; align-items: center; gap: 4px; }
+
+/* ---------- Finding and teaching (W3b) ----------
+   The orientation brief, the blind-spot card, the worklist, the filter result
+   list and the relationship key. All of them answer a question the reader asked
+   in the first minute, so they live at the top of a panel rather than behind a
+   tab: what is this, what can it not tell me, what do I fix, what matched. */
+
+/* #filter-input's label. Visible rather than screen-reader-only, because the
+   placeholder is a syntax example and disappears the moment you type -- the one
+   moment a label should still be there. The `/` hint is on the same line because
+   it is the other way to do what this box does. */
+.filter-label {
+  display: block;
+  margin: 0 0 3px;
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+  cursor: text;
+}
+.filter-label-hint { color: var(--ink-dim); letter-spacing: 0.02em; text-transform: none; margin-left: 5px; }
+.filter-label-hint kbd { margin-right: 2px; }
+
+/* The generated help: one row per token, so the list can grow with the parser
+   instead of being maintained beside it. */
+#filter-help-body p { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.help-row { color: var(--ink-dim); }
+.help-row code { color: var(--ink); }
+
+/* A "what is this" block: a lede in the panel's own voice, then the facts. */
+.brief-lede {
+  margin: 0 0 7px !important;
+  font-size: 12.5px !important;
+  line-height: 1.5 !important;
+  color: var(--ink) !important;
+}
+.brief-label {
+  margin: 8px 0 3px;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.brief-list { margin: 0; padding: 0; list-style: none; }
+.brief-list li { margin: 2px 0; }
+.brief-more { margin: 4px 0 0; color: #7c8799; font-size: 10.5px; font-style: italic; }
+
+/* A clickable address, reusing the Health card's row so one file looks the same
+   wherever it is named. */
+.brief-item { display: block; width: 100%; margin: 2px 0; text-align: left; }
+.brief-item .why { display: block; color: var(--ink-dim); font-size: 10.5px; }
+.brief-item .num { float: right; margin-left: 6px; color: var(--ink-dim); font-family: var(--mono); }
+
+/* "Who to ask": a name, a share, and a bar the width of the bar before it. The
+   bar is the number, so the bar can be read without reading the number. */
+.share-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; font-size: 11px; }
+.share-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-track { flex: 1 1 auto; height: 6px; border-radius: 3px; background: rgba(148, 163, 184, 0.18); overflow: hidden; }
+.share-fill { display: block; height: 100%; background: linear-gradient(90deg, #6b86a8, #ffb347); }
+.share-value { font-family: var(--mono); font-size: 10.5px; color: var(--ink-dim); min-width: 34px; text-align: right; }
+
+/* A gap in the legend: what is not drawn, and what it would have taken. */
+.blind-row { border-top: 1px dashed rgba(148, 163, 184, 0.14); padding-top: 5px; margin-top: 5px; }
+.blind-row:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }
+.blind-name { color: var(--ink); font-size: 11px; }
+.blind-id { font-family: var(--mono); font-size: 10px; color: var(--ink-dim); }
+.blind-why { margin: 2px 0 0; color: #9aa3ad; font-size: 10.5px; line-height: 1.4; }
+
+/* The filter's answer: which files matched, in the order they are worth seeing. */
+#filter-results {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  max-height: 30vh;
+  overflow: auto;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.18);
+}
+#filter-results[hidden] { display: none; }
+#filter-results li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 6px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+#filter-results li:last-child { border-bottom: 0; }
+#filter-results li.active, #filter-results li:hover { background: rgba(255, 179, 71, 0.14); }
+#filter-results .r-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#filter-results .r-meta { color: var(--ink-dim); white-space: nowrap; }
+#filter-results .r-where { color: var(--accent); white-space: nowrap; }
+#filter-results li.empty { color: var(--ink-dim); font-style: italic; cursor: default; display: block; }
+
+/* Bucket chips: the numeric dimensions, read off the repository's own shape. */
+.chip-dim {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  margin: 0 4px 4px 0;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--panel-solid);
+  color: var(--ink-dim);
+  font: 10.5px var(--mono);
+  cursor: pointer;
+}
+.chip-dim:hover { color: var(--ink); border-color: rgba(148, 163, 184, 0.45); }
+.chip-dim.active { color: #0b1220; background: var(--accent); border-color: var(--accent); }
+.chip-dim .bar { display: inline-block; width: 22px; height: 6px; border-radius: 3px; background: rgba(148, 163, 184, 0.18); overflow: hidden; vertical-align: middle; }
+.chip-dim .bar > i { display: block; height: 100%; background: var(--accent-dim); }
+.chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 0;
+  max-width: 100%;
+  margin: 0 8px 4px 0;
+  padding-left: 7px;
+  border-left: 1px solid rgba(148, 163, 184, 0.18);
+}
+.chip-group-label { font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-dim); margin: 0 5px 0 0; }
+
+/* The two denominators, named where they are used. */
+.guide-denominator { margin: 6px 0 0 !important; line-height: 1.4; }
+.guide-denominator em { color: var(--accent); font-style: normal; }
+
+/* What the selected thing is connected to: the swatch is the colour the arcs
+   were actually drawn in, read from selection.js, so the key cannot drift. */
+#relationship-key { margin-top: 8px; }
+#relationship-key[hidden] { display: none; }
+#relationship-key h4 {
+  margin: 0 0 4px;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+#relationship-key .rel-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+#relationship-key .rel-name { color: var(--ink); min-width: 74px; }
+#relationship-key .rel-count { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--ink-dim); }
+#relationship-key .rel-count.truncated { color: var(--accent); }
+#relationship-key .rel-more { color: #ff9a2e; }
+#relationship-key .rel-empty { color: var(--ink-dim); font-size: 11px; font-style: italic; }
+
+/* The Highlight button's pressed state. The class was toggled in JS with no
+   style behind it, so the only feedback was the label's own text. */
+.g-highlight.active {
+  color: #0b1220;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* A real tablist: only the selected tab is in the page's tab order. */
+.guide-tabs button[tabindex="-1"] { color: var(--ink-dim); }
+
+/* ---------------------------------------------------------------------------
+   Reduced motion. The city is the content, so nothing here removes it -- the
+   camera stops easing to where it was already going, the beacons stop blinking
+   and the tour stops advancing itself. Every one of those is a movement the
+   reader did not ask for.
+   --------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .g-switch::after { transition: none; }
+  #loading { transition: none; }
+  #tour-progress-bar { transition: none; }
+  #loading .spinner { animation: none; }
+}

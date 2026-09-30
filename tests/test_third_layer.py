@@ -94,7 +94,8 @@ class ImpactTests(TempRepoCase):
         self.assertEqual(by_rel["app/top.py"].impact, 0)
         manifest = read_json(os.path.join(result.out_dir, "city.json"))
         columns = manifest["indexColumns"]
-        self.assertEqual(columns[-5:], ["impact", "fixes", "trend", "debt", "depth"])
+        # Append-only: pinned by position, so a later column cannot move it.
+        self.assertEqual(columns[16:21], ["impact", "fixes", "trend", "debt", "depth"])
         index = read_json(os.path.join(result.out_dir, "index.json"))
         rows = {row[columns.index("id")]: row for row in index}
         base_id = next(
@@ -311,7 +312,40 @@ class MirrorTests(unittest.TestCase):
         main = open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8").read()
         keys = main[main.index("const LEGEND_KEYS = {") : main.index("};", main.index("const LEGEND_KEYS = {"))]
         for entry in emit.LEGEND_SPEC:
-            self.assertRegex(keys, rf"\n  {entry[0]}: \{{", f"LEGEND_KEYS has no row for {entry[0]}")
+            entry_id = entry[0]
+            if entry_id in emit.LEGEND_SPEC_NO_LAYER:
+                # A legend entry with no form of its own is shown with an
+                # "always" badge rather than a switch, so it has no
+                # LEGEND_KEYS row to draw anything. It is still declared, which
+                # is what keeps a viewer from quietly losing the row.
+                self.assertNotRegex(keys, rf"\n  {entry_id}: \{{")
+                continue
+            self.assertRegex(keys, rf"\n  {entry_id}: \{{", f"LEGEND_KEYS has no row for {entry_id}")
+
+    def test_the_no_layer_set_is_declared_and_disjoint_from_the_layered_ones(self):
+        from analyzer import emit
+
+        ids = [entry[0] for entry in emit.LEGEND_SPEC]
+        self.assertEqual(len(ids), len(set(ids)), "a duplicate legend id")
+        for entry_id in emit.LEGEND_SPEC_NO_LAYER:
+            self.assertIn(entry_id, ids, f"{entry_id} is declared no-layer but is not a legend entry")
+        main = open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8").read()
+        keys = main[main.index("const LEGEND_KEYS = {") : main.index("};", main.index("const LEGEND_KEYS = {"))]
+        for entry_id in emit.LEGEND_SPEC_NO_LAYER:
+            self.assertNotRegex(keys, rf"\n  {entry_id}: \{{")
+
+    def test_no_layer_descriptions_still_complete_the_design_law(self):
+        """"X looks like Y because Z" -- including the rows that draw nothing."""
+        from analyzer import emit
+
+        for entry in emit.LEGEND_SPEC:
+            entry_id, label, unit, group, description = entry
+            if entry_id not in emit.LEGEND_SPEC_NO_LAYER:
+                continue
+            self.assertIn(" because ", description, f"{entry_id} states a fact, not a reason")
+            self.assertTrue(label.strip(), entry_id)
+            self.assertTrue(unit.strip(), entry_id)
+            self.assertIn(group, ("Size & shape", "Ground", "Construction & time", "People", "Civic", "Health", "Structure"), entry_id)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,76 @@ function metricList(rows) {
   return dl;
 }
 
+// The data a measurement needs before it means anything about one file. A
+// legend entry is switched off for the whole repository, so the honest question
+// per building is not "was it disabled" but "would it have had anything to say
+// about *this* file".
+const hasHistory = (b) => b.commits > 0;
+const hasAuthors = (b) => b.authorCount > 0;
+const hasDates = (b) => b.ageDays > 0 || b.recencyDays > 0;
+const hasSource = (b) => b.loc > 0;
+const hasFloors = (b) => b.floors > 0;
+const hasImports = (b) => (b.importsOut || 0) + (b.importInDegree || 0) > 0;
+const hasOwner = (b) => b.author >= 0;
+const hasTrade = (b) => Boolean(b.packages && b.packages.length);
+
+// Which of a disabled legend entry's data this building actually carries. The
+// keys are `analyzer/emit.py::LEGEND_SPEC` ids -- the same ids the analyzer
+// prints in front of its own reason. Entries that describe a form or a piece of
+// ground rather than a measurement (town_hall, parks, silos, monuments, roads,
+// regions, districts, district_area) are deliberately absent: they are never
+// switched off by a degeneration rule, and a file does not have a version of
+// them anyway.
+const BLIND_NEEDS = {
+  author_tint: hasAuthors, sole_tenant: hasAuthors, experts: hasAuthors,
+  churn: hasHistory, heat: hasHistory, hotspots: hasHistory, bugprone: hasHistory,
+  defects: hasHistory, reverts: hasHistory, trend: hasHistory, hidden_coupling: hasHistory,
+  district_coupling: hasHistory, delta: hasHistory, timeline: hasDates,
+  new_construction: hasDates, weathering: hasDates,
+  oversized: hasSource, orphans: hasSource, zombie: hasSource, codes: hasSource,
+  debt: hasSource, hubs: hasSource, clones: hasSource, codeowners: hasSource,
+  downtown: hasSource, complexity: hasFloors, untested: hasFloors,
+  imports: hasImports, cycles: hasImports, violations: hasImports,
+  instability: hasImports, impact: hasImports, knowledge: hasOwner, externals: hasTrade,
+};
+
+/**
+ * What this city cannot tell the reader about this one subject
+ * (`manifest.orientation.blind`, analyzer/emit.py::_orientation).
+ *
+ * Every legend entry the degeneration rules switched off, with the analyzer's
+ * own reason where it gave one, so an empty row is never read as "nothing to
+ * see" when in fact nothing was measured. `subject` is a building record, or
+ * null for a folder: a folder has no per-file data, so the honest scope for one
+ * is the whole city.
+ */
+function blindSpots(source, subject) {
+  const orientation = source.manifest.orientation;
+  const blind = (orientation && orientation.blind) || [];
+  const ids = subject
+    ? blind.filter((idx) => {
+        const text = source.s(idx);
+        const id = text.split(':')[0].trim();
+        return BLIND_NEEDS[id] ? BLIND_NEEDS[id](subject) : false;
+      })
+    : blind;
+  if (!ids.length) return;
+  root.append(el('h2', { textContent: 'What this report cannot tell you' }));
+  if (source.locked) {
+    root.append(el('p', { className: 'hint', textContent:
+      `${ids.length} measurement${ids.length === 1 ? ' is' : 's are'} switched off for this repository because its history is too degenerate to support ${ids.length === 1 ? 'it' : 'them'}. ` +
+      'Unlock the city to read which, and why.' }));
+    return;
+  }
+  root.append(el('p', { className: 'hint', textContent:
+    `${ids.length} measurement${ids.length === 1 ? '' : 's'} ${ids.length === 1 ? 'is' : 'are'} switched off for this repository, ` +
+    `so the city draws nothing for ${ids.length === 1 ? 'it' : 'them'} and this report is silent about ${ids.length === 1 ? 'it' : 'them'}. ` +
+    'Each line is a legend id and, where the analyzer gave one, why it gave up:' }));
+  const list = el('div', { className: 'floor-list' });
+  for (const idx of ids) list.append(el('span', { className: 'chip-btn', textContent: source.s(idx) }));
+  root.append(list);
+}
+
 function sparkline(activity) {
   if (!activity || !activity.length || !activity.some((v) => v > 0)) return null;
   const max = Math.max(1, ...activity);
@@ -129,6 +199,23 @@ export async function renderBuilding(source, id) {
   if (flags.authorship && building.experts && building.experts.length) {
     rows.push(['who to ask', building.experts.map(([n]) => source.s(n)).join(', ')]);
   }
+  if (flags.authorship && building.authorCount > 1 && building.ownershipGini != null) {
+    const gini = building.ownershipGini;
+    rows.push(['ownership spread', `Gini ${gini.toFixed(2)} — ${
+      gini >= 0.8
+        ? 'effectively one person’s file'
+        : gini >= 0.5
+          ? 'one person leads, the rest contributed around them'
+          : 'roughly an even split between everyone who touched it'
+    } (0.00 would be perfectly even; 1.00 is one author)`]);
+  }
+  if (flags.age && flags.imports && flags.tests && building.zombie) {
+    rows.push(['zombie', 'yes — in the oldest quarter of this repository’s life, nothing imports it, no test covers it and nothing starts there. All four together is a file kept out of habit']);
+  }
+  // More than one commit, or the ratio is structurally zero rather than measured.
+  if (flags.defects && building.commits > 1) {
+    rows.push(['reverted', `${Math.round((building.revertRatio || 0) * 100)}% — ${building.revertCommits || 0} of ${building.commits} commits took the change back`]);
+  }
   if (flags.codeowners) {
     const declared = (building.declaredOwners || []).map((i) => source.s(i)).join(' ') || 'no rule';
     rows.push(['CODEOWNERS', `${declared}${building.ownerDrift ? ' (drifted: they did not write it)' : ''}`]);
@@ -187,10 +274,27 @@ export async function renderBuilding(source, id) {
   try {
     const detail = await source.detail(building);
     if (detail.floors && detail.floors.length) {
+      // Which of the file's own definitions its linked tests name, and which of
+      // the rest are complex enough to be worth naming
+      // (analyzer/testmap.py::_attribute_floors). Both are string-table
+      // indices like every other name, so a locked city resolves neither and
+      // the markers correctly disappear rather than landing on "".
+      const names = (indices) => new Set((indices || []).map((i) => source.s(i)).filter(Boolean));
+      const tested = names(building.testedFloors);
+      const risky = names(building.untestedRiskyFloors);
+      if (risky.size) {
+        root.append(el('h2', { textContent: 'Covered floor by floor' }));
+        root.append(el('p', { className: 'hint', textContent:
+          `${risky.size} of this file's definitions ${risky.size === 1 ? 'is' : 'are'} complex enough to be worth a test and no linked test names ${risky.size === 1 ? 'it' : 'them'}. ` +
+          'A file is tested by having a test at all; coverage is the finer question, and it is the one that decides whether the next change to a 200-line function is checked.' }));
+      }
       root.append(el('h2', { textContent: 'Floors' }));
       const list = el('div', { className: 'floor-list' });
       for (const floor of detail.floors) {
-        const name = (source.s(floor.name) || '(anonymous)') + (floor.isEntrypoint ? ' ⭐' : '');
+        const resolved = source.s(floor.name);
+        const name = (resolved || '(anonymous)') + (floor.isEntrypoint ? ' ⭐' : '');
+        const mark = resolved && risky.has(resolved) ? ' · untested'
+          : resolved && tested.has(resolved) ? ' · tested' : '';
         list.append(
           el('div', { className: 'floor-row' }, [
             el('span', { className: 'floor-name', textContent: name }),
@@ -198,7 +302,7 @@ export async function renderBuilding(source, id) {
             el('span', { className: 'floor-loc', textContent: `${floor.loc} lines` }),
             el('span', {
               className: 'floor-kind',
-              textContent: floor.complexity ? `complexity ${floor.complexity}` : '',
+              textContent: floor.complexity ? `complexity ${floor.complexity}${mark}` : mark.trim(),
             }),
           ])
         );
@@ -230,6 +334,7 @@ export async function renderBuilding(source, id) {
       root.append(list);
     }
   }
+  blindSpots(source, building);
 }
 
 export async function renderDistrict(source, id) {
@@ -261,6 +366,21 @@ export async function renderDistrict(source, id) {
     rows.push(['afferent coupling (Ca)', `${district.ca || 0} file(s) elsewhere import something here`]);
     rows.push(['efferent coupling (Ce)', `${district.ce || 0} file(s) here import something elsewhere`]);
     if (district.instability >= 0) rows.push(['instability Ce/(Ca+Ce)', district.instability.toFixed(2)]);
+    // Cohesion answers a different question from coupling, and the difference is
+    // the useful part: coupling says how busy the boundary is, cohesion says how
+    // much of that traffic stays inside. A folder with high coupling and low
+    // cohesion is a namespace, not a module, and that is a split candidate.
+    if (district.cohesion === -1) {
+      rows.push(['cohesion', 'an island — nothing imports this folder and it imports nothing']);
+    } else if (district.cohesion >= 0) {
+      rows.push(['cohesion', `${Math.round(district.cohesion * 100)}% of the imports touching this folder stay inside it` +
+        (district.cohesion < 0.3 ? ' — a split candidate: the folder name promises a cohesion the code does not have' : '')]);
+    }
+    const sccs = (source.manifest.dependencies || {}).sccs || [];
+    const component = district.scc >= 0 ? sccs[district.scc] : null;
+    if (component && component.length) {
+      rows.push(['folder cycle', `${component.length} folders import each other in a loop — none of them can be understood, tested or released on its own, whatever their size`]);
+    }
     if (flags.layering) rows.push(['layering violations', String(district.violations || 0)]);
   }
   if (flags.tests && district.sourceFiles) {
@@ -376,6 +496,10 @@ export async function renderDistrict(source, id) {
 
   root.append(filesHeading, filesList);
   renderFiles(null);
+  // Last, because it is the frame around everything above rather than another
+  // fact about this folder: a reader who stops here should finish knowing what
+  // the report did not measure.
+  blindSpots(source, null);
 }
 
 async function unlockFlow(source) {

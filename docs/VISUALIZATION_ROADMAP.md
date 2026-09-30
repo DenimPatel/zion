@@ -34,6 +34,22 @@ self-test adds `impact-rings`, `impact-switch`, `third-lenses-recolour`, `query-
 
 ### Suggested next, by theme
 
+> **Status of this section: superseded.** These 24 items (F4–F7, G3–G6, H2–H5,
+> I2–I5, J1–J5, K1–K3) have **no build order, no acceptance criteria and no
+> estimates**, unlike the S-items' nine-field template further down, and that gap
+> is the reason they rotted. `docs/FEATURE_IMPROVEMENTS.md` is now the
+> authoritative backlog: 175 items `Z-001`…`Z-175` in nine tracks, each with its
+> `file:line`, its emit-contract change, a size and the invariant at risk. The
+> section is kept, not deleted, because it is where the *reasoning* for these
+> ideas lives and several of them are now the Z-items under a different name.
+>
+> Three of the 24 have shipped since this list was written and are marked below
+> with the evidence; the other 21 are open. Mapping onto the current backlog:
+> F4→Z-047 (shipped), G6→Z-075 (shipped), H2→Z-070 (shipped), I2→Z-088 (partial),
+> F6→Z-071, G3–G5→Z-067/Z-068/Z-077, H4→Z-076, I3→Z-069, J1→Z-119, J2→Z-141,
+> K1→Z-033, J4→Z-136, K2→declined (needs a hosted export), K3→declined (see §7 of
+> that file).
+
 Each follows the same pattern -- one pass, one flag, one legend row, one prop or lens -- and names the city
 analogy that would carry it. Rough order of value per effort within each theme.
 
@@ -48,7 +64,10 @@ analogy that would carry it. Rough order of value per effort within each theme.
   to show "this pull request reaches N files in M folders" and flood the whole set. Analogy: the flood of a
   release, not of one file. A natural `--fail-on impact-up`.
 - F7 *Temporal coupling strength* (support and confidence of co-change pairs, not just counts), so the rings grade
-  "always changes with" apart from "sometimes".
+  "always changes with" apart from "sometimes". **Still open.** The rings are graded, but by *count* against the
+  busiest pair in the repository (`selection.js:297`, `sqrt(shared / busiest)`), which is a thickness, not a
+  support-and-confidence measure. Nothing here says *how long* the coupling has held or whether it is decaying, so
+  the distinction the item asks for is still unmade.
 
 **G. Architecture conformance**
 
@@ -61,11 +80,22 @@ analogy that would carry it. Rough order of value per effort within each theme.
   resting on scaffolding; flag those edges like layering violations.
 - G6 *Package cohesion* (LCOM-style: how many of a folder's files are connected by imports among themselves). A
   district of strangers is a candidate to split, a pair of districts that only talk to each other one to merge.
+  **Shipped**, as `districts[].cohesion`: the share of a folder's *whole* import traffic — arriving, leaving and
+  passing between its own files — that never crosses the district boundary, with `-1.0` for a folder that imports
+  nothing at all. It is drawn as a kerb round the district plate whose dashes break up as the share falls
+  (`city.js::_addDistrictTreatments:2301`), counted in *districts* on its guide row, and queryable as `fanin>0`.
+  The **merge** half — a pair of districts that only talk to each other — did not ship.
 
 **H. External trade and infrastructure**
 
 - H2 *The waterfront.* A strip on the city frame with one crate stack per package, height = importing files, and
-  a crane on stacks imported but undeclared. The data exists (`manifest.externals`); only geometry is missing.
+  a crane on stacks imported but undeclared. **Shipped**, and the geometry is the analyzer's, not the viewer's:
+  `manifest.harbour` carries the edge, the slot centres, the heights and the declared flag
+  (`emit.py::_harbour:1095`, `HARBOUR_SLOT_LIMIT` 24, a 6 m slot on an 8 m pitch), and
+  `city.js::_addHarbour:1984` draws it — `harbour-crates` for the stacks, coloured wharf-grey or the same red
+  the no-entry sign uses, and `harbour-gantries` straddling every undeclared stack. Note the flag is a **gantry**,
+  not a crane: a crane already means "top decile of recent change" in this city's vocabulary, and reusing it
+  would have made one prop mean two things.
 - H3 *More manifests*: `go.mod`, `Cargo.toml`, `pom.xml`, `Gemfile`, once the brace parser collects those
   languages' imports (unused cannot be judged for an ecosystem whose imports are not read).
 - H4 *Civic infrastructure.* Dockerfiles, CI workflows, IaC and build configs as utilities (power plant, water
@@ -75,8 +105,17 @@ analogy that would carry it. Rough order of value per effort within each theme.
 **I. Trends and history**
 
 - I2 *Census in City Hall and the report* (the series exists; only the Health tab draws it), and a `--fail-on`
-  that looks at the slope over N builds, not one step.
-- I3 *Ghost footprints* for files removed since the baseline, drawn where their folder still stands.
+  that looks at the slope over N builds, not one step. **Half shipped.** The series is now physical rather than a
+  sparkline: `census-colonnade` on the City Hall plaza is one column per signal per build, height ∝ that build's
+  total, oldest row at the back and darkest, with a legend plate naming the columns
+  (`city.js::_addCensusColonnade:2087`). It is removed when the census holds fewer than two builds. Still open:
+  the **report** half (`analyzer/report.py` carries no census section) and the **slope** half — there is no
+  `--fail-on` condition that reads a trend over N builds.
+- I3 *Ghost footprints* for files removed since the baseline, drawn where their folder still stands. **Still open,
+  and easy to confuse with something that did ship.** The city does draw a ghost — a wireframe of a building's
+  old height, for a file that *grew or shrank* (`city.js:1027-1033`, `baselineHeight`). A *removed* file has no
+  building, so nothing reserves its plot, and nothing currently carries a removed file's old rect to the ground
+  layer. The delta carries `removed` and `removedCount`; the geometry does not follow.
 - I4 *Before/after split view* for `--compare REV`: two cities side by side, or a swipe.
 - I5 *Growth rings*: logical lines over time per file from the History data, so a building that doubled in a
   quarter is told apart from one that was always big.
@@ -194,7 +233,7 @@ plain status per item; the rest of this document is the original plan and is kep
 | S11 underground utilities | **Shipped, revised** as selection-only utility lines (track A2 above); originally **not implemented** — needs the import edge list (only in-degree counts were kept) plus a new toggle and tunnel geometry; real remaining work |
 | S12 bus-factor-1 | **Shipped** |
 | S13 nested districts | **Shipped**: `analyzer/layout.py` lays the leaf districts (same keys, same members, same chunks) out as a nested treemap over their folder tree. Every folder that splits becomes a region (`manifest.regions`, drawn as a raised plinth one step per level), roads carry a class (`streets[i][4]`: highway → avenue → street → alley) by how far apart the folders they separate are, and single-child folder chains collapse. The plaza, frame and band spreading still run once over the top-level folders; the 60 m–3.2 km plan-size test passes unmodified, and `tests/test_nesting.py` pins leaf identity, region nesting, road narrowing and "no building on a road". Region and district names are drawn on the map by camera distance (`viewer/js/labels.js`) |
-| S14 drill-down/breadcrumb | **Shipped** as a breadcrumb + clickable sub-folder narrowing in the inspector/detail report, plus clickable region plinths with their own folder report (`Inspector.showRegion`); a fade-outside-the-region effect is not built |
+| S14 drill-down/breadcrumb | **Shipped**: a breadcrumb + clickable sub-folder narrowing in the inspector/detail report, clickable region plinths with their own folder report (`Inspector.showRegion`), and the focus fade — selecting a folder ghosts every building outside it exactly as a filter ghosts its non-matches, guarded by `district-focus-fade` and `focus-clears`. The trailing clause of an earlier revision of this row ("a fade-outside-the-region effect is not built") was **stale**; the `R` row six lines above the track table already claimed it shipped, and it did |
 | Architect's signals (new) | **Shipped**: `analyzer/health.py` — hotspots (commit frequency × size), oversized files, orphan candidates, import cycles (Tarjan over the resolved import edges `_finalize_downtown` now keeps), knowledge risk (main owner inactive 6+ months), first author / last editor / bus factor. Drawn as hazard barriers, raking shores, boarded-up fronts, cycle pennants and a red corner flag; listed in the City Guide's Health tab and the manifest's `review` block; a `health` colour lens. Vendored code is excluded |
 | S15 facet index, S16 filter bar, S17 colour lens, S18 chips | **Shipped** |
 | S19 detail window | **Shipped as a report**, not a second orbiting 3D render of the selected building — a text/table report with metrics, floors, activity, co-changed files and (for a district) sub-folders and largest files. The lasso/rectangle-select extension in overview mode is not built |
@@ -228,6 +267,52 @@ the sentence *"X looks like Y because Z"* with a real Z drawn from repo data.
 ---
 
 ## Current state & gaps
+
+> **Historical. Read this as a pre-implementation snapshot, not as a statement about the
+> tree.** Every row below was written *before* the work it describes, and the tables
+> above it in this same file — the track-F–K "Shipped in this layer" list and the
+> S1–S19 "Implementation status" — now contradict most of it. The rows are kept
+> verbatim because they record what the authors believed at the time, and because
+> a stale belief with a date on it is more useful than a deleted one. What
+> changed:
+>
+> - **G1** (cranes and skybridges never emitted or rendered) — **resolved.** Both
+>   are drawn: `city.js` has `cranes` and the co-change rings, and
+>   `grep -ri crane viewer/` now hits.
+> - **G2** (no first-commit timestamp, no time series) — **resolved.** `gitmeta`
+>   carries both; the History slider and the scaffolding window are built on them.
+> - **G3** (`recency_days` from wall clock) — **resolved.** Every age and recency
+>   signal is measured back from the repository's own newest commit.
+> - **G4** (districts flat at one depth) — **resolved** by the nested treemap
+>   (`regions`, `plinthTop`, four road classes); see the S13 row.
+> - **G5** (no global index for whole-repo queries) — **resolved** by
+>   `index.json` + `facets.js`; see the S15 row.
+> - **G6** (all text interned into an encrypted `strings.bin`) — **still true, and
+>   now joined by a first-class field**: name and path filters still need an
+>   unlock, but `districts[].cohesion` and `districts[].scc` are new per-district
+>   numbers, and `ext.bin` is an always-plaintext extension table so `ext:` works
+>   while locked. The old line also understated the numeric side, which was and is
+>   available locked.
+> - **G7** (four `aTraits` slots all used, 11 of 16 attribute slots spent) — **still
+>   true.** The new layers all reuse instance colour and `PROP_EMISSIVE`, not new
+>   attributes.
+> - **G8** (floor detail lacks fields for S9/S10 features) — **still true** and
+>   load-bearing: per-floor test attribution now rides on it
+>   (`record.tested_floors`, `testmap.py`).
+> - **G9** (`install_viewer()` copies only three things; a new page needs the copy
+>   list changed) — **resolved and acted on**: `detail.html` is now copied
+>   (`emit.py:1468`) and shipped in the tree.
+> - **G10** (every legend entry needs flag → `compute_flags` → `enable_map` →
+>   viewer gate) — **still true and now enforced**: `emit.py` has
+>   `ENABLE_MAP_FLAGS` + `ALWAYS_ON_LEGEND` and `tests/test_third_layer.py::MirrorTests`
+>   checks the legend side, so a forgotten row cannot be silently advertised.
+> - **G11** (test scaffolding; the self-test records via `check(step, ok, detail)`) —
+>   **still true**, and the `file:line` has moved twice since. The harness now
+>   reports **112 results** on a plain city, not 139 call sites.
+>
+> None of the 24 items in the F–K backlog below survived unexamined either: five
+> of them shipped (F7 partly, G6, H2, I2 partly, I3 did not) and are marked in
+> place.
 
 Facts about the existing pipeline that shape everything below, each with where it lives so nobody has
 to re-find it.

@@ -19,9 +19,23 @@
  *   cyclePennantGeometry   a rooftop mast and a long pennant; every member of
  *                          one import cycle flies the same colour. Uniform
  *                          scale, y 0..~1.
+ *
+ * The two signals that are about a file's history rather than its structure:
+ *
+ *   zombieMarkGeometry     a plot with nothing on it: a low kerb, a bare slab
+ *                          and a leaning board. A zombie is old, imported by
+ *                          nobody, covered by no test and not a way in, and
+ *                          the legend's own words for it are that a dead
+ *                          building has no form to give it -- so this is the
+ *                          form: the ground, and a sign saying why. X/Z is the
+ *                          footprint (scaled per instance), Y in metres.
+ *   revertMarkGeometry     a counterweight and a hook on the roof: this much of
+ *                          the file's history was taken back. Uniform scale,
+ *                          y 0..1, on the roof.
  */
 
 import {
+  PART_CROWN,
   PART_FIXED,
   box,
   cylinder,
@@ -145,5 +159,63 @@ export function cyclePennantGeometry(THREE) {
     tag(new THREE.SphereGeometry(0.03, 6, 4).translate(0, 1.01, 0), PART_FIXED, 0.98, 1.04),
     pennant(THREE, { poleX: 0, y0: 0.7, y1: 0.97, length: 0.55, part: PART_FIXED }),
     pennant(THREE, { poleX: 0, y0: 0.56, y1: 0.7, length: 0.3, part: PART_FIXED }),
+  ]);
+}
+
+/**
+ * A plot with nothing on it.
+ *
+ * The legend says a zombie is "drawn as nothing: a dead building has no form
+ * to give it", which is the right instinct and the wrong drawing: an empty
+ * plot is indistinguishable from a gap in the layout. So the mark is the
+ * ground -- a kerb round the footprint and a bare slab where the building is
+ * not -- plus a board on a leaning post. Unit X/Z is the footprint, Y in
+ * metres, so a zombie on a tower-sized plot is a big empty yard and a zombie
+ * on a shed's plot is a small one.
+ */
+export function zombieMarkGeometry(THREE) {
+  const KERB = [0.55, 0.55, 0.58];
+  const SLAB = [0.3, 0.3, 0.32];
+  const BOARD = [0.86, 0.84, 0.78];
+  const INK = [0.18, 0.17, 0.15];
+  const edge = 0.56; // just outside the plot's own half-width of 0.5
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: edge * 2, d: 0.06, y0: 0, y1: 0.22, z: edge - 0.03, part: PART_FIXED }), KERB),
+    paint(THREE, box(THREE, { w: edge * 2, d: 0.06, y0: 0, y1: 0.22, z: -edge + 0.03, part: PART_FIXED }), KERB),
+    paint(THREE, box(THREE, { w: 0.06, d: edge * 2, y0: 0, y1: 0.22, x: edge - 0.03, part: PART_FIXED }), KERB),
+    paint(THREE, box(THREE, { w: 0.06, d: edge * 2, y0: 0, y1: 0.22, x: -edge + 0.03, part: PART_FIXED }), KERB),
+    paint(THREE, box(THREE, { w: 0.94, d: 0.94, y0: 0, y1: 0.05, part: PART_FIXED }), SLAB),
+    // A post that leans, because a sign over a vacant plot is never straight.
+    paint(THREE, brace(THREE, [-0.4, 0.05, 0.4], [-0.44, 2.5, 0.36], 0.07), [0.4, 0.4, 0.42]),
+    paint(THREE, box(THREE, { w: 0.72, d: 0.05, y0: 1.35, y1: 2.2, x: -0.4, z: 0.4, part: PART_FIXED }), BOARD),
+    paint(THREE, box(THREE, { w: 0.5, d: 0.06, y0: 1.95, y1: 2.06, x: -0.4, z: 0.4, part: PART_FIXED }), INK),
+    paint(THREE, box(THREE, { w: 0.42, d: 0.06, y0: 1.74, y1: 1.85, x: -0.4, z: 0.4, part: PART_FIXED }), INK),
+    paint(THREE, box(THREE, { w: 0.5, d: 0.06, y0: 1.53, y1: 1.64, x: -0.4, z: 0.4, part: PART_FIXED }), INK),
+  ]);
+}
+
+/**
+ * A hook block hung over a counterweight on the roof: the fire record's other
+ * half, the share of a file's commits whose subject says the change was undone.
+ *
+ * The exact inverse question to smoke, and the vocabulary has to be the inverse
+ * too: a hoist that has been winched back up. ~1 unit tall, seated on the roof
+ * by the caller, the instance colour carrying the ratio.
+ */
+export function revertMarkGeometry(THREE) {
+  const IRON = [0.44, 0.45, 0.48];
+  const IRON_LIGHT = [0.68, 0.69, 0.72];
+  const WEIGHT = [0.36, 0.37, 0.4];
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 0.42, d: 0.42, y0: 0, y1: 0.05, part: PART_FIXED }), WEIGHT),
+    // The gantry the hook runs in: two posts and a head beam.
+    paint(THREE, box(THREE, { w: 0.05, d: 0.05, x: -0.16, y0: 0.05, y1: 0.9, part: PART_FIXED }), IRON),
+    paint(THREE, box(THREE, { w: 0.05, d: 0.05, x: 0.16, y0: 0.05, y1: 0.9, part: PART_FIXED }), IRON),
+    paint(THREE, box(THREE, { w: 0.42, d: 0.07, y0: 0.9, y1: 0.95, part: PART_CROWN }), IRON_LIGHT),
+    paint(THREE, box(THREE, { w: 0.02, d: 0.02, y0: 0.66, y1: 0.9, part: PART_CROWN }), IRON),
+    // The hook block, and the counterweight it has been winched back against.
+    paint(THREE, box(THREE, { w: 0.16, d: 0.12, y0: 0.56, y1: 0.66, part: PART_CROWN }), IRON_LIGHT),
+    paint(THREE, box(THREE, { w: 0.07, d: 0.05, y0: 0.5, y1: 0.56, part: PART_CROWN }), IRON),
+    paint(THREE, box(THREE, { w: 0.13, d: 0.13, x: 0.16, y0: 0.2, y1: 0.56, part: PART_CROWN }), WEIGHT),
   ]);
 }

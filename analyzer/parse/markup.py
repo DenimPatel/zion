@@ -9,6 +9,7 @@ brace scanner so real functions show up as real floors too.
 
 from __future__ import annotations
 
+import bisect
 import re
 
 from . import Floor, ParseResult, _shorten
@@ -94,19 +95,35 @@ def _text_of(html: str) -> str:
     return " ".join(text.split())
 
 
+def _line_starts(source: str) -> list[int]:
+    """Offset of the first character of every line.
+
+    Turning a match offset into a line number by counting newlines up to it is
+    O(len) per match, which on a page with many headings is quadratic in the
+    page.  One pass here plus a bisect per match is O(len + matches log len).
+    """
+    starts = [0]
+    pos = source.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = source.find("\n", pos + 1)
+    return starts
+
+
 def parse_html(source: str) -> ParseResult:
     lines = source.splitlines()
     blank = sum(1 for line in lines if not line.strip())
     logical = len(lines) - blank
 
     floors: list[Floor] = []
+    line_starts = _line_starts(source)
 
     # Headings -> floors.
     for match in _HEADING.finditer(source):
         name = _text_of(match.group(2))
         if not name:
             continue
-        line_no = source.count("\n", 0, match.start()) + 1
+        line_no = bisect.bisect_right(line_starts, match.start())
         floors.append(
             Floor(
                 name=_shorten(name, 80),
@@ -124,7 +141,9 @@ def parse_html(source: str) -> ParseResult:
         attrs, body = match.group(1), match.group(2)
         if _ATTR_SRC.search(attrs or "") or not body.strip():
             continue
-        offset = source.count("\n", 0, match.start(2))
+        # Line the body starts on, less one: the inner floors are numbered from
+        # the body, so this is what maps them back onto the page.
+        offset = bisect.bisect_right(line_starts, match.start(2)) - 1
         script_lines += body.count("\n") + 1
         try:
             from .brace import parse_brace

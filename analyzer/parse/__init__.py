@@ -58,6 +58,13 @@ class ParseResult:
     # specifiers only ("./foo", "../bar/baz") -- a bare package name like
     # 'react' cannot resolve to a repo file and is not worth carrying.
     imports: list[str] = field(default_factory=list)
+    # The other reading of a `from pkg import name` specifier, keyed by the one
+    # in `imports`: the same import can mean the submodule `pkg/name.py` or the
+    # name `name` inside `pkg/__init__.py`, and only the resolver (which has
+    # the whole file list) can say which.  `imports` keeps the longer form,
+    # which is the more common of the two; this is the fallback, for a resolver
+    # that wants to link the package instead.  Brace languages have none.
+    import_alts: dict[str, str] = field(default_factory=dict)
     # Type definitions and how many of them are abstract (architecture.py's A
     # in Martin's A/I/D). Python reads this off the AST (exact); brace
     # languages count interface/trait/protocol/abstract class keywords (medium).
@@ -294,21 +301,34 @@ def read_text(path: str, limit: int | None = None) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _binary_exts() -> frozenset[str]:
+    """The walker's binary-extension list, imported lazily.
+
+    A data suffix like ``.parquet`` reaches this module as a *text* file when a
+    caller passes ``is_binary=False`` (a direct ``parse_file`` call rather than
+    the walk), and decoding a columnar file as UTF-8 turns a 400 MB asset into
+    one replacement character per byte before it is discarded.  Imported here
+    rather than mirrored so the two lists cannot drift.
+    """
+    from ..walk import BINARY_EXTS
+
+    return BINARY_EXTS
+
+
 def parse_file(path: str, name: str, is_binary: bool) -> ParseResult:
     """Parse one file from disk."""
-    if is_binary:
-        return ParseResult(language="binary", logical_loc=0, confidence="high")
     ext = os.path.splitext(name)[1].lower()
+    if is_binary or ext in _binary_exts():
+        return ParseResult(language="binary", logical_loc=0, confidence="high")
     language = language_for(name, ext)
     # Data files are streamed from disk rather than decoded into memory; a
-    # multi-gigabyte data asset must cost constant memory.
-    if ext in DATA_EXTS and ext != ".parquet":
+    # multi-gigabyte data asset must cost constant memory -- and one pass, with
+    # the physical line count riding along.
+    if ext in DATA_EXTS:
         try:
             from .tabular import parse_data_file
 
-            data_result = parse_data_file(path, language, ext)
-            data_result.physical_lines = count_physical_lines(path)
-            return data_result
+            return parse_data_file(path, language, ext)
         except Exception as exc:  # pragma: no cover - defensive by design
             res = ParseResult(language=language, confidence="low")
             res.parse_error = f"{type(exc).__name__}: {exc}"[:200]

@@ -75,12 +75,22 @@ export class SkyRig {
     scene.add(this.sky);
 
     scene.fog = new THREE.Fog(0x0a0e18, span * 0.5, span * 3.4);
+    // The palette is fixed; only the mix moves, so the colours and the two
+    // results they land in are built once and reused. `setTime` runs on every
+    // tick of the time slider.
+    this._warm = new THREE.Color(0xffb066);
+    this._noon = new THREE.Color(0xfff6e8);
+    this._nightSky = new THREE.Color(0x05070f);
+    this._daySky = new THREE.Color(0x4a76b8);
+    this._duskSky = new THREE.Color(0x7a4a63);
+    this._groundDay = new THREE.Color(0xbba98f);
+    this._top = new THREE.Color();
+    this._bottom = new THREE.Color(0x090c14);
     this.setTime(12);
   }
 
   /** `hour` is 0..24. Returns the night factor, 0 by day and 1 by night. */
   setTime(hour) {
-    const THREE = this.THREE;
     const t = ((hour % 24) + 24) % 24;
 
     // Sun sweeps from east (dawn) over the top (noon) to west (dusk).
@@ -98,22 +108,17 @@ export class SkyRig {
     const day = Math.max(0, Math.min(1, (elevation + 0.18) / 0.9));
     const dusk = Math.max(0, 1 - Math.abs(elevation) * 3.2);
 
-    const warm = new THREE.Color(0xffb066);
-    const noon = new THREE.Color(0xfff6e8);
-    this.sun.color.copy(warm).lerp(noon, Math.max(0, Math.min(1, elevation * 1.6)));
+    this.sun.color.copy(this._warm).lerp(this._noon, Math.max(0, Math.min(1, elevation * 1.6)));
     this.sun.intensity = 0.12 + day * 2.1;
 
     this.hemi.intensity = 0.12 + day * 0.7;
     this.ambient.intensity = 0.06 + day * 0.2;
 
-    const nightSky = new THREE.Color(0x05070f);
-    const daySky = new THREE.Color(0x4a76b8);
-    const duskSky = new THREE.Color(0x7a4a63);
-    const top = nightSky.clone().lerp(daySky, day);
+    const top = this._top.copy(this._nightSky).lerp(this._daySky, day);
     if (dusk > 0.02 && day < 0.85) {
-      top.lerp(duskSky, dusk * 0.45 * (1 - day));
+      top.lerp(this._duskSky, dusk * 0.45 * (1 - day));
     }
-    const bottom = new THREE.Color(0x090c14).lerp(new THREE.Color(0xbba98f), day * 0.55);
+    const bottom = this._bottom.lerp(this._groundDay, day * 0.55);
 
     this.skyMaterial.uniforms.topColor.value.copy(top);
     this.skyMaterial.uniforms.bottomColor.value.copy(bottom);

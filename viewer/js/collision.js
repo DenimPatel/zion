@@ -20,6 +20,9 @@ export class CollisionGrid {
   constructor(placed) {
     this.cells = new Map();
     this.count = 0;
+    // Scratch for the per-frame queries; the grid is the only reader.
+    this._nearBoxes = [];
+    this._nearSeen = new Set();
     for (const building of placed) {
       // Parks are walkable; everything else is solid.
       if (building.archetype === 'park') continue;
@@ -75,12 +78,17 @@ export class CollisionGrid {
     }
   }
 
-  /** Boxes near a point, deduplicated. */
-  near(x, z) {
+  /**
+   * Boxes near a point, deduplicated, into `out`, which is cleared first.
+   * The three queries below run several times a frame, so they share one
+   * buffer; `near` keeps its own so a caller can hold on to the result.
+   */
+  _scanNear(x, z, out) {
     const cx = Math.floor(x / CELL);
     const cz = Math.floor(z / CELL);
-    const found = [];
-    const seen = new Set();
+    const seen = this._nearSeen;
+    out.length = 0;
+    seen.clear();
     for (let ix = cx - 1; ix <= cx + 1; ix++) {
       for (let iz = cz - 1; iz <= cz + 1; iz++) {
         const bucket = this.cells.get(`${ix},${iz}`);
@@ -88,18 +96,23 @@ export class CollisionGrid {
         for (const box of bucket) {
           if (seen.has(box)) continue;
           seen.add(box);
-          found.push(box);
+          out.push(box);
         }
       }
     }
-    return found;
+    return out;
+  }
+
+  /** Boxes near a point, deduplicated. */
+  near(x, z) {
+    return this._scanNear(x, z, []);
   }
 
   /** Resolve a proposed position, pushing the player out of any solid box. */
-  resolve(x, z, feetY, headY) {
+  resolve(x, z, feetY, headY, out = { x: 0, z: 0 }) {
     let px = x;
     let pz = z;
-    for (const box of this.near(px, pz)) {
+    for (const box of this._scanNear(px, pz, this._nearBoxes)) {
       // Standing on the roof is not a collision with the walls.
       if (feetY >= box.height - 0.05) continue;
       if (headY <= 0) continue;
@@ -119,13 +132,15 @@ export class CollisionGrid {
       else if (smallest === back) pz = box.z0 - PLAYER_RADIUS;
       else pz = box.z1 + PLAYER_RADIUS;
     }
-    return { x: px, z: pz };
+    out.x = px;
+    out.z = pz;
+    return out;
   }
 
   /** Height of the highest roof directly under a point, or 0 for the street. */
   roofHeight(x, z) {
     let best = 0;
-    for (const box of this.near(x, z)) {
+    for (const box of this._scanNear(x, z, this._nearBoxes)) {
       if (x >= box.x0 && x <= box.x1 && z >= box.z0 && z <= box.z1) {
         best = Math.max(best, box.height);
       }
@@ -134,7 +149,7 @@ export class CollisionGrid {
   }
 
   buildingAt(x, z, feetY) {
-    for (const box of this.near(x, z)) {
+    for (const box of this._scanNear(x, z, this._nearBoxes)) {
       if (x >= box.x0 && x <= box.x1 && z >= box.z0 && z <= box.z1 && feetY < box.height) {
         return box;
       }
@@ -158,6 +173,11 @@ export class WalkCamera {
     this.lookSpeed = 0.0022;
     this.keys = new Set();
     this.target = null; // building the player is looking at, for entry
+    // Reused every frame: nothing outside this method keeps a reference.
+    this._forward = new THREE.Vector3();
+    this._right = new THREE.Vector3();
+    this._wish = new THREE.Vector3();
+    this._resolved = { x: 0, z: 0 };
 
     window.addEventListener('keydown', (event) => this.keys.add(event.code));
     window.addEventListener('keyup', (event) => this.keys.delete(event.code));
@@ -207,11 +227,10 @@ export class WalkCamera {
 
   update(dt) {
     if (!this.enabled) return;
-    const THREE = this.THREE;
-    const forward = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
-    const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+    const forward = this._forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    const right = this._right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
-    const wish = new THREE.Vector3();
+    const wish = this._wish.set(0, 0, 0);
     if (this.keys.has('KeyW')) wish.add(forward);
     if (this.keys.has('KeyS')) wish.sub(forward);
     if (this.keys.has('KeyD')) wish.add(right);
@@ -226,7 +245,8 @@ export class WalkCamera {
       proposedX,
       proposedZ,
       this.position.y,
-      this.position.y + EYE_HEIGHT
+      this.position.y + EYE_HEIGHT,
+      this._resolved
     );
     this.position.x = resolved.x;
     this.position.z = resolved.z;

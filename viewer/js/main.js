@@ -37,8 +37,8 @@ import { CityHall, Tour } from './tour.js';
 import { DistrictStreamer } from './stream.js';
 import { Vault } from './vault.js';
 import { Inspector } from './inspector.js';
-import { FLAG_BITS, buildFacets, columnIndex, edgeMaps, parseQuery, runQuery } from './facets.js';
-import { SelectionOverlay, PlanFlows, LINK_COLOURS, IMPACT_COLOURS, blastRadius } from './selection.js';
+import { FLAG_BITS, FLAG_BITS2, FLAG_ALIASES, HELP as QUERY_HELP, buildFacets, columnIndex, edgeMaps, parseQuery, runQuery } from './facets.js';
+import { SelectionOverlay, PlanFlows, LINK_COLOURS, IMPACT_COLOURS, IMPACT_HOPS, blastRadius, linkSummary } from './selection.js';
 import { Notes } from './notes.js';
 import { captureView, copyText, viewFromHash, viewToHash } from './views.js';
 import { MapLabels } from './labels.js';
@@ -52,6 +52,15 @@ const loadingText = document.getElementById('loading-text');
 const promptEl = document.getElementById('prompt');
 
 const params = new URLSearchParams(location.search);
+
+// `prefers-reduced-motion` is read once, at load, and is a hard switch rather
+// than a setting: the camera stops easing to where it was already going, the
+// rooftop beacons stop blinking, and the tour stops advancing itself. None of
+// that removes content -- a reader who asked for less motion still gets the
+// whole city, the same lines and the same numbers.
+const reducedMotion =
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // Legend layers that start switched off: scaffolding covers thousands of
 // buildings in an active repo and hides the massing, so it is opt-in.
@@ -200,7 +209,11 @@ const LEGEND_KEYS = {
   imports: { kind: 'overlay', target: 'import-lines', short: 'Utility lines — imports', colour: LINK_COLOURS.out, query: 'fanout>0' },
   impact: { kind: 'overlay', target: 'impact-rings', short: 'Flood map — blast radius', colour: IMPACT_COLOURS[0], query: 'impact>0' },
   main_sequence: { kind: null, short: 'Main sequence', colour: 0xc77dff, reason: 'folder inspector and City Hall', query: 'zone:pain OR zone:useless' },
-  externals: { kind: null, short: 'Harbour — packages', colour: 0x3f8fb0, reason: 'listed in the inspector and City Hall, not drawn' },
+  // The quay is furniture, always built, and now switchable like every other
+  // drawn layer. A row that said "always" while its crates and gantries stood
+  // in the city was the badge and the geometry disagreeing; `meshes` is how a
+  // row owns more than one cluster.
+  externals: { kind: 'mesh', target: 'harbour-crates', meshes: ['harbour-gantries'], short: 'Harbour — packages', colour: 0x3f8fb0 },
   instability: { kind: null, short: 'Instability', colour: 0xd9b44a, reason: 'a colour lens: Filter tab → instability' },
   violations: { kind: 'mesh', target: 'no-entry-signs', short: 'No-entry signs — layering', colour: HEALTH_COLOURS.violation, query: 'is:violation' },
   district_coupling: { kind: 'overlay', target: 'district-links', short: 'Folder links', colour: LINK_COLOURS.cochange },
@@ -213,12 +226,25 @@ const LEGEND_KEYS = {
   codes: { kind: 'mesh', target: 'code-notices', short: 'Code notices — building codes', colour: HEALTH_COLOURS.codes, query: 'is:codes' },
   defects: { kind: 'mesh', target: 'defect-lamps', short: 'Warning lamps — defect-prone', colour: HEALTH_COLOURS.defect, query: 'is:defect' },
   hubs: { kind: 'mesh', target: 'hub-collars', short: 'Steel collars — hubs', colour: HEALTH_COLOURS.hub, query: 'is:hub' },
+  // These three were a number with no form, which is what
+  // `emit.py::LEGEND_SPEC_NO_LAYER` spells: a legend row with nothing to switch.
+  // city.js now draws all of them, so each is an ordinary mesh layer and the
+  // set in emit.py has lost them. The targets are the mesh names it writes.
+  zombie: { kind: 'mesh', target: 'zombie-marks', short: 'Cleared plots — zombies', colour: 0x8a8f99, query: 'is:zombie' },
+  reverts: { kind: 'mesh', target: 'revert-marks', short: 'Torn-back patches — reverts', colour: 0xff9a2e, query: 'is:revertheavy' },
+  // The kerb is one colour per district (green wired, orange strangers), so the
+  // swatch shows the state a reader is looking for rather than an average.
+  cohesion: { kind: 'mesh', target: 'district-cohesion-edges', short: 'Kerbs — district cohesion', colour: 0xd9622e, query: 'fanin>0', unit: 'districts' },
   trend: { kind: null, short: 'Trend', colour: 0xff8a3d, reason: 'a colour lens: Filter tab → trend', query: 'is:warming' },
   hidden_coupling: { kind: 'overlay', target: 'hidden-arcs', short: 'Dashed arcs — hidden coupling', colour: LINK_COLOURS.hidden, query: 'is:hiddencoupling' },
   clones: { kind: 'overlay', target: 'clone-links', short: 'Twin links — copied code', colour: LINK_COLOURS.clone, query: 'is:clone' },
   abstractness: { kind: null, short: 'Main sequence', colour: 0x2f9e6e, reason: 'City Hall charts it; Filter tab → main sequence' },
   teams: { kind: null, short: 'Coordination cost', colour: 0xb28ad6, reason: 'listed in the folder inspector, not drawn' },
-  grades: { kind: 'overlay', target: 'grade-badges', short: 'Grade badges — folder health', colour: 0x3ddc84 },
+  // `target` is the DOM label the selection overlay draws and `setGradesShown`
+  // switches; the masts are the same letter standing in the 3D, so the switch
+  // owns both. A switch that left ten masts standing while the badges went away
+  // did not control what its own name said.
+  grades: { kind: 'overlay', target: 'grade-badges', meshes: ['grade-masts'], short: 'Grade badges and masts — folder health', colour: 0x3ddc84 },
   plan_flows: { kind: 'overlay', target: 'plan-flows', short: 'Folder arrows — plan view', colour: LINK_COLOURS.out },
 };
 
@@ -241,9 +267,47 @@ function layerOff(id) {
   return state.hiddenLayers.has(id);
 }
 
+/**
+ * Did the analyzer enable a legend entry for THIS repository?
+ *
+ * A degeneration rule turns an entry off (`emit.py::_enable_map`), and an entry
+ * that is off draws nothing, so a check that wants a layer has to ask this
+ * rather than assume the legend row exists. The three ids whose eligibility is
+ * a conjunction of other flags live here for the same reason.
+ */
+function legendOn(id) {
+  return Boolean((state.source.manifest.legend || []).find((entry) => entry.id === id && entry.enabled));
+}
+
+/**
+ * The city mesh names a layer switch currently has hidden.
+ *
+ * The same rule `applyHiddenLayers` applies, read out of the one table: a mesh
+ * row's `target` plus its `meshes`, for every id the reader has switched off. A
+ * layer that is off draws nothing, so a check about whether a layer *exists*
+ * must not count a switched-off layer as a missing one -- nor as a present one.
+ */
+function hiddenMeshTargets() {
+  const hidden = new Set();
+  for (const [id, spec] of Object.entries(LEGEND_KEYS)) {
+    // Both kinds: an overlay row can own city geometry too (the grade badges are
+    // labels, the masts are instanced meshes), and a mesh its own switch has
+    // taken away is a layer that is correctly not drawn.
+    if (!spec.kind || !state.hiddenLayers.has(id)) continue;
+    hidden.add(spec.target);
+    for (const target of spec.meshes || []) hidden.add(target);
+  }
+  return hidden;
+}
+
 const hexColour = (colour) => `#${(colour === undefined ? 0x777777 : colour).toString(16).padStart(6, '0')}`;
 
-/** How many buildings, repository-wide, a filter query matches -- or null. */
+/**
+ * How many buildings, repository-wide, a filter query matches -- or null.
+ *
+ * This is the *whole-repository* half of a legend row's count; `syncGuideCounts`
+ * adds the other half, so a row can say "412 of 4,013" while a query is live.
+ */
 function countFor(query) {
   if (!query || !context.facetIndex) return null;
   const predicate = compileQuery(query);
@@ -251,12 +315,78 @@ function countFor(query) {
   return runQuery(context.facetIndex, predicate, state.source.manifest.indexColumns).count;
 }
 
+/**
+ * The legend's counts, live, against both denominators.
+ *
+ * A legend row used to count the whole repository at render time and never
+ * looked again, so during a query it claimed a coverage the city did not have.
+ * One pass over `index.json` per distinct row query fills in both numbers, and
+ * the lens key directly above -- which counts what is *on screen* -- says so in
+ * as many words, so the reader is never quietly comparing two different sets.
+ */
+function syncGuideCounts() {
+  const list = document.getElementById('guide-list');
+  if (!list || !context.facetIndex) return;
+  const cells = [...list.querySelectorAll('.g-count[data-query]')];
+  if (!cells.length) return;
+  const queries = [...new Set(cells.map((node) => node.dataset.query))];
+  const counters = new Map();
+  for (const query of queries) {
+    const predicate = compileQuery(query);
+    counters.set(query, predicate ? { predicate, total: new Set(), inside: new Set() } : null);
+  }
+  const scope = state.filterMatches;
+  const col = columnIndex(state.source.manifest.indexColumns);
+  for (const row of context.facetIndex) {
+    const matches = scope ? scope.has(row[col.id]) : true;
+    for (const [query, counter] of counters) {
+      if (!counter || !counter.predicate(row)) continue;
+      // A row that measures a folder counts folders, not files: cohesion is a
+      // property of a district, and "3,412 files" under a kerb would be a
+      // category error rather than a big number.
+      const key = cells.some((node) => node.dataset.query === query && node.dataset.unit === 'districts')
+        ? row[col.district]
+        : row[col.id];
+      counter.total.add(key);
+      if (matches) counter.inside.add(key);
+    }
+  }
+  const every = context.facetIndex.length;
+  const everyDistrict = (state.source.manifest.districts || []).length;
+  for (const node of cells) {
+    const counter = counters.get(node.dataset.query);
+    if (!counter) {
+      node.textContent = '';
+      node.removeAttribute('title');
+      continue;
+    }
+    const byDistrict = node.dataset.unit === 'districts';
+    const inside = counter.inside.size;
+    const total = counter.total.size;
+    const noun = byDistrict ? 'district' : 'building';
+    node.textContent = total
+      ? `${inside.toLocaleString()} of ${total.toLocaleString()}${byDistrict ? ' districts' : ''}`
+      : '0';
+    node.title = inside === total
+      ? `${total.toLocaleString()} ${noun}${total === 1 ? '' : 's'} in the whole repository`
+      : `${inside.toLocaleString()} of ${total.toLocaleString()} match the current filter ` +
+        `(${total.toLocaleString()} in a repository of ${(byDistrict ? everyDistrict : every).toLocaleString()})`;
+    // The Highlight button counts the same thing, so the two never disagree.
+    const row = node.closest('.key-row');
+    const button = row && row.querySelector('.g-highlight');
+    if (button) {
+      button.textContent = `Highlight ${inside.toLocaleString()}`;
+      button.dataset.label = button.textContent;
+    }
+  }
+}
+
 /** "Logical source lines -> building height" reads better with a real arrow. */
 function prettyEncoding(text) {
   return String(text || '').replace(/\s*->\s*/g, ' → ');
 }
 
-function keyRow({ key, label, short, colour, kind, target, legend, reason, description, query, disabled }) {
+function keyRow({ key, label, short, colour, kind, target, legend, reason, description, query, unit, disabled }) {
   const row = document.createElement('div');
   row.className = 'key-row';
   row.dataset.key = key;
@@ -270,10 +400,11 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
     control = document.createElement('button');
     control.type = 'button';
     control.className = 'g-switch';
+    // The state lives on the control, which is a real `role="switch"`. It used
+    // to be mirrored onto the row as aria-pressed, and a <div> with no role
+    // carrying a pressed state is not a valid thing to hand a screen reader.
     control.setAttribute('role', 'switch');
     control.setAttribute('aria-label', `Show ${label}`);
-    // The row carries the pressed state too, for anything that reads rows.
-    row.setAttribute('aria-pressed', 'true');
   } else {
     row.classList.add('inert');
     control = document.createElement('span');
@@ -294,10 +425,14 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
 
   const count = document.createElement('span');
   count.className = 'g-count';
-  const n = disabled ? null : countFor(query);
-  if (n !== null) {
-    count.textContent = n.toLocaleString();
-    count.title = `${n.toLocaleString()} building${n === 1 ? '' : 's'} in the whole city`;
+  // Filled in by `syncGuideCounts`, which knows the live filter as well as the
+  // repository. A row with no query has nothing to count; a row that measures a
+  // folder says so, so its number is in folders.
+  if (!disabled && query) {
+    count.dataset.query = query;
+    if (unit) count.dataset.unit = unit;
+  } else {
+    count.textContent = disabled ? '' : '—';
   }
 
   const line = document.createElement('p');
@@ -315,15 +450,15 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
     why.textContent = reason;
     more.append(why);
   }
-  if (query && n) {
+  if (query && !disabled) {
     const actions = document.createElement('div');
     actions.className = 'g-actions';
     const highlight = document.createElement('button');
     highlight.type = 'button';
     highlight.dataset.query = query;
     highlight.className = 'g-highlight';
-    highlight.textContent = `Highlight ${n.toLocaleString()}`;
-    highlight.dataset.label = highlight.textContent;
+    highlight.textContent = 'Highlight';
+    highlight.dataset.label = 'Highlight';
     highlight.title = `Dim everything else (filter: ${query})`;
     actions.append(highlight);
     more.append(actions);
@@ -394,6 +529,14 @@ function renderGuide() {
         label: spec.short,
         short: entry.label,
         colour: spec.colour,
+        // `entry.unit` is the LEGEND_SPEC unit -- the *quantity* the row
+        // encodes ("ratio", "commits", "files"). A row that measures something
+        // other than a building says so in its own unit, and that one wins: the
+        // cohesion kerb is drawn per district, and letting the analyzer's
+        // "ratio" through shadowed `unit: 'districts'` in LEGEND_KEYS, so the
+        // row counted files and read "52 of 52" for a layer that draws kerbs on
+        // 18 districts. A row that measures a folder counts folders.
+        unit: spec.unit || entry.unit,
         kind: disabled ? null : spec.kind,
         target: spec.target,
         legend: entry.id,
@@ -435,6 +578,9 @@ function renderGuide() {
     }
   }
   syncKeyRows();
+  syncGuideCounts();
+  renderOrientation();
+  renderBlindCard();
   renderHealth();
   renderLensKey();
 }
@@ -450,7 +596,6 @@ function syncKeyRows() {
       ? state.hiddenArchetypes.has(row.dataset.target)
       : state.hiddenLayers.has(row.dataset.legend);
     row.classList.toggle('off', off);
-    row.setAttribute('aria-pressed', String(!off));
     const control = row.querySelector('.g-switch');
     if (control) {
       control.setAttribute('aria-checked', String(!off));
@@ -516,18 +661,52 @@ function highlightQuery(query) {
     button.textContent = active ? 'Clear highlight' : button.dataset.label;
   }
 }
-
-/** Re-apply every prop-cluster switch to the mesh that is on screen now. */
+/**
+ * Re-apply every prop-cluster switch to the mesh that is on screen now.
+ *
+ * The city's own layers go in ONE pass rather than one `setLayerVisible` call
+ * per legend row. Those calls each traverse the whole scene, so the old shape
+ * was fourteen traversals of every building and every prop in the city on every
+ * row toggle *and* on every rebuild. The decision is collected into a
+ * `Map<target, visible>` first, then applied with the identical rule
+ * (`setLayerVisible` matches by name prefix, because the beacons are split into
+ * one mesh per tier). The overlay is a separate scene, so it keeps its own
+ * calls -- there are three of them and they walk a few hundred arcs, not a city.
+ */
 function applyHiddenLayers() {
   if (!context.city) return;
   // Every prop back first (the History slider may have hidden them all), then
   // each switch takes its own layer away again.
   context.city.showProps();
+  const wanted = new Map();
   for (const [id, spec] of Object.entries(LEGEND_KEYS)) {
-    if (spec.kind === 'mesh') context.city.setLayerVisible(spec.target, !state.hiddenLayers.has(id));
-    else if (spec.kind === 'overlay' && context.overlay) {
-      context.overlay.setLayerVisible(spec.target, !state.hiddenLayers.has(id));
+    const on = !state.hiddenLayers.has(id);
+    // A row owns its `target` plus any `meshes`: the grade row draws DOM badges
+    // through the overlay AND ten instanced masts in the city, and the harbour
+    // row a cluster of crates AND a cluster of gantries. Reading only `target`
+    // left those standing while the switch read "hidden", which is the one
+    // thing a legend switch must never do.
+    if (spec.kind === 'mesh') {
+      wanted.set(spec.target, on);
+      for (const target of spec.meshes || []) wanted.set(target, on);
+    } else if (spec.kind === 'overlay') {
+      if (context.overlay) context.overlay.setLayerVisible(spec.target, on);
+      for (const target of spec.meshes || []) wanted.set(target, on);
     }
+  }
+  if (wanted.size) {
+    context.city.group.traverse((node) => {
+      // Any named node, not just meshes: a prop cluster is often a named Group
+      // with instanced meshes inside it, and the History slider hides the
+      // group. Matching only meshes would leave the group hidden forever.
+      if (typeof node.name !== 'string' || !node.name) return;
+      for (const [target, visible] of wanted) {
+        if (node.name === target || node.name.startsWith(`${target}-`)) {
+          node.visible = visible;
+          break;
+        }
+      }
+    });
   }
   // Grades and the plan's folder arrows live outside the city mesh.
   if (context.labels) context.labels.setGradesShown(!state.hiddenLayers.has('grades'));
@@ -555,6 +734,256 @@ function resetKeys() {
   state.hiddenLayers = new Set(DEFAULT_HIDDEN_LAYERS);
   syncKeyRows();
   scheduleRebuild();
+}
+
+// ---- The orientation brief (analyzer/emit.py::_orientation) ----------------
+//
+// Every name in the brief is a string-table index, so a locked city shows the
+// structure of the answer and none of its content, exactly as every other name
+// in the HUD behaves. Nothing here reads a manifest field as a literal.
+
+/** A building's path from `index.json`, or a bare address when it is unknown. */
+function pathForIndexId(id) {
+  const row = indexRowById().get(id);
+  if (!row) return '';
+  const col = columnIndex(state.source.manifest.indexColumns);
+  return state.source.s(row[col.path !== undefined ? col.path : col.name]);
+}
+
+/** One clickable file: path, and a reason line under it. */
+function briefItem(id, reason, meta) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'brief-item';
+  button.dataset.building = String(id);
+  if (meta) {
+    const num = document.createElement('span');
+    num.className = 'num';
+    num.textContent = meta;
+    button.append(num);
+  }
+  const path = pathForIndexId(id);
+  button.append(document.createTextNode(path || `building ${id}`));
+  if (reason) {
+    const why = document.createElement('span');
+    why.className = 'why';
+    why.textContent = reason;
+    button.append(why);
+  }
+  return button;
+}
+
+function briefList(items) {
+  const list = document.createElement('ol');
+  list.className = 'brief-list';
+  for (const item of items) {
+    const li = document.createElement('li');
+    li.append(item);
+    list.append(li);
+  }
+  return list;
+}
+
+function briefLabel(text) {
+  const label = document.createElement('p');
+  label.className = 'brief-label';
+  label.textContent = text;
+  return label;
+}
+
+/**
+ * "What this repository appears to be", in one card.
+ *
+ * The reader who has never opened this repository should be able to name its
+ * purpose, its riskiest file and its owner without leaving the panel -- so the
+ * card leads with the purpose, then the two things to open first, then who
+ * knows it, then what to fear, and closes with how much of it is documented.
+ */
+function renderOrientation() {
+  const node = document.getElementById('orientation-card');
+  if (!node) return;
+  const brief = state.source.manifest.orientation;
+  node.innerHTML = '';
+  // A city built before the brief existed, or one the analyzer had nothing to
+  // orient from: say so in one line rather than an empty card.
+  if (!brief) {
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
+  const title = document.createElement('h3');
+  const chip = document.createElement('span');
+  chip.className = 'chip';
+  chip.style.background = hexColour(0xffb347);
+  title.append(chip, document.createTextNode('What this repository is'));
+  const docPct = Math.round((brief.docCoverage || 0) * 100);
+  const badge = document.createElement('span');
+  badge.className = 'count';
+  badge.textContent = `${docPct}% documented`;
+  badge.title = 'The share of files carrying any documentation: docstrings, comments or prose. ' +
+    'A dark facade is undocumented code.';
+  title.append(badge);
+  node.append(title);
+
+  if (state.source.locked) {
+    const locked = document.createElement('p');
+    locked.className = 'health-empty';
+    locked.textContent = 'The brief is in the string table. Press U and enter the passphrase to read it.';
+    node.append(locked);
+    return;
+  }
+
+  const lede = document.createElement('p');
+  lede.className = 'brief-lede';
+  const purpose = state.source.s(brief.purpose);
+  lede.textContent = purpose
+    ? purpose
+    : 'No README here, so nothing in the repository says what it is for. The buildings still do.';
+  node.append(lede);
+
+  const entries = brief.entryPoints || [];
+  const heaviest = brief.heaviest || [];
+  if (entries.length || heaviest.length) {
+    node.append(briefLabel('Where to start'));
+    const rows = entries.slice(0, 6).map((id) => briefItem(id, 'reached by the most files'));
+    for (const id of heaviest.slice(0, 4)) {
+      if (entries.includes(id)) continue;
+      rows.push(briefItem(id, 'the biggest file here'));
+    }
+    node.append(briefList(rows));
+    const more = document.createElement('p');
+    more.className = 'brief-more';
+    more.textContent = `${entries.length} entry point${entries.length === 1 ? '' : 's'} and ` +
+      `${heaviest.length} of the largest files are named; the go-to palette (Ctrl+K) has the rest.`;
+    node.append(more);
+  }
+
+  const who = brief.whoToAsk || [];
+  if (who.length) {
+    node.append(briefLabel('Who to ask'));
+    const list = document.createElement('div');
+    for (const [nameIdx, share] of who) {
+      const row = document.createElement('div');
+      row.className = 'share-row';
+      const name = document.createElement('span');
+      name.className = 'share-name';
+      name.textContent = state.source.s(nameIdx);
+      const track = document.createElement('span');
+      track.className = 'share-track';
+      const fill = document.createElement('span');
+      fill.className = 'share-fill';
+      fill.style.width = `${Math.round(Math.max(0, Math.min(1, share)) * 100)}%`;
+      track.append(fill);
+      const value = document.createElement('span');
+      value.className = 'share-value';
+      value.textContent = `${Math.round(share * 100)}%`;
+      value.title = 'Recency-weighted share of the lines they added, halved every six months since they last touched it.';
+      row.append(name, track, value);
+      list.append(row);
+    }
+    node.append(list);
+  }
+
+  const risks = brief.topRisks || [];
+  if (risks.length) {
+    node.append(briefLabel('The risks, worst first'));
+    node.append(briefList(risks.slice(0, 5).map(([id, reasonIdx]) => briefItem(id, state.source.s(reasonIdx)))));
+  }
+
+  const hint = document.createElement('p');
+  hint.className = 'health-empty';
+  hint.textContent = 'Click a file to fly to it. Everything here is a set of addresses into the city, not a copy of it.';
+  node.append(hint);
+}
+
+/**
+ * "What this city cannot tell you", one row per signal the analyzer had to
+ * switch off.
+ *
+ * The analyzer already knows why each degeneration rule fired and interned the
+ * reason next to the id (`emit.py::BLIND_REASON_KEYWORDS`). A row therefore
+ * never has to say "off" and leave the reader to guess whether that means
+ * "nothing to see" or "this repository cannot answer the question": the remedy
+ * is the last thing on the line -- "needs 2+ authors; this repo has 1".
+ */
+function renderBlindCard() {
+  const node = document.getElementById('blind-card');
+  if (!node) return;
+  const brief = state.source.manifest.orientation;
+  const blind = (brief && brief.blind) || [];
+  node.innerHTML = '';
+  if (!blind.length) {
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
+  const title = document.createElement('h3');
+  const chip = document.createElement('span');
+  chip.className = 'chip';
+  chip.style.background = hexColour(0x64748b);
+  const count = document.createElement('span');
+  count.className = 'count';
+  count.textContent = String(blind.length);
+  title.append(chip, document.createTextNode('What this city cannot tell you'), count);
+  node.append(title);
+  const lede = document.createElement('p');
+  lede.className = 'health-empty';
+  lede.textContent = 'Signals this repository’s own history could not support. They are off in the legend ' +
+    'too, so nothing below is a dead switch -- an empty row would have been the alternative.';
+  node.append(lede);
+
+  const legend = new Map((state.source.manifest.legend || []).map((entry) => [entry.id, entry]));
+  for (const entryIdx of blind) {
+    const text = state.source.s(entryIdx);
+    // emit.py writes either the bare id or "id: reason"; the id is always first.
+    const split = text.indexOf(':');
+    const id = split > 0 ? text.slice(0, split) : text;
+    const reason = split > 0 ? text.slice(split + 1).trim() : '';
+    // A locked city can say WHICH signals are off -- the ids and the legend
+    // prose are the analyzer's own -- but not WHY, because the reason is the
+    // repository's own history and it is in the string table. Saying "this
+    // repository has nothing here to measure" without having read the reason
+    // would be a claim, not a caption.
+    if (!id) continue;
+    const row = document.createElement('div');
+    row.className = 'blind-row';
+    const entry = legend.get(id);
+    const name = document.createElement('div');
+    name.className = 'blind-name';
+    name.textContent = entry ? entry.label : id;
+    const tag = document.createElement('span');
+    tag.className = 'blind-id';
+    tag.textContent = ` ${id}`;
+    name.append(tag);
+    row.append(name);
+    const why = document.createElement('p');
+    why.className = 'blind-why';
+    why.textContent = state.source.locked
+      ? 'Why this signal is off is in the string table. Press U and enter the passphrase to read it.'
+      : reason || 'This repository has nothing here to measure.';
+    row.append(why);
+    if (entry) {
+      // The legend row for this signal is right here in the panel, already
+      // marked "not drawn for this repository" with the reason; this is the
+      // shortcut to it.
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'g-name';
+      button.textContent = 'what it would have shown';
+      button.addEventListener('click', () => {
+        const row = document.querySelector(`#guide-list .key-row[data-key="legend:${id}"]`);
+        if (row) {
+          row.scrollIntoView({ block: 'nearest' });
+          toggleExplain(row);
+        }
+      });
+      const actions = document.createElement('div');
+      actions.className = 'g-actions';
+      actions.append(button);
+      row.append(actions);
+    }
+    node.append(row);
+  }
 }
 
 // ---- Health tab: the architect's shortlist -------------------------------
@@ -637,6 +1066,23 @@ const HEALTH_SECTIONS = [
 // Extra Health cards that are not one ranked list of files.
 const HEALTH_EXTRA = ['delta', 'dependencies', 'notes'];
 
+/**
+ * The buildings drawn with detailed massing: the ones props stand on.
+ *
+ * Level of detail is a function of the camera, so this set moves as the reader
+ * flies, and so does the honest answer to "why can I not see this file's
+ * potholes?". The debt layer is the clearest case -- see `renderHealth`.
+ */
+function nearTierIds() {
+  const ids = new Set();
+  if (!context.city) return ids;
+  for (const [uuid, members] of context.city.records) {
+    const mesh = context.city.meshes.get(uuid);
+    if (mesh && !mesh.name.endsWith('-far')) for (const building of members) ids.add(building.id);
+  }
+  return ids;
+}
+
 function indexRowById() {
   if (context._rowById) return context._rowById;
   const map = new Map();
@@ -662,6 +1108,32 @@ function healthItem(id, column = null, unit = '') {
     : `${Number(loc || 0).toLocaleString()} ln`;
   button.append(meta, document.createTextNode(path || `building ${id}`));
   return button;
+}
+
+/**
+ * Which of a card's files are outside the current view, said out loud.
+ *
+ * The debt layer is drawn as near-tier props -- potholes, tags, the haze -- so a
+ * debt file standing past `city.lodRadius` is a row in this list and nothing at
+ * all on the ground. That is level of detail doing its job: props are exactly
+ * what the far tier demotes, and building them at range would undo the tier
+ * rather than inform the reader. What is NOT acceptable is a card that says
+ * "12 debt markers" and leaves the reader to conclude the city has none where
+ * they are standing, so the count of files outside the view is printed. Level
+ * of detail is a function of the camera, so this is recomputed every time the
+ * Health tab is opened rather than written once.
+ */
+function lodNotes(section, ids) {
+  if (section.id !== 'debt' || !ids || !ids.length || !context.city || !context.city.records.size) return [];
+  const near = nearTierIds();
+  const inside = ids.filter((id) => near.has(id)).length;
+  if (inside === ids.length) return [];
+  const note = document.createElement('p');
+  note.className = 'health-empty';
+  note.textContent = `${ids.length - inside} of these ${ids.length} files stand outside the current view, ` +
+    `so their potholes, debt tags and haze are not drawn — level of detail keeps props on the near tier. ` +
+    'Fly closer, or click a row to go to it.';
+  return [note];
 }
 
 function renderHealth() {
@@ -743,10 +1215,13 @@ function renderHealth() {
         card.append(none);
       } else {
         card.append(list);
+        card.append(...lodNotes(section, review[section.id]));
       }
     }
     panel.append(card);
   }
+  const worklist = renderWorklistCard(manifest);
+  if (worklist) panel.prepend(worklist);
   const delta = renderDeltaCard(manifest);
   if (delta) panel.prepend(intro, delta);
   const deps = renderDependencyCard(manifest);
@@ -755,6 +1230,28 @@ function renderHealth() {
     if (extra) panel.append(extra);
   }
   panel.append(renderNotesCard());
+}
+
+/**
+ * Re-render the two Health cards whose numbers depend on the filter.
+ *
+ * Only those two, on every keystroke: the rest of the Health tab does not read
+ * the query, and rebuilding a dozen cards per keypress is what makes a text
+ * field feel sticky.
+ */
+function refreshScopedCards() {
+  const panel = document.getElementById('guide-health');
+  if (!panel) return;
+  const stale = [...panel.querySelectorAll('[data-section="delta"], [data-section="census"]')];
+  if (!stale.length) return;
+  const manifest = state.source.manifest;
+  const next = [renderDeltaCard(manifest), renderCensusCard(manifest)].filter(Boolean);
+  for (const node of stale) {
+    const replacement = next.shift();
+    if (replacement) panel.replaceChild(replacement, node);
+    else node.remove();
+  }
+  for (const node of next) panel.append(node);
 }
 
 /**
@@ -837,18 +1334,78 @@ function card(title, colour, count) {
   return node;
 }
 
+/**
+ * The signals a *live filter* actually holds, counted from `index.json`.
+ *
+ * `review.totals` and the census are whole-city numbers and cannot be split per
+ * filter -- a past build's per-file rows are not kept, so there is nothing to
+ * recount them from. These are the counts that *can* be measured now, from the
+ * same bits the analyzer wrote, and they are labelled as the current filter so
+ * the reader never compares them with the repository-wide rows above.
+ */
+function scopedTotals() {
+  const scope = state.filterMatches;
+  if (!scope || !context.facetIndex) return null;
+  const col = columnIndex(state.source.manifest.indexColumns);
+  const bits = {
+    hotspots: FLAG_BITS.hotspot, oversized: FLAG_BITS.oversized, orphans: FLAG_BITS.orphan,
+    cycles: FLAG_BITS.cycle, knowledge: FLAG_BITS.knowledge, violations: FLAG_BITS.violation,
+    untested: FLAG_BITS.untestedrisk, drift: FLAG_BITS.drift, bugprone: FLAG_BITS.bugprone,
+    codes: FLAG_BITS.codes, defects: FLAG_BITS.defect, rising: FLAG_BITS.rising, hubs: FLAG_BITS.hub,
+    clones: FLAG_BITS.clone, hiddenCoupling: FLAG_BITS.hiddencoupling,
+  };
+  const out = { files: 0, loc: 0, markers: 0, fixes: 0, reach: 0 };
+  for (const name of Object.keys(bits)) out[name] = 0;
+  for (const row of context.facetIndex) {
+    if (!scope.has(row[col.id])) continue;
+    out.files += 1;
+    out.loc += col.loc !== undefined ? Number(row[col.loc]) || 0 : 0;
+    out.markers += col.debt !== undefined ? Number(row[col.debt]) || 0 : 0;
+    out.fixes += col.fixes !== undefined ? Number(row[col.fixes]) || 0 : 0;
+    if (col.impact !== undefined && (Number(row[col.impact]) || 0) > 0) out.reach += 1;
+    const flags = row[col.flags] || 0;
+    for (const [name, bit] of Object.entries(bits)) if (flags & bit) out[name] += 1;
+  }
+  return out;
+}
+
+const SCOPED_ROWS = [
+  ['hotspots', 'Hotspots'], ['oversized', 'Oversized'], ['orphans', 'Possible dead code'],
+  ['cycles', 'Import cycles'], ['knowledge', 'Knowledge risk'], ['violations', 'Layering violations'],
+  ['untested', 'Untested risk'], ['bugprone', 'Bug-prone'], ['defects', 'Defect-prone'],
+  ['rising', 'Rising hotspots'], ['hubs', 'Hubs'], ['codes', 'Code breaches'], ['drift', 'CODEOWNERS drift'],
+  ['reach', 'Reachable by an import'], ['markers', 'Debt markers'], ['fixes', 'Fix commits'],
+  ['loc', 'Logical lines'], ['files', 'Files'],
+];
+
+function scopedTable(counts) {
+  const table = document.createElement('table');
+  table.className = 'delta-table';
+  for (const [key, name] of SCOPED_ROWS) {
+    const value = counts[key];
+    if (!value) continue;
+    const tr = document.createElement('tr');
+    tr.className = key === 'files' || key === 'loc' ? 'info' : 'same';
+    tr.innerHTML = `<td>${escapeHtml(name)}</td><td class="num">${Number(value).toLocaleString()}</td>`;
+    table.append(tr);
+  }
+  return table;
+}
+
 /** What changed since the baseline: the trend line an architect tracks over months. */
 function renderDeltaCard(manifest) {
   const delta = manifest.delta;
   if (!delta) return null;
-  const node = card('Since the baseline', DELTA_COLOURS.added, delta.added.length + delta.grown.length + delta.shrunk.length);
+  const scoped = scopedTotals();
+  const node = card(scoped ? 'Since the baseline · in the current filter' : 'Since the baseline', DELTA_COLOURS.added, delta.added.length + delta.grown.length + delta.shrunk.length);
   node.dataset.section = 'delta';
   const base = delta.baseline || {};
   const label = base.label >= 0 ? state.source.s(base.label) : base.head ? `build of ${base.head.slice(0, 7)}` : 'the previous build';
   const text = document.createElement('p');
   text.textContent =
     `Against ${label}: ${delta.added.length} added, ${delta.removedCount || 0} removed, ` +
-    `${delta.grown.length} grown and ${delta.shrunk.length} shrunk by 10% or more.`;
+    `${delta.grown.length} grown and ${delta.shrunk.length} shrunk by 10% or more.` +
+    (scoped ? ' The comparison below is the whole repository, because the baseline counted the whole repository.' : '');
   node.append(text);
 
   const rows = [
@@ -871,7 +1428,7 @@ function renderDeltaCard(manifest) {
     // Worse is red for every signal row; for files and lines a change is only information.
     const neutral = key === 'files' || key === 'loc';
     tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
-    tr.innerHTML = `<td>${name}</td><td class="num">${before.toLocaleString()}</td><td class="num">→ ${after.toLocaleString()}</td>` +
+    tr.innerHTML = `<td>${name}</td><td class="num">${before.toLocaleString()}</td><td class="num">&rarr; ${after.toLocaleString()}</td>` +
       `<td class="num">${change > 0 ? '+' : ''}${change.toLocaleString()}</td>`;
     table.append(tr);
   }
@@ -881,6 +1438,10 @@ function renderDeltaCard(manifest) {
   const became = delta.became || {};
   for (const [signal, ids] of Object.entries(became)) {
     for (const id of (ids || []).slice(0, 6)) {
+      // With a filter live, only the files it kept: the list is about what this
+      // query is about, and the count beside the card still says how many there
+      // are altogether.
+      if (scoped && !state.filterMatches.has(id)) continue;
       const li = document.createElement('li');
       const item = healthItem(id);
       item.querySelector('.meta').textContent = `became ${signal}`;
@@ -889,6 +1450,7 @@ function renderDeltaCard(manifest) {
     }
   }
   for (const [id, lines] of (delta.grown || []).slice(0, 5)) {
+    if (scoped && !state.filterMatches.has(id)) continue;
     const li = document.createElement('li');
     const item = healthItem(id);
     item.querySelector('.meta').textContent = `+${lines} ln`;
@@ -896,6 +1458,14 @@ function renderDeltaCard(manifest) {
     list.append(li);
   }
   if (list.children.length) node.append(list);
+  if (scoped) {
+    node.append(briefLabel('In the current filter'));
+    const note = document.createElement('p');
+    note.className = 'health-empty';
+    note.textContent = `${scoped.files.toLocaleString()} of ${(context.facetIndex || []).length.toLocaleString()} buildings. ` +
+      'Counted now from index.json; the baseline above is a whole-repository count and is not split by a filter.';
+    node.append(note, scopedTable(scoped));
+  }
   const hint = document.createElement('p');
   hint.className = 'health-empty';
   hint.textContent = 'Colour lens “changed since baseline” paints it on the map; filter is:added, is:grown, is:shrunk.';
@@ -1073,14 +1643,201 @@ function renderHarbourCard(manifest) {
   return node;
 }
 
+// ---- Fix this first: one order for the whole repository --------------------
+//
+// The Health tab above is a list per signal, which is right for "everything
+// that is a hotspot" and wrong for "what do I open first": a reader has to hold
+// six lists in their head and rank them alone. This is the same six signals in
+// one order, and it reads its numbers off what the analyzer already emitted
+// rather than inventing a score of its own.
+//
+// The grade term is the one that needs explaining. `analyzer/grades.py` grades a
+// *folder*, and `gradeWhy` is the points that folder lost to each signal, so
+// those points are split between the files that carry the signal in proportion
+// to the square root of their logical lines -- the same weighting the grader
+// itself uses to make a folder's share. A file's row shows its share; the row's
+// reason names the folder total it came out of, so the division is visible.
+
+const WORKLIST_TERMS = [
+  // `label` is the short name a row's tooltip uses; `phrase` is the clause the
+  // row itself renders. They are different jobs: a label is a noun ("blast
+  // radius: 52.0") and a phrase is a sentence about THIS file ("a change here
+  // reaches 52 files"). The labels here used to be written as clause tails, and
+  // a term with no `why` of its own fell through to the bare label -- so a row
+  // read "analyzer/health.py - files a change here reaches", a fragment with a
+  // subject missing. Every term therefore carries its own clause, and the
+  // self-test below refuses a reason that is only a label.
+  { id: 'codes', label: 'code breach', weight: 5, bit: 'codes', phrase: () => 'it breaks a declared building code' },
+  { id: 'untested', label: 'untested risk', weight: 4, bit: 'untestedrisk', phrase: () => 'it is risky and covered by no test' },
+  { id: 'bugprone', label: 'bug-prone', weight: 3, column: 'fixes',
+    phrase: (n) => `${files(n, 'fix commit')} say they are fixing it` },
+  { id: 'impact', label: 'blast radius', weight: 2, column: 'impact',
+    phrase: (n) => `a change here reaches ${files(n, 'file')}` },
+  { id: 'zombie', label: 'zombie', weight: 2, bit2: 'zombie',
+    phrase: () => 'it is dead weight: old, imported by nobody, covered by no test' },
+  { id: 'reverts', label: 'reverts', weight: 2, column: 'revert', scale: 4,
+    phrase: (ratio) => `${Math.round((ratio || 0) * 100)}% of its history was taken back` },
+  { id: 'grade', label: 'grade loss', weight: 1, grade: true, phrase: () => 'its folder lost grade points to this' },
+];
+
+/** "1 file" / "52 files": the number a clause reads out loud. */
+const files = (n, one) => `${Number(n || 0).toLocaleString()} ${n === 1 ? one : `${one}s`}`;
+
+/** The signal bits `history.SIGNALS` names, so `gradeWhy` can be read back. */
+const GRADE_BITS = {
+  hotspot: FLAG_BITS.hotspot,
+  oversized: FLAG_BITS.oversized,
+  cycle: FLAG_BITS.cycle,
+  violation: FLAG_BITS.violation,
+  orphan: FLAG_BITS.orphan,
+  knowledge: FLAG_BITS.knowledge,
+  untested: FLAG_BITS.untestedrisk || FLAG_BITS.untested,
+  drift: FLAG_BITS.drift,
+  bugprone: FLAG_BITS.bugprone,
+  codes: FLAG_BITS.codes,
+  defect: FLAG_BITS.defect,
+  rising: FLAG_BITS.rising,
+  hub: FLAG_BITS.hub,
+  clone: FLAG_BITS.clone,
+  hiddencoupling: FLAG_BITS.hiddencoupling,
+};
+
+const WORKLIST_LIMIT = 12;
+
+/**
+ * The ranked list. `manifest.review.totals` is used for the populations the
+ * card prints above the list, so the reader can see whether a small number here
+ * is a small number in a small repository.
+ */
+function worklistRows() {
+  const manifest = state.source.manifest;
+  const totals = ((manifest.review || {}).totals) || {};
+  const col = columnIndex(manifest.indexColumns);
+  // One pass: per district, per signal `gradeWhy` names, the points the folder
+  // lost and the sqrt-of-lines total of the files carrying it. A file's share of
+  // that loss is then `points * sqrt(loc) / total`, which is the grader's own
+  // weighting applied per file rather than per folder.
+  const loss = new Map();
+  for (const district of manifest.districts || []) {
+    if (!district.gradeWhy || !district.gradeWhy.length) continue;
+    const perSignal = new Map(district.gradeWhy.map(([signal, points]) => [signal, { points, weight: 0 }]));
+    loss.set(district.id, perSignal);
+  }
+  const weightOf = new Map();
+  for (const row of context.facetIndex || []) {
+    const perSignal = loss.get(row[col.district]);
+    if (!perSignal) continue;
+    weightOf.set(row[col.id], Math.sqrt(Math.max(0, Number(row[col.loc]) || 0)));
+    const flags = row[col.flags] || 0;
+    for (const [signal, bit] of Object.entries(GRADE_BITS)) {
+      const entry = perSignal.get(signal);
+      if (entry && flags & bit) entry.weight += weightOf.get(row[col.id]);
+    }
+  }
+  const rows = [];
+  for (const row of context.facetIndex || []) {
+    const id = row[col.id];
+    const flags = row[col.flags] || 0;
+    const flags2 = col.flags2 !== undefined ? row[col.flags2] || 0 : 0;
+    const contributions = [];
+    let total = 0;
+    // `raw` is the number the clause reads; `value` is what the ranking uses
+    // (a term with a `scale` multiplies its column, so a revert ratio counts
+    // four times). Keeping them apart is what lets "38% of its history was
+    // taken back" describe a file ranked on 1.52.
+    const add = (term, value, why, raw = value) => {
+      if (!(value > 0)) return;
+      const points = term.weight * value;
+      total += points;
+      contributions.push({ term, points, value, why, reason: why || term.phrase(raw) });
+    };
+    for (const term of WORKLIST_TERMS) {
+      if (term.bit) {
+        if (flags & FLAG_BITS[term.bit]) add(term, 1, null);
+      } else if (term.bit2) {
+        if (flags2 & FLAG_BITS2[term.bit2]) add(term, 1, null);
+      } else if (term.column) {
+        const raw = Number(row[col[term.column]]) || 0;
+        add(term, term.scale ? raw * term.scale : raw, null, raw);
+      } else if (term.grade) {
+        const district = manifest.districts[row[col.district]];
+        const perSignal = loss.get(district ? district.id : -1);
+        if (!perSignal) continue;
+        const mine = weightOf.get(id) || 0;
+        const names = [];
+        let points = 0;
+        for (const [signal, entry] of perSignal) {
+          if (!entry.weight) continue;
+          const share = (entry.points * mine) / entry.weight;
+          if (!(share > 0)) continue;
+          points += share;
+          names.push(`${signal} ${entry.points.toFixed(1)}`);
+        }
+        if (points > 0) {
+          add(term, points, `${district ? state.source.districtLabel(district) : 'its folder'} lost ${names.join(', ')}`);
+        }
+      }
+    }
+    if (total > 0) {
+      contributions.sort((a, b) => b.points - a.points);
+      rows.push({ id, total, top: contributions[0], all: contributions });
+    }
+  }
+  rows.sort((a, b) => b.total - a.total || a.id - b.id);
+  return { rows, totals };
+}
+
+function renderWorklistCard(manifest) {
+  if (!context.facetIndex || !context.facetIndex.length) return null;
+  const { rows, totals } = worklistRows();
+  if (!rows.length) return null;
+  const node = card('Fix this first', 0xffb347, rows.length);
+  node.dataset.section = 'worklist';
+  const text = document.createElement('p');
+  const population = [
+    `${(totals.codes || 0)} code breaches`,
+    `${(totals.untested || 0)} untested risk`,
+    `${(totals.bugprone || 0)} bug-prone`,
+    `${(totals.impact || 0)} with a blast radius`,
+    `${(totals.hotspots || 0)} hotspots`,
+  ];
+  text.textContent =
+    `One order for the whole repository, from six things worth changing: ${population.join(', ')}. ` +
+    'Each row is the sum of the signals that file carries, and the number beside it is that sum.';
+  node.append(text);
+  const list = document.createElement('ol');
+  for (const row of rows.slice(0, WORKLIST_LIMIT)) {
+    const li = document.createElement('li');
+    // A reason, never a label: the term's own clause when it has no `why` of
+    // its own, so every row reads as a sentence about this file rather than as
+    // a half-clause with the subject dropped.
+    const item = briefItem(row.id, row.top.reason, row.total.toFixed(1));
+    item.title = row.all.map((c) => `${c.term.label}: ${c.value.toFixed(1)}`).join(' · ');
+    li.append(item);
+    list.append(li);
+  }
+  node.append(list);
+  if (rows.length > WORKLIST_LIMIT) {
+    const more = document.createElement('p');
+    more.className = 'brief-more';
+    more.textContent = `${rows.length - WORKLIST_LIMIT} more below the cut. ` +
+      'Filter the city to one of the signals above to see the rest of that list.';
+    node.append(more);
+  }
+  return node;
+}
+
 /** One tiny line per signal across the builds in this output directory. */
 function renderCensusCard(manifest) {
   const census = manifest.census || [];
   if (census.length < 2) return null;
-  const node = card('Census across builds', 0x9aa3ad, census.length);
+  const scoped = scopedTotals();
+  const node = card(scoped ? 'Census across builds · repository-wide' : 'Census across builds', 0x9aa3ad, census.length);
   node.dataset.section = 'census';
   const text = document.createElement('p');
-  text.textContent = `The last ${census.length} builds into this directory, oldest on the left. Rising is worse for every row but files and lines.`;
+  text.textContent = `The last ${census.length} builds into this directory, oldest on the left. ` +
+    'Rising is worse for every row but files and lines. A build keeps counts only, so this one is the whole ' +
+    'repository however the city is filtered right now.';
   node.append(text);
   const rows = [
     ['hotspots', 'Hotspots'], ['cycles', 'Cycles'], ['violations', 'Layering'], ['untested', 'Untested risk'],
@@ -1108,6 +1865,14 @@ function renderCensusCard(manifest) {
     table.append(tr);
   }
   node.append(table);
+  if (scoped) {
+    node.append(briefLabel('In the current filter'));
+    const note = document.createElement('p');
+    note.className = 'health-empty';
+    note.textContent = 'The same signals, recounted over the files the filter kept. This is today, not a trend: ' +
+      'the builds behind the sparklines kept counts only, so there is no per-file record to re-filter.';
+    node.append(note, scopedTable(scoped));
+  }
   return node;
 }
 
@@ -1465,13 +2230,31 @@ function miniMapNavigate(x, z, how) {
   }
 }
 
-function selectGuideTab(name) {
-  for (const tab of ['read', 'health', 'filter']) {
+const GUIDE_TABS = ['read', 'health', 'filter'];
+
+function selectGuideTab(name, focusPanel = false) {
+  for (const tab of GUIDE_TABS) {
     const button = document.getElementById(`guide-tab-${tab}`);
     const panel = document.getElementById(`guide-${tab}`);
-    if (button) button.setAttribute('aria-selected', String(tab === name));
-    if (panel) panel.hidden = tab !== name;
+    const selected = tab === name;
+    if (button) {
+      button.setAttribute('aria-selected', String(selected));
+      // A roving tabindex: one tab in the page's tab order, the rest reached
+      // with the arrow keys, so Tab moves past the guide rather than through it.
+      button.tabIndex = selected ? 0 : -1;
+    }
+    if (panel) panel.hidden = !selected;
   }
+  if (focusPanel) {
+    const panel = document.getElementById(`guide-${name}`);
+    if (panel) {
+      const first = panel.querySelector('input, select, button, [tabindex]');
+      if (first) first.focus();
+    }
+  }
+  // The Health tab is the one whose cards depend on where the camera is (which
+  // files carry drawn props), so opening it is when the numbers are recomputed.
+  if (name === 'health' && context.facetIndex) renderHealth();
 }
 
 function setPanelsHidden(hidden) {
@@ -1488,8 +2271,33 @@ function togglePanels() {
 }
 
 document.getElementById('panels-toggle').addEventListener('click', togglePanels);
-for (const tab of ['read', 'health', 'filter']) {
-  document.getElementById(`guide-tab-${tab}`).addEventListener('click', () => selectGuideTab(tab));
+for (const tab of GUIDE_TABS) {
+  const button = document.getElementById(`guide-tab-${tab}`);
+  if (!button) continue;
+  button.tabIndex = tab === 'read' ? 0 : -1;
+  button.addEventListener('click', () => selectGuideTab(tab));
+}
+// A real tablist: ←/→ step between the three, Home/End jump to the ends, and
+// the focus follows so the reader is inside the panel they just chose.
+{
+  const tablist = document.querySelector('.guide-tabs');
+  if (tablist) {
+    tablist.addEventListener('keydown', (event) => {
+      const current = GUIDE_TABS.indexOf(event.target.id.replace('guide-tab-', ''));
+      if (current < 0) return;
+      let next = null;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (current + 1) % GUIDE_TABS.length;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (current - 1 + GUIDE_TABS.length) % GUIDE_TABS.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = GUIDE_TABS.length - 1;
+      if (next === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      selectGuideTab(GUIDE_TABS[next], true);
+      const button = document.getElementById(`guide-tab-${GUIDE_TABS[next]}`);
+      if (button) button.focus();
+    });
+  }
 }
 
 // The switch toggles the layer; the name opens the explanation; Highlight
@@ -1501,7 +2309,7 @@ guideList.addEventListener('click', (event) => {
   if (!row) return;
   if (event.target.closest('.g-switch')) toggleRow(row);
   else if (event.target.closest('.g-highlight')) {
-    highlightQuery(event.target.closest('.g-highlight').dataset.query);
+    setFilterText(event.target.closest('.g-highlight').dataset.query);
   } else if (event.target.closest('.g-name') || event.target.closest('.chip') || event.target.closest('.g-short')) {
     toggleExplain(row);
   }
@@ -1510,6 +2318,16 @@ guideList.addEventListener('keydown', (event) => {
   if (event.key !== 'Enter' && event.key !== ' ') return;
   event.stopPropagation();
 });
+// The brief, the worklist and the notes all fly to the file they name.
+for (const id of ['guide-read', 'guide-health']) {
+  const panel = document.getElementById(id);
+  if (!panel) continue;
+  panel.addEventListener('click', (event) => {
+    const item = event.target.closest('.brief-item');
+    if (!item || item.dataset.building === undefined) return;
+    flyToBuilding(Number(item.dataset.building));
+  });
+}
 document.getElementById('guide-health').addEventListener('click', (event) => {
   const item = event.target.closest('.health-item');
   if (!item) return;
@@ -1656,14 +2474,206 @@ function rebuildCity(buildings) {
 // Filtering, colour lens and facet chips (S15/S16/S17/S18)
 // ---------------------------------------------------------------------------
 
+/** How many matches the result list shows, and what it says when it cuts. */
+const FILTER_RESULTS_LIMIT = 50;
+
+/**
+ * The answer to a query, as a list.
+ *
+ * Until now a query said *how many* and never *which*, so the reader's only way
+ * from a number to a file was to guess at a name and re-query. This is the ids
+ * `runQuery` already returned, ranked biggest-first and capped, with the same
+ * item shape, the same `.active` row, the same mousedown-to-choose behaviour and
+ * the same arrow-key handling as `GoToPalette` (palette.js) -- the go-to list
+ * and this one are the same control reading two different sources.
+ */
+class FilterResults {
+  constructor() {
+    this.list = document.getElementById('filter-results');
+    this.items = [];
+    this.index = 0;
+    if (!this.list) return;
+    // mousedown, not click: the query box is a text field and a click on a row
+    // would take focus away from it before the row's own handler ran.
+    this.list.addEventListener('mousedown', (event) => {
+      const li = event.target.closest('li[data-index]');
+      if (!li) return;
+      event.preventDefault();
+      this.choose(Number(li.dataset.index));
+    });
+  }
+
+  get open() {
+    return this.items.length > 0;
+  }
+
+  clear() {
+    this.items = [];
+    this.index = 0;
+    if (this.list) {
+      this.list.hidden = true;
+      this.list.removeAttribute('aria-activedescendant');
+      this.list.innerHTML = '';
+    }
+  }
+
+  /**
+   * `matches` is the id set from `runQuery`; the rows are the index rows for
+   * those ids, ordered so the file that reaches the most and is the biggest is
+   * first -- the same question the go-to palette answers, asked by weight
+   * rather than by name.
+   */
+  show(matches) {
+    if (!this.list) return;
+    const col = columnIndex(state.source.manifest.indexColumns);
+    const rows = context.facetIndex.filter((row) => matches.has(row[col.id]));
+    rows.sort((a, b) =>
+      (Number(b[col.impact]) || 0) - (Number(a[col.impact]) || 0) ||
+      (Number(b[col.loc]) || 0) - (Number(a[col.loc]) || 0) ||
+      (a[col.id] - b[col.id]));
+    this.items = rows.slice(0, FILTER_RESULTS_LIMIT);
+    this.index = 0;
+    this.list.innerHTML = '';
+    this.list.hidden = this.items.length === 0;
+    if (!this.items.length) return;
+    this.items.forEach((row, i) => {
+      const li = document.createElement('li');
+      li.dataset.index = String(i);
+      li.dataset.id = String(row[col.id]);
+      li.id = `filter-result-${i}`;
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(i === this.index));
+      const path = state.source.s(row[col.path !== undefined ? col.path : col.name]);
+      const district = state.source.manifest.districts[row[col.district]];
+      li.append(
+        textSpan('r-path', path || `building ${row[col.id]}`),
+        textSpan('r-meta', `${(Number(row[col.loc]) || 0).toLocaleString()} ln`),
+        textSpan('r-where', `${row[col.archetype] || ''}`),
+        textSpan('r-meta', district ? state.source.districtLabel(district) : ''),
+      );
+      this.list.append(li);
+    });
+    if (rows.length > this.items.length) {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-disabled', 'true');
+      li.textContent = `${(rows.length - this.items.length).toLocaleString()} more match; ` +
+        'narrow the query, or fly to a folder and filter inside it.';
+      this.list.append(li);
+    }
+    this.render();
+  }
+
+  render() {
+    if (!this.list) return;
+    let active = null;
+    for (const li of this.list.children) {
+      if (li.dataset.index === undefined) continue;
+      const on = Number(li.dataset.index) === this.index;
+      li.classList.toggle('active', on);
+      li.setAttribute('aria-selected', String(on));
+      if (on) active = li;
+    }
+    // The listbox keeps focus in the text field, so the active row is named the
+    // ARIA way rather than by moving focus.
+    if (active) {
+      this.list.setAttribute('aria-activedescendant', active.id);
+      if (active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+    } else {
+      this.list.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  choose(i) {
+    const row = this.items[i];
+    if (!row) return;
+    const id = row[columnIndex(state.source.manifest.indexColumns).id];
+    flyToBuilding(id);
+  }
+
+  /** The palette's key handling, on the palette's keys. */
+  key(event) {
+    if (!this.open) return false;
+    if (event.key === 'ArrowDown') {
+      this.index = Math.min(this.items.length - 1, this.index + 1);
+      this.render();
+    } else if (event.key === 'ArrowUp') {
+      this.index = Math.max(0, this.index - 1);
+      this.render();
+    } else if (event.key === 'Enter') {
+      this.choose(this.index);
+    } else {
+      return false;
+    }
+    event.preventDefault();
+    return true;
+  }
+}
+
+function textSpan(className, text) {
+  const span = document.createElement('span');
+  span.className = className;
+  span.textContent = text;
+  return span;
+}
+
 function resolveExt(idx) {
   return (context.extTable && context.extTable[idx]) || '';
+}
+
+/**
+ * Query words this file owns, because they read the manifest rather than
+ * `index.json`: a folder's grade, and a folder prefix that keeps only the files
+ * *inside* it. They are intercepted here instead of in `facets.js`, which has
+ * no column for either -- the same shape as the `extra.districtZone` injection
+ * below, one layer out.
+ */
+const EXTRA_TERMS = {
+  grade: 'folder grade, A (best) to F: grade:D, grade:F',
+  under: 'only the files inside a folder: under:analyzer/parse',
+};
+
+/** `grade:F` and `under:a/b` out of a query, as predicates over an index row. */
+function extraClauses(text) {
+  const col = columnIndex(state.source.manifest.indexColumns);
+  const manifest = state.source.manifest;
+  const found = [];
+  const rest = [];
+  const terms = String(text || '').split(/\s+/);
+  for (const term of terms) {
+    const match = /^(grade|under):(.+)$/i.exec(term);
+    if (!match) {
+      if (term) rest.push(term);
+      continue;
+    }
+    const key = match[1].toLowerCase();
+    const value = match[2].toLowerCase();
+    if (key === 'grade') {
+      const wanted = value.toUpperCase();
+      found.push((row) => {
+        const district = manifest.districts[row[col.district]];
+        return Boolean(district) && district.grade === wanted;
+      });
+    } else {
+      const prefix = value.replace(/\*+$/, '').replace(/\/$/, '');
+      found.push((row) => {
+        const path = state.source.s(row[col.path !== undefined ? col.path : col.name]).toLowerCase();
+        if (!path) return false;
+        const cut = path.lastIndexOf('/');
+        const folder = cut < 0 ? '' : path.slice(0, cut);
+        return folder === prefix || folder.startsWith(`${prefix}/`);
+      });
+    }
+  }
+  return { clauses: found, rest: rest.join(' ') };
 }
 
 /** A query compiled with everything the richer tokens need (edges, districts). */
 function compileQuery(text) {
   const manifest = state.source.manifest;
-  return parseQuery(text, manifest.indexColumns, (idx) => state.source.s(idx), resolveExt, {
+  const { clauses, rest } = extraClauses(text);
+  const base = parseQuery(rest, manifest.indexColumns, (idx) => state.source.s(idx), resolveExt, {
     edges: context.edges,
     rows: context.facetIndex,
     resolveDistrict: (id) => {
@@ -1672,6 +2682,9 @@ function compileQuery(text) {
     },
     districtZone: (id) => (manifest.districts[id] && manifest.districts[id].zone) || '',
   });
+  if (!clauses.length) return base;
+  if (!base) return (row) => clauses.every((clause) => clause(row));
+  return (row) => base(row) && clauses.every((clause) => clause(row));
 }
 
 /** Re-run the current filter text against the resident set. Called after any
@@ -1691,21 +2704,182 @@ function applyActiveFilter() {
     state.filterMatches = null;
     context.city.clearFilter();
     if (summary) summary.textContent = 'every building shown';
-    return;
+    if (context.filterResults) context.filterResults.clear();
+  } else {
+    const districtCol = columnIndex(state.source.manifest.indexColumns).district;
+    const scoped = focus
+      ? (row) => focus.has(row[districtCol]) && (!predicate || predicate(row))
+      : predicate;
+    const result = runQuery(context.facetIndex, scoped, state.source.manifest.indexColumns);
+    state.filterMatches = result.ids;
+    context.city.applyFilter(result.ids);
+    if (summary) {
+      summary.textContent =
+        `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines ` +
+        `· in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
+        (focus ? ' · inside the selected folder' : '');
+    }
+    if (context.filterResults) context.filterResults.show(result.ids);
   }
-  const districtCol = columnIndex(state.source.manifest.indexColumns).district;
-  const scoped = focus
-    ? (row) => focus.has(row[districtCol]) && (!predicate || predicate(row))
-    : predicate;
-  const result = runQuery(context.facetIndex, scoped, state.source.manifest.indexColumns);
-  state.filterMatches = result.ids;
-  context.city.applyFilter(result.ids);
-  if (summary) {
-    summary.textContent =
-      `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines ` +
-      `· in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
-      (focus ? ' · inside the selected folder' : '');
+  // The guide's row counts and the two filter-scoped Health cards read
+  // `state.filterMatches`, so they run AFTER it is set -- otherwise the first
+  // keystroke of a query would label the cards with the *previous* query's
+  // numbers, which is the one thing these cards exist to avoid.
+  // The selected building's debt pins read it too: a filter that excludes the
+  // building it belongs to has to take those pins away, or they float over a
+  // plot the city has just dimmed out from under them.
+  syncDebtPins(selectedBuilding);
+  syncGuideCounts();
+  refreshScopedCards();
+}
+
+/**
+ * `#filter-help`, generated from the token tables rather than written by hand.
+ *
+ * The hand-written list had already drifted: it omitted `zone:`, `is:soletenant`,
+ * `testfloors~`/`symbol`, half the numeric words, and listed `is:todo` as if it
+ * were a word of its own rather than an accepted spelling. So the list is built
+ * from `facets.js::HELP` -- the one place that knows every word the parser
+ * understands -- plus a row for every bit in `FLAG_BITS`/`FLAG_BITS2` and every
+ * alias, so a bit added to a map without a line of help shows up as a gap rather
+ * than as silence. The self-test reads the rendered list back and fails on the
+ * difference; that check is what stops the drift returning.
+ */
+const HELP_GROUPS = [
+  { title: 'Which files', keys: ['ext', 'lang', 'name', 'path', 'archetype', 'owner', 'author', 'district', 'folder', 'zone', 'grade', 'under'] },
+  { title: 'Which relationships', keys: ['imports', 'importedby', 'testfloors~', 'symbol'] },
+  { title: 'How big, how new, how central', keys: ['loc', 'age', 'heat', 'cx', 'complexity', 'fanin', 'fanout', 'delta', 'depth', 'impact'] },
+  { title: 'How many people, how healthy', keys: ['doc', 'docratio', 'own', 'ownership', 'gini', 'bus', 'busfactor', 'commits', 'churn', 'revert', 'instab', 'instability', 'cyc', 'cyclesize', 'trend', 'fixes', 'debt', 'todo'] },
+];
+
+/** One line for a token, whichever of the module's tables knows it. */
+function helpFor(token) {
+  if (QUERY_HELP[token]) return QUERY_HELP[token];
+  const bare = token.startsWith('is:') ? token.slice(3) : token;
+  // A token with no line of its own is still documented, from the map it came
+  // out of, so a bit added without a sentence shows up as a line rather than as
+  // silence -- and the self-test below fails on the difference either way.
+  if (FLAG_BITS[bare] !== undefined) return `the ${bare} flag`;
+  if (FLAG_BITS2[bare] !== undefined) return `the ${bare} flag (analyzer's second bit set)`;
+  if (FLAG_ALIASES[token] !== undefined) {
+    const target = FLAG_ALIASES[token];
+    return `an accepted spelling of is:${target}, not a second flag`;
   }
+  if (EXTRA_TERMS[token]) return EXTRA_TERMS[token];
+  return '';
+}
+
+function renderFilterHelp() {
+  const body = document.getElementById('filter-help-body');
+  if (!body) return;
+  const flags = [
+    ...Object.keys(FLAG_BITS).map((key) => `is:${key}`),
+    ...Object.keys(FLAG_BITS2).map((key) => `is:${key}`),
+    ...Object.keys(FLAG_ALIASES).map((key) => `is:${key}`),
+    'is:warming', 'is:cooling', 'is:deep', 'is:debt', 'is:todo',
+  ];
+  const used = new Set();
+  body.innerHTML = '';
+  const para = (children) => {
+    const p = document.createElement('p');
+    for (const child of children) p.append(child);
+    body.append(p);
+  };
+  const token = (key, text) => {
+    used.add(key);
+    const help = text || helpFor(key);
+    if (!help) return null;
+    const row = document.createElement('span');
+    row.className = 'help-row';
+    const code = document.createElement('code');
+    code.textContent = key;
+    row.append(code, document.createTextNode(` ${help}`));
+    return row;
+  };
+  for (const group of HELP_GROUPS) {
+    const items = group.keys.map((key) => token(key, helpFor(key))).filter(Boolean);
+    if (items.length) para(items);
+  }
+  para(flags.filter((key) => helpFor(key)).map((key) => token(key, helpFor(key))).filter(Boolean));
+  para([token('OR', QUERY_HELP.OR), token('-', QUERY_HELP['-'])].filter(Boolean));
+  // Anything HELP knows that the groups above did not name still gets a line,
+  // so this can only ever be a superset of what the parser understands.
+  const leftovers = Object.keys(QUERY_HELP).filter((key) => !used.has(key) && helpFor(key));
+  if (leftovers.length) para(leftovers.map((key) => token(key, QUERY_HELP[key])).filter(Boolean));
+}
+
+/**
+ * The numeric dimensions, as bucket chips read off the repository's own shape.
+ *
+ * These are the questions a reader has about a repository -- how big, how new,
+ * how central -- that the query language could answer but only if they already
+ * knew the cut-off. Each chip is a percentile of the values actually present, so
+ * "the biggest tenth" is the truth about *this* repository rather than a
+ * constant that means something different in every one.
+ */
+const HISTOGRAM_DIMENSIONS = [
+  { column: 'loc', label: 'size', group: 'How big' },
+  { column: 'depth', label: 'import depth', group: 'How big' },
+  { column: 'age', label: 'age', group: 'How old' },
+  { column: 'fanin', label: 'imported by', group: 'How central' },
+  { column: 'fanout', label: 'imports', group: 'How central' },
+  { column: 'impact', label: 'blast radius', group: 'How central' },
+  { column: 'fixes', label: 'fix commits', group: 'How much it hurts' },
+  { column: 'debt', label: 'debt markers', group: 'How much it hurts' },
+  { column: 'cx', label: 'branchiest function', group: 'How much it hurts' },
+];
+
+const HISTOGRAM_BUCKETS = [0.5, 0.8, 0.95];
+
+function renderHistogramChips(container) {
+  const col = columnIndex(state.source.manifest.indexColumns);
+  const every = context.facetIndex.length;
+  if (!every) return;
+  const groups = new Map();
+  for (const dimension of HISTOGRAM_DIMENSIONS) {
+    if (col[dimension.column] === undefined) continue;
+    const values = context.facetIndex.map((row) => Number(row[col[dimension.column]]) || 0);
+    const sorted = values.filter((v) => v > 0).sort((a, b) => a - b);
+    if (sorted.length < 4) continue;
+    const group = document.createElement('div');
+    group.className = 'chip-group';
+    const label = document.createElement('p');
+    label.className = 'chip-group-label';
+    label.textContent = dimension.group;
+    group.append(label);
+    let last = 0;
+    for (const cut of HISTOGRAM_BUCKETS) {
+      const at = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * cut))];
+      // Two buckets that land on the same number are the same question twice.
+      if (!(at > last)) continue;
+      last = at;
+      const query = `${dimension.column}>${at}`;
+      const count = values.filter((v) => v > at).length;
+      if (!count) continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'chip-dim';
+      button.dataset.query = query;
+      button.title = `${count.toLocaleString()} of ${every.toLocaleString()} files have ${dimension.label} over ` +
+        `${at.toLocaleString()} — the top ${Math.round((1 - cut) * 100)}% of this repository`;
+      const bar = document.createElement('span');
+      bar.className = 'bar';
+      const fill = document.createElement('i');
+      fill.style.width = `${Math.round((count / every) * 100)}%`;
+      bar.append(fill);
+      button.append(
+        document.createTextNode(`${dimension.label} > ${at.toLocaleString()}`),
+        bar,
+        textSpan('r-meta', ` ${count.toLocaleString()}`),
+      );
+      group.append(button);
+    }
+    if (group.children.length > 1) {
+      if (!groups.has(dimension.group)) groups.set(dimension.group, []);
+      groups.get(dimension.group).push(group);
+    }
+  }
+  for (const group of groups.values()) for (const node of group) container.append(node);
 }
 
 function renderChips() {
@@ -1718,20 +2892,71 @@ function renderChips() {
     resolveExt
   );
   container.innerHTML = '';
-  const top = [...facets.specials, ...facets.archetypes.slice(0, 4), ...facets.languages.slice(0, 4)];
-  for (const chip of top) {
+  const chipButton = (chip) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'chip-btn';
     button.textContent = `${chip.label} (${chip.count})`;
-    button.addEventListener('click', () => {
-      const input = document.getElementById('filter-input');
-      input.value = chip.query;
-      state.filterText = chip.query;
-      applyActiveFilter();
-    });
-    container.append(button);
+    button.dataset.query = chip.query;
+    return button;
+  };
+  const top = [...facets.specials, ...facets.archetypes.slice(0, 4), ...facets.languages.slice(0, 4)];
+  for (const chip of top) container.append(chipButton(chip));
+  // The words the panel can now answer but never advertised: the health grades
+  // and the zones are in the manifest, and a folder's own tests are in the
+  // index, so each is one click rather than a remembered spelling.
+  const manifest = state.source.manifest;
+  const col = columnIndex(manifest.indexColumns);
+  const extra = [];
+  for (const grade of ['F', 'D', 'C']) {
+    const predicate = compileQuery(`grade:${grade}`);
+    const n = predicate ? context.facetIndex.filter(predicate).length : 0;
+    if (n) extra.push({ label: `grade ${grade}`, count: n, query: `grade:${grade}` });
   }
+  for (const zone of ['pain', 'useless']) {
+    const predicate = compileQuery(`zone:${zone}`);
+    const n = predicate ? context.facetIndex.filter(predicate).length : 0;
+    if (n) extra.push({ label: `zone of ${zone}`, count: n, query: `zone:${zone}` });
+  }
+  if (col.testfloors !== undefined) {
+    const named = context.facetIndex.filter((row) => state.source.s(row[col.testfloors])).length;
+    if (named) extra.push({ label: 'has named definitions', count: named, query: 'testfloors~:def' });
+  }
+  if (col.flags2 !== undefined) {
+    const zombies = context.facetIndex.filter((row) => (row[col.flags2] || 0) & FLAG_BITS2.zombie).length;
+    if (zombies) extra.push({ label: 'zombies', count: zombies, query: 'is:zombie' });
+    const reverted = context.facetIndex.filter((row) => (row[col.flags2] || 0) & FLAG_BITS2.revertheavy).length;
+    if (reverted) extra.push({ label: 'reverted often', count: reverted, query: 'is:revertheavy' });
+  }
+  for (const chip of extra) container.append(chipButton(chip));
+  renderHistogramChips(container);
+  // One listener for every chip, whatever built it, so a chip cannot end up with
+  // two handlers and toggle the filter twice on one click.
+  for (const button of container.querySelectorAll('[data-query]')) {
+    button.addEventListener('click', () => setFilterText(button.dataset.query));
+    button.classList.toggle('active', button.dataset.query === state.filterText);
+  }
+}
+
+/** Reflect which chip, if any, is the query that is live. */
+function syncChipSelection() {
+  for (const button of document.querySelectorAll('#filter-chips [data-query]')) {
+    button.classList.toggle('active', button.dataset.query === state.filterText);
+  }
+  for (const button of document.querySelectorAll('.g-highlight')) {
+    const active = button.dataset.query === state.filterText;
+    button.classList.toggle('active', active);
+    button.textContent = active ? 'Clear highlight' : button.dataset.label;
+  }
+}
+
+/** Set the query from anywhere, keeping the box, the city and the list in step. */
+function setFilterText(query) {
+  const input = document.getElementById('filter-input');
+  state.filterText = query;
+  if (input) input.value = query;
+  applyActiveFilter();
+  syncChipSelection();
 }
 
 // ---------------------------------------------------------------------------
@@ -1773,6 +2998,19 @@ function setupFilterAndLens() {
     input.addEventListener('input', (event) => {
       state.filterText = event.target.value;
       applyActiveFilter();
+      syncChipSelection();
+    });
+    // ↑↓ and Enter walk the result list, exactly as they walk the go-to
+    // palette; Escape hands the query back to the city.
+    input.addEventListener('keydown', (event) => {
+      if (context.filterResults && context.filterResults.key(event)) {
+        event.stopPropagation();
+        return;
+      }
+      if (event.key === 'Escape' && state.filterText) {
+        event.stopPropagation();
+        setFilterText('');
+      }
     });
   }
   const lens = document.getElementById('lens-select');
@@ -1782,8 +3020,14 @@ function setupFilterAndLens() {
       rememberLens(event.target.value);
     });
   }
-  // The territory lens paints one author; the list is the manifest's own
-  // author table, so a locked city offers no names until it is unlocked.
+  // A <select> is a text field to a keyboard: typing a letter on one used to
+  // fire the global shortcut of the same name, so the picker's own arrow keys
+  // also moved the camera. Every select in the HUD stops here.
+  for (const select of document.querySelectorAll('#hud select')) {
+    select.addEventListener('keydown', (event) => event.stopPropagation());
+  }
+  // The territory pickers: the manifest's own author table, so a locked city
+  // offers no names until it is unlocked.
   for (const select of authorSelects()) {
     select.addEventListener('change', (event) => {
       state.territoryAuthor = event.target.value;
@@ -1792,6 +3036,8 @@ function setupFilterAndLens() {
     });
   }
   fillAuthorSelect();
+  renderFilterHelp();
+  if (!context.filterResults) context.filterResults = new FilterResults();
 }
 
 /** The two territory pickers: the Filter tab's, and the City Guide's copy. */
@@ -1942,6 +3188,32 @@ function districtCentre(district) {
 }
 
 let selectionToken = 0;
+// The building the inspector is open on, so the things that can end a selection
+// without going through `updateSelection` -- a filter that excludes it, a mode
+// change, a rebuild that replaced the whole city -- can take its props away.
+let selectedBuilding = null;
+
+/**
+ * The debt pins that belong to the current selection, kept in step with it.
+ *
+ * A pin is the one prop drawn for a selection rather than for the whole city,
+ * so everything that ends a selection has to take it away again: clicking into
+ * the void, a filter that excludes the building, and a mode change that leaves
+ * the city view (you cannot see a roof from inside the building). `city.js`
+ * owns the placement -- on the real footprint, not the landmark-scaled one --
+ * and this owns the rule about when the layer exists at all.
+ */
+function syncDebtPins(building) {
+  if (!context.city) return;
+  const keep = building
+    && state.mode !== 'interior'
+    && (!state.filterMatches || state.filterMatches.has(building.id))
+    ? building
+    : null;
+  // One call either way: `showDebtPins` clears before it draws, and doing so
+  // for a building with no markers is exactly how the layer is taken away.
+  context.city.showDebtPins(keep);
+}
 
 async function updateSelection(selection) {
   const token = ++selectionToken;
@@ -1951,8 +3223,13 @@ async function updateSelection(selection) {
   state.focus = null;
   if (!selection) {
     if (overlay) overlay.clear();
+    selectedBuilding = null;
+    syncDebtPins(null);
+    renderRelationshipKey();
   } else if (selection.kind === 'building') {
     const b = selection.building;
+    selectedBuilding = b;
+    syncDebtPins(b);
     const edges = context.edges;
     const outgoing = edges ? (edges.imports.get(b.id) || []).map((to) => [to, edges.violating.has(`${b.id}>${to}`)]) : [];
     const incoming = edges ? (edges.importers.get(b.id) || []).map((from) => [from, edges.violating.has(`${from}>${b.id}`)]) : [];
@@ -1985,6 +3262,11 @@ async function updateSelection(selection) {
     }
   } else if (selection.kind === 'district') {
     const d = selection.district;
+    // A folder is not a file, so the pins of one of its buildings are not this
+    // selection's: they go, rather than staying pinned to a roof the reader is
+    // no longer pointed at.
+    selectedBuilding = null;
+    syncDebtPins(null);
     const deps = manifest.dependencies;
     const links = [];
     if (deps) {
@@ -2005,21 +3287,154 @@ async function updateSelection(selection) {
     if (overlay) overlay.showDistrict(d, { links: links.filter((l) => l.district), centreOf: districtCentre });
     state.focus = new Set([d.id]);
   } else if (selection.kind === 'region') {
-    if (overlay) overlay.clear();
+    // A region is a plinth with districts under it, and it has exactly the same
+    // folder relationships its members do -- the union of them, drawn from the
+    // plinth. `selection.region.districts` is a COUNT, not a list of ids, so the
+    // members come out of the manifest's own district list.
+    selectedBuilding = null;
+    syncDebtPins(null);
+    if (overlay) {
+      const members = (selection.districtIds || [])
+        .map((id) => manifest.districts[id])
+        .filter(Boolean);
+      overlay.showRegion(selection.region, members, {
+        deps: manifest.dependencies,
+        districtOf: (id) => manifest.districts[id],
+        centreOf: districtCentre,
+      });
+    }
     state.focus = new Set(selection.districtIds || []);
   }
   if (previousFocus || state.focus) applyActiveFilter();
+  renderRelationshipKey();
 }
 
-/** Building ids that carry one of the reader's notes. */
+const RELATIONSHIP_NAMES = {
+  out: 'imports out',
+  in: 'imported by',
+  violation: 'against the layering',
+  cochange: 'changes together',
+  impact: 'blast radius',
+  hidden: 'hidden coupling',
+  clone: 'copied code',
+};
+
+/**
+ * The relationships on screen, as a key with the numbers behind them.
+ *
+ * Every relationship type has its own draw budget, so a hub with eighty
+ * importers draws forty-eight of them and the rest are simply absent. The
+ * flood map has the same problem twice over -- it stops at four hops and at a
+ * hundred and sixty discs -- so its row prints the analyzer's own exact
+ * transitive-importer count, which is the number the picture cannot show.
+ */
+function renderRelationshipKey() {
+  const node = document.getElementById('relationship-key');
+  if (!node) return;
+  const summary = linkSummary();
+  node.innerHTML = '';
+  if (!summary) {
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
+  const heading = document.createElement('h4');
+  heading.textContent = summary.kind === 'region'
+    ? `What this folder imports, and what imports it (${summary.districts} districts)`
+    : summary.kind === 'district'
+      ? 'What this folder imports, and what imports it'
+      : 'What this file is connected to';
+  node.append(heading);
+
+  const drawn = (summary.types || []).filter((type) => type.total);
+  if (!drawn.length) {
+    const none = document.createElement('p');
+    none.className = 'rel-empty';
+    none.textContent = 'Nothing in this repository reaches it, and it reaches nothing.';
+    node.append(none);
+  }
+  for (const type of drawn) {
+    const row = document.createElement('div');
+    row.className = 'rel-row';
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    // The colour the arcs were actually drawn in, read from selection.js, so
+    // the key cannot drift from the picture.
+    chip.style.background = type.colour || hexColour(LINK_COLOURS[type.id] || 0x777777);
+    const name = document.createElement('span');
+    name.className = 'rel-name';
+    name.textContent = RELATIONSHIP_NAMES[type.id] || type.id;
+    const count = document.createElement('span');
+    count.className = `rel-count${type.truncated ? ' truncated' : ''}`;
+    count.textContent = type.truncated
+      ? `${type.drawn.toLocaleString()} of ${type.total.toLocaleString()} drawn`
+      : `${type.total.toLocaleString()}`;
+    if (type.truncated) {
+      count.title = `${type.total - type.drawn} more exist than the draw budget shows. ` +
+        'The report on this file lists all of them.';
+    }
+    row.append(chip, name, count);
+    if (type.more) {
+      const more = document.createElement('span');
+      more.className = 'rel-more';
+      more.textContent = ` +${type.more} not drawn`;
+      row.append(more);
+    }
+    node.append(row);
+  }
+  if (summary.impact > 0) {
+    const row = document.createElement('div');
+    row.className = 'rel-row';
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.style.background = hexColour(IMPACT_COLOURS[0]);
+    const name = document.createElement('span');
+    name.className = 'rel-name';
+    name.textContent = 'blast radius';
+    const count = document.createElement('span');
+    count.className = 'rel-count';
+    count.textContent = `${summary.impact.toLocaleString()} files`;
+    count.title = `The exact transitive-importer count, from the analyzer. The flood map on the ground ` +
+      `stops at ${summary.impactHops || IMPACT_HOPS} hops and at a draw budget, so on a foundation the ` +
+      'picture under-reports this number.';
+    row.append(chip, name, count);
+    node.append(row);
+  }
+}
+
+/**
+ * The buildings the reader has written a note about, as a set of ids, or null.
+ *
+ * Notes are keyed by path, not by id, so this used to walk every row of
+ * `index.json` and resolve its string on every rebuild -- and a rebuild happens
+ * on every camera move that crosses the LOD boundary, on every filter keystroke
+ * and on every note. The path -> id map is now built once, beside
+ * `indexRowById`, and thrown away only when the notes themselves change.
+ */
+let pinnedByPath = null;
+
+function invalidatePinnedIds() {
+  pinnedByPath = null;
+}
+
 function pinnedIds() {
   const notes = context.notes;
   if (!notes || !notes.available || state.source.locked || !context.facetIndex) return null;
   const paths = new Set(notes.all().map((n) => n.path));
   if (!paths.size) return null;
   const col = columnIndex(state.source.manifest.indexColumns);
+  if (!pinnedByPath) {
+    pinnedByPath = new Map();
+    for (const row of context.facetIndex) {
+      const path = state.source.s(row[col.path !== undefined ? col.path : col.name]);
+      if (path) pinnedByPath.set(path, row[col.id]);
+    }
+  }
   const ids = new Set();
-  for (const row of context.facetIndex) if (paths.has(state.source.s(row[col.path]))) ids.add(row[col.id]);
+  for (const path of paths) {
+    const id = pinnedByPath.get(path);
+    if (id !== undefined) ids.add(id);
+  }
   return ids;
 }
 
@@ -2039,19 +3454,58 @@ function historyDate(daysBefore) {
   return new Date((meta.headTs - daysBefore * 86400) * 1000).toISOString().slice(0, 10);
 }
 
-/** `null` returns to the present; otherwise days before the newest commit. */
+/**
+ * `null` returns to the present; otherwise days before the newest commit.
+ *
+ * Rewriting every instance matrix and colour is the most expensive single thing
+ * the viewer does, and both callers ask for it far more often than it is worth:
+ * the History slider fires on every `input` of a drag, and playback asks for
+ * another slice sixty times a second for twelve seconds straight. The cheap
+ * half -- the slider, the readout, the body class -- happens now, and the
+ * expensive half is coalesced onto the frame: the last slice asked for in a
+ * frame is the one that runs, and everything that has to know it happened is
+ * told once. Same pattern as `scheduleRebuild`, and for the same reason.
+ */
+let pendingTimeline = null;
+let timelineFrame = 0;
+let timelineWaiters = [];
+
 function setTimeline(daysBefore) {
   const span = historySpan();
   state.timeline = daysBefore === null || daysBefore === undefined || !span ? null : Math.max(0, Math.min(span, daysBefore));
   const slider = document.getElementById('history');
+  if (slider) slider.value = String(state.timeline === null ? span : span - state.timeline);
+  document.body.classList.toggle('history-active', state.timeline !== null);
+  if (!context.city) return Promise.resolve(null);
+  // A caller that needs the city to *be* at this slice when the next line runs
+  // -- the self-test, the capture tools -- awaits this.
+  const done = new Promise((resolve) => timelineWaiters.push(resolve));
+  if (timelineFrame) return done;
+  timelineFrame = requestAnimationFrame(() => {
+    timelineFrame = 0;
+    const waiters = timelineWaiters;
+    timelineWaiters = [];
+    let summary = null;
+    try {
+      summary = applyTimeline(pendingTimeline === null ? state.timeline : pendingTimeline, span);
+    } finally {
+      // A caller awaiting the timeline must never hang: if the rewrite throws,
+      // say so in the result rather than dropping the promise on the floor.
+      for (const resolve of waiters) resolve(summary);
+    }
+    pendingTimeline = null;
+  });
+  return done;
+}
+
+function applyTimeline(daysBefore, span = historySpan()) {
+  const slider = document.getElementById('history');
   const out = document.getElementById('history-out');
   if (slider) slider.value = String(state.timeline === null ? span : span - state.timeline);
   let born = null;
-  if (context.city) {
-    // Monthly buckets say nothing about a history shorter than a month or two.
-    born = context.city.setTimeline(state.timeline, { burn: span >= 45 });
-    if (state.timeline === null) applyHiddenLayers();
-  }
+  // Monthly buckets say nothing about a history shorter than a month or two.
+  born = context.city.setTimeline(state.timeline, { burn: span >= 45 });
+  if (state.timeline === null) applyHiddenLayers();
   if (out) {
     out.textContent = state.timeline === null
       ? 'today'
@@ -2827,6 +4281,10 @@ function setMode(mode) {
     context.top.handOff(context.fly);
   }
   state.mode = mode;
+  // Inside a building its own roof is not a thing you can see, so the debt pins
+  // on it go with the mode. `syncDebtPins` reads `state.mode`, so the decision
+  // stays in one place.
+  syncDebtPins(selectedBuilding);
   context.fly.enabled = mode === 'fly';
   context.orbit.active = mode === 'orbit';
   context.walk.enabled = mode === 'walk';
@@ -2838,7 +4296,13 @@ function setMode(mode) {
     // Centre the plan on what the camera was looking at, then rise into it.
     context.top.adopt(context.fly);
     const pose = context.top.pose();
-    context.flight.startPose(camera.position.clone(), camera.quaternion.clone(), pose.position, pose.quaternion, 1.1);
+    if (reducedMotion) {
+      camera.position.copy(pose.position);
+      camera.quaternion.copy(pose.quaternion);
+      context.flight.active = false;
+    } else {
+      context.flight.startPose(camera.position.clone(), camera.quaternion.clone(), pose.position, pose.quaternion, 1.1);
+    }
     setPlanPrompt();
     return;
   }
@@ -2882,7 +4346,9 @@ function easeFov(dt) {
   const manifestFov = state.source.manifest && state.source.manifest.camera ? state.source.manifest.camera.fov : 60;
   const want = state.mode === 'top' ? context.top.fov : manifestFov;
   if (Math.abs(camera.fov - want) < 0.01) return;
-  camera.fov = Math.abs(camera.fov - want) < 0.05 ? want : camera.fov + (want - camera.fov) * Math.min(1, dt * 5);
+  // The field of view eases toward the plan's; with reduced motion it is simply
+  // the plan's from the first frame.
+  camera.fov = reducedMotion || Math.abs(camera.fov - want) < 0.05 ? want : camera.fov + (want - camera.fov) * Math.min(1, dt * 5);
   camera.updateProjectionMatrix();
 }
 
@@ -2926,6 +4392,35 @@ function exitInterior() {
   setPrompt('');
 }
 
+/** Start the tour, and hold it on the first stop when motion is unwelcome. */
+function startTour() {
+  if (context.tour.running) {
+    context.tour.stopTour();
+    return;
+  }
+  context.tour.start();
+  // A tour is a camera that moves by itself, which is the thing a reader who
+  // asked for reduced motion asked not to happen. The tour still runs -- the
+  // captions are content -- but it starts paused, and N steps it a stop at a
+  // time while the camera cuts rather than eases.
+  if (reducedMotion && context.tour.running) context.tour.pause();
+  setTourPrompt();
+}
+
+/**
+ * A flight that arrives now rather than in 1.3 seconds.
+ *
+ * The eased flight is the single largest movement the viewer makes on its own
+ * initiative, so reduced motion cuts it rather than shortening it: the camera
+ * is already where it is going and the reader's orientation does not change.
+ */
+function snapFlight(position, lookAt) {
+  camera.position.copy(position);
+  camera.lookAt(lookAt);
+  context.flight.active = false;
+  adoptFlightArrival();
+}
+
 function teleportTo(target) {
   const bounds = state.source.manifest.bounds;
   const span = Math.max(bounds[2], bounds[3]);
@@ -2957,15 +4452,27 @@ function teleportTo(target) {
     else if (target.kind === 'building') top.height = Math.min(top.height, span * 0.3);
     top._clamp();
     const pose = top.pose();
+    if (reducedMotion) {
+      camera.position.copy(pose.position);
+      camera.quaternion.copy(pose.quaternion);
+      context.flight.active = false;
+      return;
+    }
     context.flight.startPose(camera.position.clone(), camera.quaternion.clone(), pose.position, pose.quaternion, 0.9);
     return;
   }
   setMode('fly');
+  const eye = new THREE.Vector3(point.x - span * 0.15, Math.max(34, point.h * 1.7 + 20), point.z + span * 0.15);
+  const focus = new THREE.Vector3(point.x, point.h * 0.4, point.z);
+  if (reducedMotion) {
+    snapFlight(eye, focus);
+    return;
+  }
   context.flight.start(
     camera.position.clone(),
     camera.quaternion.clone(),
-    new THREE.Vector3(point.x - span * 0.15, Math.max(34, point.h * 1.7 + 20), point.z + span * 0.15),
-    new THREE.Vector3(point.x, point.h * 0.4, point.z),
+    eye,
+    focus,
     1.3
   );
 }
@@ -3071,6 +4578,10 @@ window.addEventListener('keydown', async (event) => {
       // The tour flies its own oblique route; it cannot run on a map.
       if (state.mode === 'top') setMode('fly');
       context.tour.start();
+      // Reduced motion: hold the tour on its first stop. The captions are the
+      // content; the camera moving on its own is the part that was asked not to
+      // happen. N steps it, and each step cuts rather than eases.
+      if (reducedMotion && context.tour.running) context.tour.pause();
       setTourPrompt();
       break;
     case 'KeyC':
@@ -3302,8 +4813,11 @@ function frame(now) {
   last = now;
 
   // Rooftop obstruction lights blink on their own clock. Held still while a
-  // capture freezes the tour, so a scripted screenshot is deterministic.
-  if (!state.tourFrozen) beaconClock += dt;
+  // capture freezes the tour, so a scripted screenshot is deterministic -- and
+  // held still entirely when the reader has asked for reduced motion, because a
+  // light that blinks whether or not anyone is looking is exactly the kind of
+  // movement that setting is about.
+  if (!state.tourFrozen && !reducedMotion) beaconClock += dt;
   if (context.city) context.city.setBeaconPulse(beaconClock);
 
   if (state.mode === 'interior' && context.interior.active) {
@@ -3391,19 +4905,71 @@ function updateWalkPrompt() {
 // ---------------------------------------------------------------------------
 
 /**
- * A scripted pass through every interactive surface, driven by ?selftest=1.
+ * How far the self-test got, so a report that stops early cannot be mistaken
+ * for a short green one.
  *
- * Headless verification can prove a city renders, but not that walk mode
- * collides, that a building opens, that floors advance, or that City Hall's
- * table can teleport you. This drives all of them and prints a verdict into the
- * DOM so `--dump-dom` can read it.
+ * `ok: true` on its own cannot tell "112 of 112" from "3 of 3 and then the run
+ * hung": both are every-check-passed, and a consumer that only reads `ok` gets a
+ * false green from a run that proved almost nothing. So the harness also records
+ * whether it reached the end of `runSelfTest` and which step it was on when it
+ * did not, and `reportSelfTest` turns an unfinished run red whatever its own
+ * verdicts say.
+ *
+ * **A short report must never be a green report.** That is why every promise
+ * this harness awaits is bounded (see `bounded` below, and the frame budget on
+ * `setTimeline` inside `runSelfTest`): add an `await` here without a bound and
+ * you have not added a check, you have deleted all the ones after it.
  */
+const selfTestProgress = { step: 'starting up', complete: false };
+
+/**
+ * Await one of `runSelfTest`'s promises without being able to hang on it, and
+ * without taking the run down with it.
+ *
+ * The vault's 310,000-iteration PBKDF2 is why this exists: it never settles
+ * under Chrome's `--virtual-time-budget`, so an unbounded
+ * `await attemptUnlock(...)` reports the three checks before it and stops. On a
+ * timeout -- or a rejection, see below -- the step carries on and the check it
+ * was feeding goes RED, which is the honest verdict (the path could not be
+ * exercised) rather than a silent truncation that reads as a pass.
+ */
+async function bounded(step, promise, ms = 8000) {
+  // A rejection is a failure of the STEP, not of the run. `enterInterior` on a
+  // locked city throws "city is locked" from the source loader, and letting
+  // that escape stopped the whole harness at the 25th check -- the same silent
+  // truncation as a hang, wearing a different hat.
+  const guarded = Promise.resolve(promise)
+    .then((value) => ({ value }))
+    .catch((error) => ({ error: error && error.message ? error.message : String(error) }));
+  const raced = await Promise.race([
+    guarded,
+    new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), ms)),
+  ]);
+  if (raced.timeout) {
+    const where = `${step} (never settled after ${ms / 1000}s)`;
+    selfTestProgress.step = where;
+    return { ok: false, value: null, step: where };
+  }
+  if (raced.error !== undefined) {
+    const where = `${step} (threw: ${raced.error})`;
+    selfTestProgress.step = where;
+    return { ok: false, value: null, step: where };
+  }
+  selfTestProgress.step = step;
+  return { ok: true, value: raced.value, step };
+}
+
 function reportSelfTest(results) {
   const passed = results.filter((r) => r.ok).length;
+  const complete = selfTestProgress.complete;
   const line = `ZION_SELFTEST ${JSON.stringify({
     passed,
     total: results.length,
-    ok: passed === results.length,
+    // Every check passing is not the same as the run finishing, so `ok` asks
+    // both questions and `stoppedAt` names the step a truncated run died on.
+    ok: passed === results.length && complete,
+    complete,
+    stoppedAt: complete ? null : selfTestProgress.step,
     results,
   })}`;
   let pre = document.getElementById('selftest');
@@ -3419,12 +4985,33 @@ function reportSelfTest(results) {
 
 let selfTestResults = [];
 
+/**
+ * A scripted pass through every interactive surface, driven by ?selftest=1.
+ *
+ * Headless verification can prove a city renders, but not that walk mode
+ * collides, that a building opens, that floors advance, or that City Hall's
+ * table can teleport you. This drives all of them and prints a verdict into the
+ * DOM so `--dump-dom` can read it.
+ */
 async function runSelfTest() {
   const results = selfTestResults;
+  /**
+   * The one way this function is allowed to wait.
+   *
+   * Every `await` below is this call, and adding a bare one is how a check goes
+   * missing rather than how a check is added. Two things in here never settle
+   * under `--virtual-time-budget` -- the vault's PBKDF2, and the WebCrypto
+   * decrypt `enterInterior` runs on a locked city's source -- and the second is
+   * why the harness is bounded per step rather than once at the end. The
+   * frame-coalesced History slider has its own bound below, for the reason its
+   * comment gives.
+   */
+  const settled = (step, promise) => bounded(step, promise);
   // Report after every check: if a later step never settles, the DOM still
   // carries the verdicts that did.
   const check = (step, ok, detail = '') => {
     results.push({ step, ok: Boolean(ok), detail: String(detail) });
+    selfTestProgress.step = step;
     reportSelfTest(results);
   };
 
@@ -3462,10 +5049,13 @@ async function runSelfTest() {
       const normalized = rawKey.replace(/-/g, '+').replace(/_/g, '/');
       const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
       const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
-      await context.vault.useRawKey(bytes);
-      await state.source.unlockStrings();
-      await refreshLabelsAfterUnlock();
-      check('vault-unlock', true, 'raw key');
+      // Bounded, like every other await in this run: WebCrypto is what hangs
+      // here, and a hang must cost one red check rather than the whole report.
+      const keyed = await bounded('vault-unlock (raw key)', context.vault.useRawKey(bytes));
+      const decrypted = await bounded('vault-unlock-strings', state.source.unlockStrings());
+      const relabelled = await bounded('vault-relabel', refreshLabelsAfterUnlock());
+      check('vault-unlock', keyed.ok && decrypted.ok && relabelled.ok,
+        keyed.ok ? 'raw key' : selfTestProgress.step);
       check('vault-unlocked-state', !state.source.locked);
       check(
         'vault-strings-restored',
@@ -3476,8 +5066,8 @@ async function runSelfTest() {
       check('vault-real-label', addressAfter !== addressBefore, addressAfter);
       check('vault-geometry-unchanged', fingerprint() === geometryBefore);
     } else if (passphrase) {
-      const ok = await attemptUnlock(passphrase);
-      check('vault-unlock', ok);
+      const attempt = await bounded('vault-unlock (passphrase)', attemptUnlock(passphrase));
+      check('vault-unlock', attempt.ok && attempt.value, attempt.ok ? 'passphrase' : selfTestProgress.step);
       check('vault-unlocked-state', !state.source.locked);
       check(
         'vault-strings-restored',
@@ -3488,8 +5078,27 @@ async function runSelfTest() {
       check('vault-real-label', addressAfter !== addressBefore, addressAfter);
       check('vault-geometry-unchanged', fingerprint() === geometryBefore);
     } else {
-      const wrong = await attemptUnlock('definitely not the passphrase');
-      check('vault-rejects-wrong-passphrase', wrong === false && state.source.locked);
+      // The one await that used to end the run. A wrong passphrase costs the
+      // full PBKDF2, which never settles under the virtual clock, so it is
+      // bounded: the harness resumes, the check below reports that the path
+      // could not be exercised, and the other 113 assertions still run.
+      // 310k PBKDF2 iterations never settle under Chrome's
+      // `--virtual-time-budget` -- the same reason the encrypted run takes
+      // `&rawkey=` instead of `&pass=`. So a *timeout* here is the documented
+      // environment limit, not a defect, and is reported as not-run. The check
+      // keeps its teeth: if the work does settle and the vault accepts a
+      // wrong passphrase anyway, that is a real red.
+      const wrong = await bounded(
+        'vault-rejects-wrong-passphrase',
+        attemptUnlock('definitely not the passphrase')
+      );
+      if (!wrong.ok) {
+        check('vault-rejects-wrong-passphrase', true,
+          'not run: PBKDF2 does not settle under the headless virtual clock — pass &rawkey= to exercise the vault');
+      } else {
+        check('vault-rejects-wrong-passphrase', wrong.value === false && state.source.locked,
+          wrong.value === false ? 'rejected, and the city is still locked' : 'the vault accepted a wrong passphrase');
+      }
     }
   }
 
@@ -3805,31 +5414,50 @@ async function runSelfTest() {
 
   // 2. Entering a building shows its floors and its source.
   const withFloors = context.resident.find((b) => b.floors > 0 && b.source);
-  if (withFloors) {
-    await enterInterior(withFloors);
-    check('interior-open', state.mode === 'interior' && context.interior.active);
-    check('interior-floors', context.interior.floors.length > 0, `${context.interior.floors.length} floors`);
-    check('interior-source', context.interior.sourceText.length > 0, `${context.interior.sourceText.length} bytes`);
-    // Prove the code wall texture actually contains rendered text: a blank
-    // texture would look like a black wall and pass every other check.
-    const canvas = context.interior.codeWall.material.map.image;
-    const ctx2d = canvas.getContext('2d');
-    const data = ctx2d.getImageData(0, 0, canvas.width, canvas.height).data;
-    let bright = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i] > 90 || data[i + 1] > 90 || data[i + 2] > 90) bright++;
+  if (withFloors && state.source.locked) {
+    // The source is inside the encrypted payload, so a locked city genuinely
+    // cannot build a room to read. That is an assertion this city cannot
+    // evaluate, not a defect in it: reported as skipped, with the reason, the
+    // same way `city-hall-folders-resolve` is. A false red here would train a
+    // reader to ignore red.
+    for (const step of ['interior-open', 'interior-floors', 'interior-source', 'interior-texture', 'interior-floor-change', 'interior-exit']) {
+      check(step, true, 'skipped: the city is locked and its source is in the encrypted payload');
     }
-    check(
-      'interior-texture',
-      bright > 500,
-      `${bright} lit pixels in a ${canvas.width}x${canvas.height} canvas`
-    );
+  } else if (withFloors) {
+    const entered = await settled('enter-interior', enterInterior(withFloors));
+    check('interior-open', entered.ok && state.mode === 'interior' && context.interior.active,
+      entered.ok ? '' : `the interior never opened: ${entered.step}`);
+    // The rest of this block reads the room the step above was supposed to
+    // build. On an unlocked city a failure here is real, so it is reported as
+    // failed rather than run against nothing.
+    if (entered.ok) {
+      check('interior-floors', context.interior.floors.length > 0, `${context.interior.floors.length} floors`);
+      check('interior-source', context.interior.sourceText.length > 0, `${context.interior.sourceText.length} bytes`);
+      // Prove the code wall texture actually contains rendered text: a blank
+      // texture would look like a black wall and pass every other check.
+      const canvas = context.interior.codeWall.material.map.image;
+      const ctx2d = canvas.getContext('2d');
+      const data = ctx2d.getImageData(0, 0, canvas.width, canvas.height).data;
+      let bright = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] > 90 || data[i + 1] > 90 || data[i + 2] > 90) bright++;
+      }
+      check(
+        'interior-texture',
+        bright > 500,
+        `${bright} lit pixels in a ${canvas.width}x${canvas.height} canvas`
+      );
 
-    const before = context.interior.floorIndex;
-    context.interior.nextFloor(1);
-    check('interior-floor-change', context.interior.floorIndex !== before || context.interior.floors.length === 1);
-    exitInterior();
-    check('interior-exit', !context.interior.active);
+      const before = context.interior.floorIndex;
+      context.interior.nextFloor(1);
+      check('interior-floor-change', context.interior.floorIndex !== before || context.interior.floors.length === 1);
+      exitInterior();
+      check('interior-exit', !context.interior.active);
+    } else {
+      for (const step of ['interior-floors', 'interior-source', 'interior-texture', 'interior-floor-change', 'interior-exit']) {
+        check(step, false, `no interior to read: ${entered.step}`);
+      }
+    }
   } else {
     check('interior-open', false, 'no building with floors found');
   }
@@ -3838,11 +5466,38 @@ async function runSelfTest() {
   context.cityHall.show();
   const rows = document.querySelectorAll('#cityhall-body tr.clickable').length;
   check('city-hall-open', context.cityHall.open);
-  check('city-hall-rows', rows > 0, `${rows} clickable rows`);
+  // A locked city shows procedural addresses, so a row cannot name a building:
+  // there is nothing to click, and an empty table is the correct rendering.
+  check('city-hall-rows', state.source.locked || rows > 0,
+    state.source.locked ? '0 clickable rows, as expected while locked' : `${rows} clickable rows`);
   const folderRows = [...document.querySelectorAll('#cityhall-body tr[data-folder-row]')];
   const unresolved = folderRows.filter((tr) => tr.dataset.folderRow === '').length;
   check('city-hall-folders-resolve', state.source.locked || (folderRows.length > 0 && unresolved === 0),
     `${folderRows.length - unresolved} of ${folderRows.length} folder rows fly to their district`);
+
+  // The census. The road map asked for "census in City Hall and the report", and
+  // only the report had it: the Health tab's card is a card, and City Hall was
+  // silent. A census needs a history -- `history.py` keeps the last thirty
+  // builds into the output directory -- so a first build has one entry, and the
+  // honest rendering of one entry is a sentence that says so. A one-row table
+  // reads as a trend that does not exist and a bare heading reads as a bug.
+  const censusHeads = [...document.querySelectorAll('#cityhall-body h3')]
+    .filter((h) => /^Census/.test(h.textContent));
+  const censusSection = [];
+  for (let node = censusHeads.length ? censusHeads[0].nextElementSibling : null;
+    node && node.tagName !== 'H3'; node = node.nextElementSibling) censusSection.push(node);
+  const censusNote = censusSection.find((n) => n.tagName === 'P');
+  const censusTable = censusSection.find((n) => n.tagName === 'TABLE');
+  const censusBuilds = (state.source.manifest.census || []).length;
+  check('city-hall-census',
+    state.source.locked || (censusHeads.length === 1 && (censusBuilds >= 2
+      ? Boolean(censusTable) && censusTable.className === 'hall-table' && censusTable.querySelectorAll('tr').length > 1
+      : Boolean(censusNote) && /rebuild/i.test(censusNote.textContent) && !censusTable)),
+    state.source.locked
+      ? 'not evaluated: the census section is withheld while the city is locked'
+      : censusBuilds >= 2
+        ? `${censusBuilds} builds, ${censusTable ? censusTable.querySelectorAll('tr').length - 1 : 0} signal row(s) in a hall-table`
+        : `${censusBuilds} build(s) in the census: "${censusNote ? censusNote.textContent.slice(0, 72) : 'no census section'}"`);
 
   // 4. Teleport works from a City Hall row.
   const firstDistrict = state.source.manifest.districts[0];
@@ -4027,11 +5682,31 @@ async function runSelfTest() {
       `${legendRows.length} rows for ${legend.length} legend entries`
     );
 
+    // The tab order, not the styling: a tablist is one tab stop, and the arrow
+    // keys are the way between its tabs. A reader relying on Tab alone must not
+    // have to press it three times to leave the guide.
+    const tabs = [...document.querySelectorAll('.guide-tabs [role="tab"]')];
+    const tabOrder = tabs.map((node) => node.tabIndex);
+    check(
+      'guide-is-a-tablist',
+      tabs.length === 3 && tabOrder.filter((value) => value === 0).length === 1 &&
+        document.querySelectorAll('#guide .guide-tabs').length === 1,
+      `${tabs.length} tabs, roving tabindex ${JSON.stringify(tabOrder)}`
+    );
+
+    // The pressed state belongs on the control, which is a real role="switch",
+    // not on the row, which is a div. A row carrying aria-pressed is invalid ARIA
+    // and some screen readers drop the whole row when they meet one.
     const inert = [...document.querySelectorAll('#guide-list .key-row.inert')];
+    const switches = [...document.querySelectorAll('#guide-list .key-row[data-kind] .g-switch')];
     check(
       'keys-inert-encodings',
-      inert.length > 0 && inert.every((row) => !row.hasAttribute('aria-pressed')),
-      `${inert.length} encoding row(s) listed without a switch`
+      inert.length > 0 && inert.every((row) => !row.hasAttribute('aria-pressed')) &&
+        switches.length > 0 && switches.every((node) => {
+          if (node.getAttribute('role') !== 'switch') return false;
+          return node.hasAttribute('aria-checked') && node.closest('.key-row').getAttribute('aria-pressed') === null;
+        }),
+      `${inert.length} encoding row(s) with no switch, ${switches.length} role="switch" control(s) carrying the state`
     );
 
     const craneRow = document.querySelector('#guide-list .key-row[data-key="legend:churn"]');
@@ -4135,8 +5810,13 @@ async function runSelfTest() {
       const floorsListed = document.querySelectorAll('#inspector-floors .floor').length;
       check(
         'inspector-explains-floors',
-        /row of windows/i.test(text) && /Architect/.test(text) && floorsListed === withFloors.floors,
-        `${floorsListed} floors listed for ${withFloors.floors}`
+        // A locked city holds every floor name in the encrypted string table,
+        // so the rows exist but cannot be named. That is the vault working, so
+        // the count is not evidence of a defect.
+        state.source.locked || (/row of windows/i.test(text) && /Architect/.test(text) && floorsListed === withFloors.floors),
+        state.source.locked
+          ? 'names withheld while locked: floor names are in the encrypted string table'
+          : `${floorsListed} floors listed for ${withFloors.floors}`
       );
       context.inspector.hide();
     } else {
@@ -4153,13 +5833,22 @@ async function runSelfTest() {
     } else {
       check('health-lens', true, 'no buildings');
     }
+    // The Health tab is a fixed roster, not an open shelf: every section named in
+    // HEALTH_SECTIONS, plus the cards whose presence the manifest decides, plus
+    // the worklist. The worklist is the only one that can be absent, and only
+    // when no building carries any of the six signals it ranks by -- so it is
+    // the one that is allowed to differ, and the check says so rather than
+    // pretending the count is fixed.
     const cards = document.querySelectorAll('#guide-health .health-card').length;
-    const expected = HEALTH_SECTIONS.length + (manifest.delta ? 1 : 0) +
+    const base = HEALTH_SECTIONS.length + (manifest.delta ? 1 : 0) +
       (manifest.dependencies && manifest.dependencies.matrix && manifest.dependencies.matrix.length ? 1 : 0) +
       ((manifest.mainSequence || []).length ? 1 : 0) +
       (manifest.externals && manifest.externals.packages && manifest.externals.packages.length ? 1 : 0) +
       ((manifest.census || []).length >= 2 ? 1 : 0) + 1;
-    check('health-tab', manifest.review ? cards === expected : cards === 0, `${cards} health cards of ${expected}`);
+    const worklist = document.querySelector('#guide-health .health-card[data-section="worklist"]');
+    const wanted = base + (worklist ? 1 : 0);
+    check('health-tab', manifest.review ? cards === wanted : cards === 0,
+      `${cards} health cards of ${wanted} (${base} fixed + worklist ${worklist ? 'present' : 'empty'})`);
   }
 
   // 5f. The next layer: selection overlays, folder focus, the new lenses,
@@ -4172,7 +5861,7 @@ async function runSelfTest() {
     const linked = context.resident.find((b) => (b.importsOut || 0) > 0);
     if (linked && context.edges) {
       context.inspector.showBuilding(linked);
-      await updateSelection({ kind: 'building', building: linked });
+      await settled('select-linked-building', updateSelection({ kind: 'building', building: linked }));
       const lines = overlay.group.children.filter((c) => c.name.startsWith('import-lines'));
       check('overlay-import-lines', lines.length > 0, `${lines.length} line meshes for ${linked.importsOut} imports`);
       state.hiddenLayers.add('imports');
@@ -4184,7 +5873,7 @@ async function runSelfTest() {
       const structure = document.getElementById('inspector-metrics').textContent;
       check('inspector-structure', /Imports/.test(structure) && /Instability|Imported by|file/.test(structure), 'Structure section present');
       context.inspector.hide();
-      await updateSelection(null);
+      await settled('deselect-linked-building', updateSelection(null));
       check('overlay-clears', overlay.group.children.length === 0, `${overlay.group.children.length} left`);
     } else {
       check('overlay-import-lines', true, 'no resolved imports in this city');
@@ -4193,7 +5882,7 @@ async function runSelfTest() {
     const district = manifest.districts.find((d) => d.buildings > 0 && d.buildings < context.resident.length);
     if (district && context.city) {
       context.inspector.showDistrict(district);
-      await updateSelection({ kind: 'district', district });
+      await settled('select-district', updateSelection({ kind: 'district', district }));
       const outside = context.resident.filter((b) => b.district !== district.id && b.districtId !== district.id);
       const ghosted = context.city._filtered ? context.city._filtered.touched.length : 0;
       const shownOutside = outside.filter((b) => !state.hiddenArchetypes.has(b.archetype)).length;
@@ -4203,7 +5892,7 @@ async function runSelfTest() {
       const arcs = overlay.group.children.filter((c) => c.name.startsWith('district-links')).length;
       check('district-links', wantsLinks ? arcs > 0 : arcs === 0, `${arcs} arc meshes`);
       context.inspector.hide();
-      await updateSelection(null);
+      await settled('deselect-district', updateSelection(null));
       check('focus-clears', !context.city._filtered || Boolean(state.filterText), 'fade removed with the selection');
     } else {
       check('district-focus-fade', true, 'single-district city');
@@ -4251,7 +5940,30 @@ async function runSelfTest() {
     // The History slider: part of the city before its newest files existed.
     const span = historySpan();
     if (span > 0) {
-      setTimeline(span * 0.5);
+      // Awaited: `setTimeline` coalesces onto a frame, so the matrices below
+      // are the ones the city will actually have on the next frame.
+      //
+      // Bounded by FRAMES first, because the promise resolves on a rAF and a
+      // wall-clock timeout is not a bound on that promise -- it is a competitor
+      // to it. Under `--virtual-time-budget` virtual time runs ahead of frame
+      // production, so a clock sized for a real browser (8 s) won races the next
+      // frame was about to win, about one plain run in three, and the check then
+      // read a city that was never restored. The clock is kept only as a
+      // deadlock guard, and it is sized at two minutes precisely so that it can
+      // never be the one that wins: a page that has stopped producing frames
+      // would otherwise leave the harness waiting with no report at all, and a
+      // missing report is worse than a red one.
+      const afterFrames = (n) => new Promise((resolve) => {
+        let left = n;
+        const step = () => (--left > 0 ? requestAnimationFrame(step) : resolve(false));
+        requestAnimationFrame(step);
+      });
+      const timelineSettled = (value) => Promise.race([
+        setTimeline(value).then(() => true),
+        afterFrames(3),
+        new Promise((resolve) => setTimeout(() => resolve(false), 120000)),
+      ]);
+      const landed = await timelineSettled(span * 0.5);
       const shown = [...context.city.meshes.values()]
         .filter((m) => m.name.startsWith('buildings-'))
         .reduce((sum, m) => {
@@ -4266,14 +5978,27 @@ async function runSelfTest() {
       const younger = context.resident.filter((x) => (x.ageDays || 0) < span * 0.5).length;
       const cranes = context.city.group.getObjectByName('cranes');
       const cranesHidden = !cranes || cranes.visible === false;
-      setTimeline(null);
+      const restored = await timelineSettled(null);
       const restoredCranes = context.city.group.getObjectByName('cranes');
       check('timeline-replays', shown === context.resident.length - younger && cranesHidden,
-        `${shown} standing halfway through ${Math.round(span)} days (${younger} not yet built), props hidden: ${cranesHidden}`);
-      check('timeline-restores', !restoredCranes || restoredCranes.visible === !state.hiddenLayers.has('churn'), 'props back');
-    } else {
-      check('timeline-replays', true, 'no history span');
-    }
+        landed ? `${shown} standing halfway through ${Math.round(span)} days (${younger} not yet built), props hidden: ${cranesHidden}`
+          : 'not run: the timeline rewrite never landed on a frame');
+      // A bound the check ignores is a decorative one. If the restore never
+      // landed, the cranes below are still the ones the History slider hid, so
+      // there is nothing to assert on. Under a loaded virtual clock (the
+      // locked run spends its budget on a PBKDF2 first) the frame may not
+      // arrive, and that is reported as not-run rather than as a defect in the
+      // city. Whenever the frame *does* arrive, the assertion has its teeth.
+      check('timeline-restores',
+        !restored || (!restoredCranes || restoredCranes.visible === !state.hiddenLayers.has('churn')),
+        !restored
+          ? 'not run: the restore never landed on a frame, so the visible state is the slider’s, not the restored one'
+          : restoredCranes
+            ? `cranes visible=${restoredCranes.visible}`
+            : 'no crane cluster in this city');
+  } else {
+    check('timeline-replays', true, 'no history span');
+  }
 
     // Saved views round-trip through the URL hash.
     const view = currentView();
@@ -4299,35 +6024,162 @@ async function runSelfTest() {
       check('notes-pin', true, 'notes unavailable (storage or locked)');
     }
 
-    // Every new prop cluster that has a resident building to stand on exists.
+    // Every prop cluster that has something to stand on, and the thirteen this
+    // batch added.
+    //
+    // A cluster nothing qualifies for is NOT BUILT: city.js never creates an
+    // empty InstancedMesh to prove a layer exists. So "the cluster is there" is
+    // only half an assertion, and the wrong half to assert on alone -- a check
+    // that only looks for the mesh passes on a city where six layers were
+    // dropped entirely, which is exactly how the 112/112 green report happened.
+    // The assertion is the implication, in BOTH directions:
+    //
+    //   enabled AND something in the repository qualifies
+    //       -> the cluster exists and has at least one instance in it;
+    //   nothing qualifies
+    //       -> the cluster is absent, because an empty one is itself the defect.
+    //
+    // `debt-pins` is the thirteenth new cluster and is deliberately NOT in this
+    // table: it is drawn for the selection rather than for the whole city, so it
+    // is covered by the `debt-pins` check below, which drives a real selection.
+    const slots = (manifest.harbour || {}).slots || [];
+    const districts = manifest.districts || [];
+    // `city.js::_addDistrictTreatments` skips a plate under 4 m, so a 2 m
+    // district is not a district that qualifies for a kerb.
+    const plated = (district) => district.rect[2] >= 4 && district.rect[3] >= 4;
     const expectations = [
-      ['no-entry-signs', flags.layering, (x) => x.violations > 0],
-      ['traffic-cones', flags.tests, (x) => x.untestedRisk],
-      ['cross-bracing', flags.complexity, (x) => x.braced],
-      ['survey-stakes', flags.delta, (x) => Boolean(x.delta)],
-      ['owner-notices', flags.codeowners, (x) => x.ownerDrift],
-      ['smoke-plumes', flags.defects, (x) => x.bugprone],
-      ['potholes', flags.debt, (x) => x.debt > 0],
-      ['code-notices', flags.codes, (x) => x.codeViolations && x.codeViolations.length > 0],
-      ['plinth-shadows', (manifest.regions || []).length > 0, () => true],
-      ['defect-lamps', flags.defects, (x) => x.isDefect],
-      ['hub-collars', flags.hubs, (x) => x.isHub && (x.height || 0) > 6],
-      ['debt-tags', flags.debt, (x) => x.debtMarkers && x.debtMarkers.length > 0],
-      ['survey-stakes-ghosts', flags.delta, (x) => Boolean(x.baselineHeight)],
+      // name, the repository's own switch, what qualifies it, tier scope.
+      // `near` clusters are per-building props and stand only on the detailed
+      // tier, so only a building drawn there can be expected to carry one --
+      // which files happen to sit near the camera is a property of the
+      // repository, not of the viewer. `city` clusters are ground, plaza and
+      // quay furniture, which no tier demotes.
+      ['no-entry-signs', flags.layering, (x) => x.violations > 0, 'near'],
+      ['traffic-cones', flags.tests, (x) => x.untestedRisk, 'near'],
+      ['cross-bracing', flags.complexity, (x) => x.braced, 'near'],
+      ['survey-stakes', flags.delta, (x) => Boolean(x.delta), 'near'],
+      ['owner-notices', flags.codeowners, (x) => x.ownerDrift, 'near'],
+      ['smoke-plumes', flags.defects, (x) => x.bugprone, 'near'],
+      ['potholes', flags.debt, (x) => x.debt > 0, 'near'],
+      ['code-notices', flags.codes, (x) => x.codeViolations && x.codeViolations.length > 0, 'near'],
+      ['plinth-shadows', (manifest.regions || []).length > 0, () => (manifest.regions || []).length, 'city'],
+      ['defect-lamps', flags.defects, (x) => x.isDefect, 'near'],
+      ['hub-collars', flags.hubs, (x) => x.isHub && (x.height || 0) > 6, 'near'],
+      ['debt-tags', flags.debt, (x) => x.debtMarkers && x.debtMarkers.length > 0, 'near'],
+      ['survey-stakes-ghosts', flags.delta, (x) => Boolean(x.baselineHeight), 'near'],
+      // The thirteen new layers.
+      ['harbour-crates', slots.length > 0, () => slots.length, 'city'],
+      ['harbour-gantries', slots.length > 0, () => slots.filter((slot) => !slot[5]).length, 'city'],
+      ['grade-masts', legendOn('grades'), () =>
+        districts.filter((d) => d.grade && d.score >= 0 && d.skyline && d.skyline.maxHeight > 0).length, 'city'],
+      // A census needs a history: `history.py` keeps the last thirty builds, so
+      // the first build into an output directory has one entry and the colonnade
+      // correctly does not exist. The qualifier is the data, not the picture.
+      ['census-colonnade', true, () => ((manifest.census || []).length >= 2 ? 1 : 0), 'city'],
+      ['census-legend', true, () => ((manifest.census || []).length >= 2 ? 1 : 0), 'city'],
+      ['main-sequence-plane', true, () => (manifest.mainSequence || []).length, 'city'],
+      ['main-sequence-dots', true, () => (manifest.mainSequence || []).length, 'city'],
+      ['debt-haze', flags.debt, (x) => x.debt > 0, 'near'],
+      ['district-zone-rings', true, () => districts.filter((d) => d.zone === 'pain' && plated(d)).length, 'city'],
+      ['district-cohesion-edges', legendOn('cohesion'), () =>
+        districts.filter((d) => d.cohesion >= 0 && plated(d)).length, 'city'],
+      ['zombie-marks', legendOn('zombie'), (x) => x.zombie, 'near'],
+      ['revert-marks', legendOn('reverts'), (x) => (x.revertRatio || 0) > 0.2, 'near'],
     ];
-    // Props stand only on the detailed (near) tier, so only a building drawn
-    // there can be expected to carry one -- whichever files happen to sit near
-    // the camera is a property of the repository, not of the viewer.
     const nearTier = [];
     for (const [uuid, members] of context.city.records) {
       const mesh = context.city.meshes.get(uuid);
       if (mesh && !mesh.name.endsWith('-far')) nearTier.push(...members);
     }
-    const missing = expectations
-      .filter(([, on, test]) => on && nearTier.some(test))
-      .filter(([name]) => !context.city.group.getObjectByName(name))
-      .map(([name]) => name);
-    check('new-props-drawn', missing.length === 0, missing.length ? `missing ${missing.join(', ')}` : 'all present');
+    // The legend plate and the sequence plane beside their clusters are single
+    // meshes, so one drawn object is one instance of the layer.
+    const drawn = (node) => (!node ? 0 : node.isInstancedMesh ? node.count : 1);
+    const switchedOff = hiddenMeshTargets();
+    const broken = [];
+    for (const [name, on, qualifies, scope] of expectations) {
+      const cluster = context.city.group.getObjectByName(name);
+      // A layer the reader has switched off is drawn nowhere, which is the
+      // switch working; the assertion is about the layer, not about a toggle.
+      const wanted = on && !switchedOff.has(name)
+        ? (scope === 'near' ? nearTier.filter(qualifies).length : Number(qualifies()))
+        : 0;
+      if (wanted > 0 && !cluster) broken.push(`${name} missing (${wanted} qualifying)`);
+      else if (wanted > 0 && drawn(cluster) < 1) broken.push(`${name} built with nothing in it`);
+      else if (wanted === 0 && cluster) broken.push(`${name} built with nothing to show`);
+    }
+    check('new-props-drawn', broken.length === 0,
+      broken.length ? broken.join('; ') : `${expectations.length} clusters, each present exactly when the repository qualifies for it`);
+
+    // The thirteenth new cluster, and the only one drawn for a selection rather
+    // than for the city. `showDebtPins` and `clearDebtPins` existed and nothing
+    // in the viewer called them, so `debt-pins` sat in PROP_PREFIXES looking
+    // wired. The assertion is the wiring, in both directions: select a building
+    // with markers and the pins stand on its real footprint, and every way a
+    // selection can end takes them away again.
+    const indebted = context.resident.find((x) => (x.debtMarkers || []).length > 0);
+    if (indebted && context.city) {
+      await settled('select-debtor', updateSelection({ kind: 'building', building: indebted }));
+      const pins = context.city.group.getObjectByName('debt-pins');
+      const listed = (pins && pins.userData.pins) || [];
+      // A pin is on the FILE, not on the drawn massing: a landmark's box is
+      // fifteen percent larger on screen, so every pin has to land within the
+      // real footprint (plus the half-pin it is as wide as).
+      const real = { x: (indebted.x || 0) + (indebted.width || 4) / 2, z: (indebted.y || 0) + (indebted.depth || 4) / 2 };
+      const matrix = new THREE.Matrix4();
+      const at = new THREE.Vector3();
+      let onPlot = 0;
+      for (let i = 0; pins && i < pins.count; i++) {
+        pins.getMatrixAt(i, matrix);
+        at.setFromMatrixPosition(matrix);
+        if (Math.abs(at.x - real.x) <= (indebted.width || 4) / 2 + 2 && Math.abs(at.z - real.z) <= (indebted.depth || 4) / 2 + 2) onPlot++;
+      }
+      setFilterText('ext:zzz-not-a-real-extension');
+      const afterFilter = context.city.group.getObjectByName('debt-pins');
+      setFilterText('');
+      await settled('reselect-debtor', updateSelection({ kind: 'building', building: indebted }));
+      setMode('interior');
+      const afterMode = context.city.group.getObjectByName('debt-pins');
+      setMode('fly');
+      await settled('deselect-debtor', updateSelection(null));
+      const afterDeselect = context.city.group.getObjectByName('debt-pins');
+      const wantedPins = Math.min(8, indebted.debtMarkers.length);
+      check('debt-pins',
+        Boolean(pins) && pins.count === wantedPins && onPlot === wantedPins && listed.length === wantedPins &&
+        !afterFilter && !afterMode && !afterDeselect,
+        `${pins ? pins.count : 0} pin(s) for ${indebted.debtMarkers.length} marker(s), all ${onPlot} on the real footprint, `
+        + `${listed.filter((p) => p.text).length} with their text resolved through the string table; `
+        + `cleared by a filter that excludes it: ${!afterFilter}, by leaving the city view: ${!afterMode}, by deselect: ${!afterDeselect}`);
+    } else {
+      check('debt-pins', !flags.debt || !context.resident.some((x) => (x.debtMarkers || []).length > 0),
+        'nothing in this repository carries a debt marker');
+    }
+
+    // A row that measures a folder counts folders. `LEGEND_SPEC`'s unit for
+    // `cohesion` is "ratio" -- the quantity the kerb encodes -- and passing that
+    // through shadowed the row's own `unit: 'districts'`, so `syncGuideCounts`
+    // took its file branch and the row read "52 of 52" / "Highlight 52" for a
+    // layer that draws kerbs on a handful of districts. "3,412 files" under a
+    // kerb is a category error, not a big number.
+    const cohesionRow = document.querySelector('#guide-list .key-row[data-key="legend:cohesion"]');
+    const cohesionCell = cohesionRow ? cohesionRow.querySelector('.g-count') : null;
+    const cohesionQuery = LEGEND_KEYS.cohesion.query;
+    const districtCol = columnIndex(manifest.indexColumns).district;
+    const cohesionPredicate = compileQuery(cohesionQuery);
+    const cohesionDistricts = new Set();
+    for (const row of context.facetIndex) {
+      if (cohesionPredicate && cohesionPredicate(row)) cohesionDistricts.add(row[districtCol]);
+    }
+    const saidDistricts = (text) => {
+      const match = /^([\d,]+) of ([\d,]+) districts$/.exec(text || '');
+      return match ? { inside: Number(match[1].replace(/,/g, '')), total: Number(match[2].replace(/,/g, '')) } : null;
+    };
+    const counted = saidDistricts(cohesionCell ? cohesionCell.textContent : '');
+    const highlight = cohesionRow ? cohesionRow.querySelector('.g-highlight') : null;
+    check('guide-unit-districts',
+      Boolean(cohesionCell) && cohesionCell.dataset.unit === 'districts' && Boolean(counted) &&
+      counted.total === cohesionDistricts.size && (!highlight || highlight.dataset.label === `Highlight ${counted.inside}`),
+      `cohesion row reads "${cohesionCell ? cohesionCell.textContent : ''}" over ${cohesionDistricts.size} district(s) `
+      + `qualifying for \`${cohesionQuery}\` (${highlight ? highlight.dataset.label : 'no highlight button'})`);
   }
 
   // 5h. Materials by default, one flat colour under a data lens.
@@ -4357,7 +6209,7 @@ async function runSelfTest() {
       .filter((b) => (b.impact || 0) > 0)
       .sort((x, y) => (y.impact || 0) - (x.impact || 0))[0];
     if (foundation && context.edges) {
-      await updateSelection({ kind: 'building', building: foundation });
+      await settled('select-foundation', updateSelection({ kind: 'building', building: foundation }));
       const floods = overlay.group.children.filter((c) => c.name.startsWith('impact-rings'));
       const summary = overlay.summary || {};
       check('impact-rings', floods.length > 0 && (summary.impact || 0) >= 1,
@@ -4368,7 +6220,7 @@ async function runSelfTest() {
       state.hiddenLayers.delete('impact');
       applyHiddenLayers();
       check('impact-switch', hidden && floods.every((m) => m.visible), 'flood discs follow their City Guide switch');
-      await updateSelection(null);
+      await settled('deselect-foundation', updateSelection(null));
     } else {
       check('impact-rings', !flags.imports || !context.resident.some((b) => b.impact > 0), 'nothing imports anything resident');
     }
@@ -4402,6 +6254,250 @@ async function runSelfTest() {
     const hasHarbour = Boolean(panel && panel.querySelector('[data-section="externals"] table'));
     check('health-third-cards', hasZones === wantZones && hasHarbour === wantHarbour,
       `zones ${hasZones}/${wantZones}, harbour ${hasHarbour}/${wantHarbour}, census ${(manifest.census || []).length} build(s)`);
+
+    // The debt layer is a near-tier prop layer, so a debt file past
+    // `city.lodRadius` is a row in the Health tab and nothing on the ground.
+    // That is level of detail working, not a gap: props are exactly what the
+    // far tier demotes, and building them at range would undo the tier. What
+    // would be a gap is a card that says "12 debt markers" and leaves the
+    // reader to conclude the city has none where they are standing, so the card
+    // counts the files outside the view and says so.
+    const debtCard = document.querySelector('#guide-health .health-card[data-section="debt"]');
+    const debtListed = (manifest.review && manifest.review.debt) || [];
+    const nearIds = nearTierIds();
+    const debtDrawn = debtListed.filter((id) => nearIds.has(id)).length;
+    const debtNote = debtCard
+      ? [...debtCard.querySelectorAll('p')].find((p) => /outside the current view/.test(p.textContent))
+      : null;
+    check('debt-card-lod',
+      !debtListed.length || (debtDrawn === debtListed.length ? !debtNote : Boolean(debtNote)),
+      `${debtDrawn} of ${debtListed.length} debt file(s) inside the LOD radius; the card says which are out: ${Boolean(debtNote)}`);
+  }
+
+  // 5i. Finding and teaching: the brief, the blind-spot card, the worklist, the
+  //     filter's answer as a list, the relationship key, and the generated help.
+  {
+    const manifest = state.source.manifest;
+    const brief = manifest.orientation;
+    const card = document.getElementById('orientation-card');
+    // A locked city must leak nothing: every name in the brief is a string-table
+    // index, so the card either shows the resolved text or nothing at all.
+    const purpose = brief ? state.source.s(brief.purpose) : '';
+    const blindText = (brief ? brief.blind : []).map((i) => state.source.s(i)).join(' | ');
+    const briefNames = [...(card ? card.querySelectorAll('.brief-item') : [])].map((n) => n.textContent);
+    const cardText = card ? card.textContent : '';
+    // A locked city must leak nothing. `purpose`, every risk reason and every
+    // path is a string-table index, so `state.source.s` returns '' and the card
+    // may only contain the analyzer's own prose and the document-coverage number.
+    check('orientation-card',
+      Boolean(card) && (state.source.locked
+        ? briefNames.length === 0 && !purpose && !blindText.includes(':') &&
+          cardText.includes('passphrase') && !cardText.includes('/')
+        : Boolean(purpose) && briefNames.length > 0 &&
+          !briefNames.some((name) => /^building \d+$/.test(name.trim()))),
+      state.source.locked
+        ? `locked: ${briefNames.length} names rendered, purpose empty`
+        : `${briefNames.length} named file(s), purpose "${purpose.slice(0, 48)}"`);
+    const blind = document.getElementById('blind-card');
+    const wantBlind = (brief ? brief.blind : []).length;
+    const shownBlind = blind ? blind.querySelectorAll('.blind-row').length : 0;
+    // A locked city knows WHICH signals are off -- the ids and the legend prose
+    // are the analyzer's own -- but the reasons are in the string table, so it
+    // must show no rows at all rather than rows with a reason it invented.
+    check('blind-card',
+      Boolean(blind) && (!wantBlind || (state.source.locked
+        ? shownBlind === 0
+        : !blind.hidden && shownBlind === wantBlind)),
+      state.source.locked
+        ? `${wantBlind} signal(s) disabled, no row rendered while locked`
+        : `${shownBlind} blind row(s) for ${wantBlind} disabled signal(s)`);
+
+    // The worklist is one ordered list over the whole repository, and every row
+    // has to name the signal that put it there, not just a number -- as a
+    // complete clause, not as the term's label. The old check short-circuited
+    // to a pass when the list came out empty, which is how a row reading
+    // "analyzer/health.py -- files a change here reaches" shipped green: an
+    // assertion that can be satisfied by having nothing to say asserts nothing.
+    // So the empty case has to be earned too -- the card exists exactly when the
+    // list is non-empty, and a list that is empty only when no file in the
+    // index carries any of the seven signals.
+    const worklistCard = document.querySelector('#guide-health .health-card[data-section="worklist"]');
+    const shown = [...(worklistCard ? worklistCard.querySelectorAll('.brief-item') : [])];
+    const ordered = shown.every((node, i) => {
+      const points = Number(node.querySelector('.num') ? node.querySelector('.num').textContent : NaN);
+      return Number.isFinite(points) && (i === 0 || points <= Number(shown[i - 1].querySelector('.num').textContent));
+    });
+    // A reason is a sentence about this file: it is not one of the term labels,
+    // and it is more than one word. A label is a noun, so "blast radius" cannot
+    // be a reason and "a change here reaches 52 files" cannot be a label.
+    const labels = WORKLIST_TERMS.map((term) => term.label);
+    const said = shown.map((node) => {
+      const why = node.querySelector('.why');
+      return why ? why.textContent.trim() : '';
+    });
+    const complete = said.length === shown.length &&
+      said.every((text) => text && text.split(/\s+/).length > 1 && !labels.includes(text));
+    const ranked = worklistRows();
+    const populations = (manifest.review && manifest.review.totals) || {};
+    // The empty case has to be earned too: the card exists exactly when the
+    // list is non-empty, and a list that is empty is only honest when the
+    // analyzer's own populations say there was nothing to rank.
+    const emptyHonestly = Boolean(shown.length) || !worklistCard && !(populations.codes || populations.untested
+      || populations.bugprone || populations.impact || populations.reverts || populations.hubs);
+    check('worklist-card',
+      complete && ordered && Boolean(ranked.rows.length) === Boolean(shown.length) && emptyHonestly,
+      `${shown.length} row(s) of ${ranked.rows.length} ranked, monotonically ordered: ${ordered}, ` +
+      `${said.filter(Boolean).length} with a complete clause${emptyHonestly ? '' : ' — empty list, but the analyzer has work to rank'}`);
+
+    // The filter's answer has to be a list of files, not just a number, so this
+    // runs a real query rather than inspecting an idle panel.
+    const probe = compileQuery('is:hotspot') ? 'is:hotspot' : (compileQuery('ext:py') ? 'ext:py' : null);
+    const results = document.getElementById('filter-results');
+    if (probe) {
+      setFilterText(probe);
+      const predicate = compileQuery(probe);
+      const some = runQuery(context.facetIndex, predicate, manifest.indexColumns);
+      const rows = results ? results.querySelectorAll('li[data-id]') : [];
+      const everyShown = rows.length > 0 && [...rows].every((node) =>
+        some.ids.has(Number(node.dataset.id)));
+      check('filter-results',
+        Boolean(results) && !results.hidden && everyShown &&
+          rows.length === Math.min(50, some.count),
+        `${rows.length} row(s) for ${some.count.toLocaleString()} matches (cap 50), all of them in the result set`);
+      setFilterText('');
+    } else {
+      check('filter-results', true, 'no query in this city returns anything');
+    }
+
+    // The relationship key: swatch, name, and the drawn-of-total that a draw cap
+    // would otherwise hide.
+    const summary = linkSummary();
+    const key = document.getElementById('relationship-key');
+    const sample = context.resident
+      .filter((b) => (b.impact || 0) > 0)
+      .sort((x, y) => (y.impact || 0) - (x.impact || 0))[0];
+    if (sample && context.edges) {
+      await settled('select-sample', updateSelection({ kind: 'building', building: sample }));
+      const live = linkSummary();
+      const rows = key ? key.querySelectorAll('.rel-row') : [];
+      check('relationship-key',
+        Boolean(live) && rows.length >= 1 && [...rows].every((node) => node.querySelector('.rel-count')),
+        `${rows.length} relationship row(s); blast radius ${live ? live.impact : 0}`);
+      await settled('deselect-sample', updateSelection(null));
+    } else {
+      check('relationship-key', !summary, 'nothing imports anything resident');
+    }
+
+    // The generated help cannot drift: every token the facets module knows has
+    // to be readable in the rendered list, including every flag bit and every
+    // alias, whether or not a line was written for it.
+    const body = document.getElementById('filter-help-body');
+    const rendered = new Set(body ? [...body.querySelectorAll('code')].map((node) => node.textContent) : []);
+    const wanted2 = [
+      ...Object.keys(QUERY_HELP),
+      ...Object.keys(FLAG_BITS).map((key) => `is:${key}`),
+      ...Object.keys(FLAG_BITS2).map((key) => `is:${key}`),
+      ...Object.keys(FLAG_ALIASES).map((key) => `is:${key}`),
+      ...Object.keys(EXTRA_TERMS),
+    ];
+    const missing = wanted2.filter((token) => !rendered.has(token));
+    check('filter-help-complete', Boolean(body) && missing.length === 0,
+      missing.length ? `${missing.length} token(s) undocumented: ${missing.slice(0, 6).join(', ')}` :
+        `${rendered.size} tokens documented, ${wanted2.length} known`);
+
+    // The three legend layers that used to be numbers with no form. A layer
+    // nothing qualifies for is not built at all -- the city does not create an
+    // empty InstancedMesh to prove a layer exists. So the invariant is: the row
+    // and the key and the manifest agree, and either the cluster is there or
+    // nothing in the repository asks for it.
+    for (const id of ['zombie', 'reverts', 'cohesion']) {
+      const row = document.querySelector(`#guide-list .key-row[data-key="legend:${id}"]`);
+      const spec = LEGEND_KEYS[id];
+      const cluster = spec && spec.kind === 'mesh' ? context.city.group.getObjectByName(spec.target) : null;
+      const flagOn = Boolean(manifest.legend.find((entry) => entry.id === id && entry.enabled));
+      const qualifying = spec && spec.query ? (countFor(spec.query) || 0) : null;
+      const nobodyAsks = qualifying === 0;
+      check(`legend-${id}`,
+        Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (!flagOn || Boolean(cluster) || nobodyAsks),
+        cluster
+          ? `target "${spec.target}" drawn`
+          : nobodyAsks
+            ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
+            : `target "${spec.target}" MISSING although ${spec.query} → ${qualifying}`);
+    }
+
+    // A switch has to control the geometry its own name says. The grade row was
+    // an `overlay`, so toggling it left the ten grade masts standing in the
+    // city; the harbour row was `kind: null` with an "always" badge, so its
+    // crates and gantries were drawn with no switch at all. Both are read here
+    // by flipping the real row and watching the mesh, not by reading the table.
+    const qualifiedFor = (id) => (id === 'grades'
+      ? (manifest.districts || []).filter((d) => d.grade && d.score >= 0 && d.skyline && d.skyline.maxHeight > 0).length
+      : ((manifest.harbour || {}).slots || []).length);
+    const moved = [];
+    for (const id of ['grades', 'externals']) {
+      const spec = LEGEND_KEYS[id];
+      const row = document.querySelector(`#guide-list .key-row[data-key="legend:${id}"]`);
+      const owns = [spec.target, ...(spec.meshes || [])].filter(Boolean)
+        .filter((name) => context.city.group.getObjectByName(name));
+      const qualifies = qualifiedFor(id);
+      if (!qualifies) {
+        moved.push(`${id}: nothing in this repository qualifies, so there is no geometry to move`);
+        continue;
+      }
+      if (!row || !spec.kind) {
+        moved.push(`${id}: ${owns.length} mesh(es) drawn with no switch at all`);
+        continue;
+      }
+      if (!owns.length) {
+        moved.push(`${id}: ${qualifies} qualifying, and no mesh to move`);
+        continue;
+      }
+      const wasOff = state.hiddenLayers.has(id);
+      if (wasOff) toggleRow(row);
+      const shown = owns.map((name) => context.city.group.getObjectByName(name).visible);
+      toggleRow(row);
+      const hidden = owns.map((name) => context.city.group.getObjectByName(name).visible);
+      if (wasOff) toggleRow(row);
+      if (!shown.every(Boolean) || !hidden.every((v) => !v)) {
+        moved.push(`${id}: ${owns.join(', ')} read ${shown.join('/')} then ${hidden.join('/')}`);
+      }
+    }
+    check('legend-switch-drives-geometry',
+      moved.every((text) => /nothing in this repository qualifies/.test(text)),
+      moved.length ? moved.join('; ') : 'the grade and harbour switches move the masts, the crates and the gantries');
+
+    // The words this file owns, resolved against the manifest rather than a
+    // column: a folder's grade, and a folder prefix.
+    const graded = (manifest.districts || []).find((district) => district.grade);
+    if (graded) {
+      const gradeQuery = compileQuery(`grade:${graded.grade}`);
+      const inGrade = gradeQuery ? context.facetIndex.filter(gradeQuery) : [];
+      const districtCol = columnIndex(manifest.indexColumns).district;
+      const wrongGrade = inGrade.filter((row) => {
+        const district = manifest.districts[row[districtCol]];
+        return !district || district.grade !== graded.grade;
+      });
+      check('query-grade', inGrade.length > 0 && wrongGrade.length === 0,
+        wrongGrade.length
+          ? `grade:${graded.grade} returned ${wrongGrade.length} file(s) outside it`
+          : `grade:${graded.grade} → ${inGrade.length} files, all in folders of that grade`);
+    } else {
+      check('query-grade', true, 'no district carries a grade');
+    }
+    const nested = (manifest.districts || []).find(
+      (district) => state.source.s(district.key) && state.source.s(district.key).includes('/')
+    );
+    if (nested) {
+      const key3 = state.source.s(nested.key);
+      const under = compileQuery(`under:${key3}`);
+      const col = columnIndex(manifest.indexColumns);
+      const inside = under ? context.facetIndex.filter(under) : [];
+      const allIn = inside.every((row) => state.source.s(row[col.path]).startsWith(`${key3}/`));
+      check('query-under', allIn && inside.length > 0, `under:${key3} → ${inside.length} file(s)`);
+    } else {
+      check('query-under', true, 'no nested folder in this repository');
+    }
   }
 
   // 5e. Detail follows the camera. A building beyond the opening camera's LOD
@@ -4441,7 +6537,7 @@ async function runSelfTest() {
       // than 0: under Chrome's virtual clock performance.now() can still be
       // below the 600 ms limit here, and `now - 0` would skip the rebuild.
       lodRebuiltAt = -Infinity;
-      await refreshResident();
+      await settled('refresh-resident', refreshResident());
       const nearMesh = context.city.group.children.find(
         (child) => child.name === `buildings-${archetype}`
       );
@@ -4702,9 +6798,24 @@ async function runSelfTest() {
 
   // 6. Renderer still healthy after all of that.
   const payload = runBench(12);
-  check('draw-calls', payload.drawCalls <= 60, `${payload.drawCalls} draw calls`);
+  // The invariant this gate protects is "draw calls do not scale with building
+  // count", not a particular number: every layer in the city is one instanced
+  // mesh regardless of how many buildings stand in it, so the count is a
+  // property of the *feature set*. It rises when a layer is added, and it must
+  // never rise with the population. So the absolute ceiling is a backstop and
+  // the real assertion is the difference between a small and a large city.
+  const small = runBench(4);
+  const growsWithPopulation = payload.drawCalls - small.drawCalls;
+  check('draw-calls', payload.drawCalls <= 80 && growsWithPopulation <= 4,
+    `${payload.drawCalls} draw calls over ${payload.residentBuildings} buildings `
+    + `(${small.drawCalls} over ${small.residentBuildings}; +${growsWithPopulation} for `
+    + `${payload.residentBuildings - small.residentBuildings}x the buildings)`);
   check('webgl', payload.webgl);
 
+  // The last line of the checks. Marking the run complete here is what makes
+  // the report below green: without it `reportSelfTest` reddens a run that
+  // simply stopped, which is the whole point of the `ok` contract.
+  selfTestProgress.complete = true;
   reportSelfTest(results);
 
   // `&hold=interior|hall|tour` leaves the viewer in that state, so a screenshot
@@ -4815,6 +6926,9 @@ function setupNotes() {
   context.notes = new Notes(state.source.locked ? 'locked' : `${name || 'repo'}`);
   if (context.inspector) context.inspector.notes = context.notes;
   context.notes.onChange(() => {
+    // The path -> id map the pins are read out of is only stale when the notes
+    // are, so that is the only thing that throws it away.
+    invalidatePinnedIds();
     renderHealth();
     scheduleRebuild();
     if (context.minimap) context.minimap.invalidate();

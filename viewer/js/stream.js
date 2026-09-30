@@ -21,6 +21,7 @@ export class DistrictStreamer {
     this.onChange = options.onChange || (() => {});
     this.lastCentre = null;
     this._busy = false;
+    this.holdsAll = false; // set by loadAll: small enough to keep every chunk
 
     for (const district of source.manifest.districts) {
       const [x, z, w, h] = district.rect;
@@ -71,16 +72,27 @@ export class DistrictStreamer {
     for (const id of [...this.resident.keys()]) {
       if (!desiredIds.has(id)) {
         this.resident.delete(id);
+        // The chunk goes with it: the loader's memo would otherwise hold the
+        // whole city for the life of the page however far the camera travels.
+        // A city loaded whole (see `loadAll`) keeps its chunks either way --
+        // there are few enough, and re-fetching them would be the latency the
+        // whole-city load exists to avoid.
+        if (!this.holdsAll && this.source.release) this.source.release(id);
         changed = true;
       }
     }
 
     this._busy = true;
     try {
-      for (const district of desired) {
-        if (this.resident.has(district.id)) continue;
-        const buildings = await this.source.buildingsFor(district.id);
-        this.resident.set(district.id, buildings);
+      // The wanted set is fetched together rather than one district at a time:
+      // a dozen sequential round trips is a visible gap in a city that is
+      // still filling in, and the resident set is only reported once anyway.
+      const wanted = desired.filter((district) => !this.resident.has(district.id));
+      const loaded = await Promise.all(
+        wanted.map(async (district) => [district.id, await this.source.buildingsFor(district.id)])
+      );
+      for (const [id, buildings] of loaded) {
+        this.resident.set(id, buildings);
         changed = true;
       }
     } finally {
@@ -99,6 +111,7 @@ export class DistrictStreamer {
 
   /** Load everything, for small cities where streaming is pointless. */
   async loadAll() {
+    this.holdsAll = true;
     for (const district of this.source.manifest.districts) {
       const buildings = await this.source.buildingsFor(district.id);
       this.resident.set(district.id, buildings);

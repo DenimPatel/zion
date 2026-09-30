@@ -190,14 +190,30 @@ function signsFor(b, flags) {
   if (flags.hiddenCoupling && b.hiddenCoupling && b.hiddenCoupling.length) signs.push(['Hidden coupling', `changes with ${plural(b.hiddenCoupling.length, 'file')} in other folders that it never imports`, 'cycle']);
   if (flags.codes && b.codeViolations && b.codeViolations.length) signs.push(['Code notice', `breaks ${plural(b.codeViolations.length, 'declared building code')}`, 'risk']);
   if (flags.delta && b.delta) signs.push(['Survey stake', `${b.delta} since the baseline${b.locDelta ? ` (${b.locDelta > 0 ? '+' : ''}${b.locDelta} lines)` : ''}`, 'new']);
+  // The three signals the analyzer computes last. Each one is phrased as a
+  // count off this building's own record rather than as a pass/fail against a
+  // threshold the browser does not carry, so a building just under the
+  // analyzer's cut still reads as what it is.
+  if (flags.age && flags.imports && flags.tests && b.zombie) {
+    signs.push(['Zombie', 'old, nothing imports it, no test covers it and nothing starts there: kept out of habit', 'vacant']);
+  }
+  if (flags.defects && b.revertCommits) {
+    signs.push(['Reverse gear', `${plural(b.revertCommits, 'commit')} took the change back: ${pct(b.revertRatio || 0)} of its ${plural(b.commits, 'commit')}`, 'risk']);
+  }
+  if (flags.authorship && b.authorCount > 1 && b.ownershipGini >= 0.6) {
+    signs.push(['One name on the deed', `ownership is concentrated: Gini ${(b.ownershipGini || 0).toFixed(2)} across ${plural(b.authorCount, 'author')} (0 would be an even split)`, 'flag']);
+  }
   return signs;
 }
 
+// Every signal name `analyzer/history.py::SIGNALS` can put in a grade's "why"
+// list. It is append-only, and a name missing here is printed raw in the grade
+// breakdown, so this table has to stay a superset of it.
 const SIGNAL_NAMES = {
   hotspot: 'hotspots', defect: 'defect-prone', cycle: 'import cycles', violation: 'layering violations',
   untested: 'untested risk', knowledge: 'owner gone', rising: 'rising hotspots', oversized: 'oversized',
   hub: 'hubs', clone: 'copied code', hiddencoupling: 'hidden coupling', orphan: 'possible dead code',
-  drift: 'CODEOWNERS drift',
+  drift: 'CODEOWNERS drift', bugprone: 'bug-prone', codes: 'building codes',
 };
 
 /**
@@ -476,6 +492,17 @@ export class Inspector {
     const spark = flags.churn || flags.trend ? sparkline(b.activity) : null;
     this.metrics.append(section('Activity', [...activity, spark], false));
 
+    // -- How it came to be -------------------------------------------------------
+    const history = this._history(b, flags);
+    if (history.length) {
+      const list = el('ol', { className: 'insp-notes' }, history.map((line) => el('li', {}, [line])));
+      this.metrics.append(section(
+        'How this building came to be',
+        [list, el('p', { className: 'insp-gloss', textContent: 'Oldest first. The undated lines are standing facts, not events: the record carries no date for when a file joined a cycle or lost its owner, so none is invented here.' })],
+        false
+      ));
+    }
+
     // -- Structure: imports, layering, tests ---------------------------------------
     const structureFacts = this._structure(b, flags);
     if (structureFacts.length) this.metrics.append(section('Structure', structureFacts, false));
@@ -531,6 +558,116 @@ export class Inspector {
     if (label) return label;
     if (base.head) return `the build of ${base.head.slice(0, 7)}`;
     return 'the previous build';
+  }
+
+  /**
+   * The events that made this building what it is, oldest first: the answer to
+   * "why does this file look like this?", which no other section asks.
+   *
+   * Every line is a claim the record supports, and the ordering is computed
+   * rather than asserted: each dated event carries how many days before the
+   * repository's latest commit it happened, and the list is sorted by that.
+   * Where the record carries no date -- a file's cycle membership, when it lost
+   * its declared owner, when a fix landed -- the line says so as a standing fact
+   * and sits at the end, because a plausible invented date is worse than no
+   * date at all.
+   */
+  _history(b, flags) {
+    const source = this.source;
+    const manifest = source.manifest;
+    const dated = [];
+    const standing = [];
+    const push = (days, node) => dated.push({ days, node });
+
+    if (b.ageDays > 0) {
+      const who = b.firstAuthor >= 0 ? `${this._name(b.firstAuthor)} ` : '';
+      push(b.ageDays, el('span', {}, [
+        el('strong', { textContent: who ? `${who.trim()} started it` : 'It was started' }),
+        ` ${beforeHead(b.ageDays)}`,
+        b.isNew ? ', in the newest slice of the repository’s life' : '',
+        '.',
+      ]));
+    }
+
+    const activity = b.activity || [];
+    let peak = 0;
+    let peakMonth = 0;
+    activity.forEach((v, i) => {
+      if (v > peak) {
+        peak = v;
+        peakMonth = i;
+      }
+    });
+    if (peak > 0 && b.commits) {
+      push(peakMonth * 30.44, el('span', {}, [
+        el('strong', { textContent: 'Its busiest month' }),
+        ` was ${peakMonth === 0 ? 'the current one' : beforeHead(peakMonth * 30.44)}: `,
+        `${plural(peak, 'commit')} of the ${b.commits} that ever touched it landed in that single month.`,
+      ]));
+    }
+
+    const delta = manifest.delta;
+    const headTs = (manifest.meta || {}).headTs || 0;
+    const baseTs = (delta && delta.baseline && delta.baseline.headTs) || 0;
+    if (b.locDelta && baseTs && headTs > baseTs) {
+      const before = b.loc - b.locDelta;
+      const doubled = before > 0 && b.loc >= before * 2;
+      const halved = b.loc > 0 && before >= b.loc * 2;
+      if (doubled || halved) {
+        push((headTs - baseTs) / 86400, el('span', {}, [
+          el('strong', { textContent: doubled ? 'It doubled' : 'It halved' }),
+          ` ${doubled ? 'from' : 'to'} ${(doubled ? before : b.loc).toLocaleString()} to ${(doubled ? b.loc : before).toLocaleString()} lines, `,
+          `since ${this._baselineLabel(delta)}.`,
+        ]));
+      }
+    }
+
+    if (flags.trend && b.risingHotspot) {
+      push(0, el('span', {}, [
+        el('strong', { textContent: 'It is climbing' }),
+        ': a hotspot that got busier this quarter than the one before it, so its cost per change is still rising.',
+      ]));
+    }
+
+    if (b.recencyDays > 0 || b.lastAuthor >= 0) {
+      const who = b.lastAuthor >= 0 ? `${this._name(b.lastAuthor)} ` : '';
+      const message = b.lastMessage >= 0 ? source.s(b.lastMessage) : '';
+      push(b.recencyDays || 0, el('span', {}, [
+        el('strong', { textContent: who ? `${who.trim()} last touched it` : 'It was last touched' }),
+        b.recencyDays > 0 ? ` ${beforeHead(b.recencyDays)}` : ' on the day of the latest commit',
+        message ? ` — “${message}”` : '',
+        '.',
+      ]));
+    }
+
+    if (flags.imports && b.cycle) {
+      standing.push(el('span', {}, [
+        el('strong', { textContent: 'It is in a cycle' }),
+        `: one of ${plural(b.cycleSize, 'file')} that import each other in a loop. The record says which, not when — `,
+        'so this is standing, not a moment in its life.',
+      ]));
+    }
+    if (flags.codeowners && b.ownerDrift) {
+      standing.push(el('span', {}, [
+        el('strong', { textContent: 'It has lost its owner' }),
+        `: CODEOWNERS names ${(b.declaredOwners || []).map((i) => this._name(i)).join(' ')}, `,
+        `and ${this._name(b.author)} wrote ${pct(b.ownership)} of it. The review still goes to the names in the file.`,
+      ]));
+    }
+    if (flags.defects && b.fixCommits) {
+      standing.push(el('span', {}, [
+        el('strong', { textContent: 'It has been repaired' }),
+        `: ${plural(b.fixCommits, 'commit')} of its ${b.commits} say they fix something`,
+        b.revertCommits ? `, and ${plural(b.revertCommits, 'commit')} took a change back again` : '',
+        '. The record counts them; it does not date them.',
+      ]));
+    }
+    // A zombie's four conditions get their own row in Structure, which says the
+    // same thing with more room; repeating them here would be the second time
+    // one reader meets them.
+
+    dated.sort((later, older) => older.days - later.days);
+    return [...dated.map((entry) => entry.node), ...standing];
   }
 
   /** Imports, importers, instability, layering and tests: the building's place in the design. */
@@ -644,6 +781,46 @@ export class Inspector {
     }
     if (b.braceComplexity) {
       items.push(fact('Most branches', `${b.braceComplexity} decision points`, b.braced ? 'in one function: braced, 15 or more' : 'in its busiest function'));
+    }
+    // The three fields the analyzer computes last, each with the sentence that
+    // makes the number mean something. A bare "0.42" for any of them would be
+    // worse than nothing, so the gloss carries the claim and the value carries
+    // only the measurement.
+    if (flags.age && flags.imports && flags.tests && b.zombie) {
+      items.push(fact(
+        'Zombie',
+        'dead weight',
+        'all four halves of the rule are true at once: it is in the oldest quarter of this repository’s life, ' +
+        'nothing imports it, no test covers it, and nothing starts there. Any one alone is ordinary; all four ' +
+        'together is a file the project is keeping out of habit. Deleting it breaks nothing the analyzer can see'
+      ));
+    }
+    // More than one commit, or the ratio is structurally zero rather than measured.
+    if (flags.defects && b.commits > 1) {
+      const ratio = b.revertRatio || 0;
+      items.push(fact(
+        'Reverted',
+        `${pct(ratio)} · ${plural(b.revertCommits || 0, 'commit')} of ${b.commits}`,
+        ratio >= 0.4
+          ? `${pct(ratio)} of its commits were taken back — a habit rather than a correction. The changes that get reverted are the ones nobody agreed on, so the cost lands on whoever is holding the branch next`
+          : ratio > 0
+            ? 'commits whose subject says they took a change back. Watch it climb: a rising share means the work is being agreed on badly'
+            : 'no commit of its own was taken back, so its history is a record of changes that stuck'
+      ));
+    }
+    if (flags.authorship && b.authorCount > 1) {
+      const gini = b.ownershipGini;
+      if (gini !== undefined && gini !== null) {
+        items.push(fact(
+          'Ownership spread',
+          `Gini ${gini.toFixed(2)}`,
+          gini >= 0.8
+            ? `effectively ${this._name(b.author)}’s file: ${plural(b.authorCount, 'author')} touched it, but one of them wrote ${pct(b.ownership)} of the lines. 0.00 would be an even split`
+            : gini >= 0.5
+              ? `one person leads and ${plural(b.authorCount - 1, 'other')} contributed around ${this._name(b.author)}, who wrote ${pct(b.ownership)} of the lines. 0.00 would be an even split`
+              : `${plural(b.authorCount, 'author')} wrote it roughly between them: the largest share is ${pct(b.ownership)}`
+        ));
+      }
     }
     return items;
   }
@@ -865,16 +1042,53 @@ export class Inspector {
         }
         this.floorsEl.append(chart);
       }
+      // Say what the orange bars mean, in words and with a name attached. A
+      // colour code that is only explained in a legend four panels away is the
+      // part of a report nobody reads.
+      const branched = top
+        .filter((f) => (f.complexity || 0) > 0)
+        .sort((a, b) => b.complexity - a.complexity);
+      const hot = branched.filter((f) => f.complexity >= 15);
+      if (branched.length) {
+        const busiest = branched[0];
+        this.floorsEl.append(el('p', { className: 'hint' }, [
+          hot.length
+            ? `${plural(hot.length, 'bar is', 'bars are')} orange: ${plural(hot.length, 'definition')} with 15 or more decision points. `
+            : 'No definition reaches 15 decision points, so no bar is orange. ',
+          `The branchiest is `,
+          el('strong', { textContent: source.s(busiest.name) || '(anonymous)' }),
+          ` at ${plural(busiest.complexity, 'decision point')}`,
+          branched.length > 1 ? `; ${branched.length - 1} other${branched.length > 2 ? 's' : ''} branch at all.` : '.',
+        ]));
+      }
+      // Which of the file's own floors its linked tests actually name, and which
+      // of the rest are complex enough to be worth naming
+      // (analyzer/testmap.py::_attribute_floors). Both lists are string-table
+      // indices like every other name, so a locked city resolves neither and
+      // the markers below correctly disappear rather than landing on "".
+      const floorNames = (indices) => new Set((indices || []).map((i) => source.s(i)).filter(Boolean));
+      const testedNames = floorNames(building.testedFloors);
+      const riskyNames = floorNames(building.untestedRiskyFloors);
+      if (riskyNames.size) {
+        const one = riskyNames.size === 1;
+        this.floorsEl.append(el('p', { className: 'hint', textContent:
+          `${plural(riskyNames.size, 'definition is', 'definitions are')} complex enough to be worth a test and no linked test names ${one ? 'it' : 'them'}. ` +
+          `${one ? 'It is' : 'They are'} marked “untested” below: a file is tested by having a test at all, and covered floor by floor.` }));
+      }
       for (const floor of floors) {
         const row = el('div', { className: 'floor' });
+        const resolved = source.s(floor.name);
         const name = el('span', {
           className: 'name',
-          textContent: '  '.repeat(Math.min(floor.depth || 0, 4)) + (source.s(floor.name) || '(anonymous)') + (floor.isEntrypoint ? ' ★' : ''),
+          textContent: '  '.repeat(Math.min(floor.depth || 0, 4)) + (resolved || '(anonymous)') + (floor.isEntrypoint ? ' ★' : ''),
         });
         const meta = [floor.kind, floor.loc ? `${floor.loc} ln` : '', floor.complexity >= 10 ? `cx ${floor.complexity}` : '']
           .filter(Boolean)
           .join(' · ');
-        row.append(name, el('span', { className: 'kind', textContent: meta }));
+        const mark = [];
+        if (resolved && riskyNames.has(resolved)) mark.push('untested');
+        else if (resolved && testedNames.has(resolved)) mark.push('tested');
+        row.append(name, el('span', { className: 'kind', textContent: mark.length ? `${meta}${meta ? ' · ' : ''}${mark[0]}` : meta }));
         this.floorsEl.append(row);
       }
       if (!floors.length) {
@@ -997,20 +1211,6 @@ export class Inspector {
     }
     if (!flags.imports || !deps) return items;
     const inst = district.instability;
-    if (district.distance !== undefined && district.distance >= 0) {
-      const zone = district.zone === 'pain'
-        ? 'zone of pain: concrete code the rest depends on -- a listed building, hard to renovate. Extract interfaces or move volatile parts out'
-        : district.zone === 'useless'
-          ? 'zone of uselessness: abstractions nothing depends on -- an empty show home. Inline them or put them to use'
-          : district.distance < 0.25
-            ? 'close to the main sequence: its abstraction matches how much depends on it'
-            : 'drifting from the main sequence';
-      items.push(fact(
-        'Main sequence',
-        `A ${district.abstractness.toFixed(2)} · I ${inst.toFixed(2)} · D ${district.distance.toFixed(2)}`,
-        `${district.abstractClasses} of ${plural(district.classes, 'class', 'classes')} abstract. ${zone}`
-      ));
-    }
     items.push(fact(
       'Coupling',
       `Ca ${district.ca} · Ce ${district.ce}`,
@@ -1019,9 +1219,55 @@ export class Inspector {
     if (inst !== undefined && inst >= 0) {
       items.push(fact('Instability', inst.toFixed(2), inst < 0.25 ? 'a foundation the rest of the code stands on' : inst > 0.75 ? 'a leaf: free to change, nothing leans on it' : 'both depends and is depended on'));
     }
+    // Two numbers that answer different questions, so they must not be folded
+    // into the coupling row above. Cohesion is the share of the imports
+    // *touching* this folder that never leave it: a folder whose files all point
+    // elsewhere is not a folder, it is a shelf, and low cohesion is what makes
+    // it a split candidate.
+    if (district.cohesion === -1) {
+      items.push(fact(
+        'Cohesion',
+        'an island',
+        'nothing imports this folder and it imports nothing: there is no internal traffic to be cohesive about'
+      ));
+    } else if (district.cohesion >= 0) {
+      items.push(fact(
+        'Cohesion',
+        pct(district.cohesion),
+        district.cohesion < 0.3
+          ? 'a split candidate: its files mostly wire themselves to other folders, so the folder name promises a cohesion it does not have'
+          : district.cohesion < 0.6
+            ? 'its imports cross the boundary more often than they stay inside — part of this folder belongs next to what it talks to'
+            : 'a folder that mostly talks to itself: the name and the code agree'
+      ));
+    }
+    // A folder inside a cycle is a different problem from a folder that is
+    // merely big: nothing in the cycle can be understood, tested or replaced on
+    // its own, whatever its size.
+    const scc = district.scc;
+    const component = scc !== undefined && scc >= 0 && deps.sccs ? deps.sccs[scc] : null;
+    if (component && component.length) {
+      const item = fact(
+        'Folder cycle',
+        `${plural(component.length, 'folder')} import each other`,
+        'none of them can be understood, tested or released on its own. Cut one edge — usually the lowest-stability pair'
+      );
+      const list = el('div', { className: 'insp-links' });
+      for (const id of component.slice(0, 8)) {
+        const other = manifest.districts[id];
+        if (!other) continue;
+        const link = el('button', { type: 'button', className: 'insp-link', textContent: this.source.districtLabel(other), title: 'inspect that folder' });
+        link.dataset.district = String(id);
+        list.append(link);
+      }
+      item.append(list);
+      items.push(item);
+    }
     if (flags.layering && district.violations) {
       items.push(fact('Layering', `${plural(district.violations, 'import')} against the grain`, 'red arcs'));
     }
+    // The one main-sequence fact: the second of the two that used to sit here
+    // is gone, and with it a chart the reader saw twice under two labels.
     if (district.abstractness !== undefined && district.abstractness >= 0) {
       const zone = district.zone === 'pain'
         ? 'zone of pain: stable and concrete. Everything leans on it and nothing in it bends; add interfaces before it hardens further'
@@ -1060,6 +1306,39 @@ export class Inspector {
       'shared commits with these folders, with no import to explain it (teal arcs)'
     );
     return items;
+  }
+
+  /**
+   * A "these folders" fact whose rows fly to another district, built from the
+   * dependency matrix over a *set* of districts. A region holds whole
+   * districts, so it needs the same rows as one of them, taken over all of them
+   * at once; the counting is done by the caller so the numbers stay the
+   * analyzer's.
+   */
+  _neighbourFolders(inside, rows, label, gloss) {
+    const neighbours = new Map();
+    for (const [from, to, count] of rows) {
+      if (inside.has(from) && !inside.has(to)) neighbours.set(to, (neighbours.get(to) || 0) + count);
+      else if (inside.has(to) && !inside.has(from)) neighbours.set(from, (neighbours.get(from) || 0) + count);
+    }
+    const sorted = [...neighbours.entries()].sort((a, b) => b[1] - a[1]);
+    if (!sorted.length) return null;
+    const manifest = this.source.manifest;
+    const item = fact(label, plural(sorted.length, 'folder'), gloss);
+    const list = el('div', { className: 'insp-links' });
+    for (const [id, count] of sorted.slice(0, 8)) {
+      const other = manifest.districts[id];
+      const link = el('button', {
+        type: 'button',
+        className: 'insp-link',
+        textContent: other ? `${this.source.districtLabel(other)} · ${count}` : `district ${id} · ${count}`,
+        title: 'inspect that folder',
+      });
+      link.dataset.district = String(id);
+      list.append(link);
+    }
+    item.append(list);
+    return item;
   }
 
   /** A folder that splits into several neighbourhoods: its plinth. */
@@ -1106,8 +1385,195 @@ export class Inspector {
     }
     this.metrics.append(section('What you’re looking at', overview));
     this.metrics.append(section('Health', [gradeFact(region), ...this._healthFacts(districts, flags)]));
+
+    // A region is a raised plinth holding whole districts, so everything past
+    // "what is it" is summed over the districts standing on it. The region record
+    // itself carries only its own grade and totals (analyzer/emit.py::_regions);
+    // every number below is one of its districts' own fields, added up, so
+    // nothing here is derived from data the analyzer did not emit.
+    const people = [];
+    if (flags.authorship) {
+      const mayors = districts
+        .filter((d) => d.mayor >= 0)
+        .sort((a, b) => (b.logicalLoc || 0) - (a.logicalLoc || 0));
+      if (mayors.length) {
+        const item = fact(
+          'Mayors',
+          plural(mayors.length, 'folder'),
+          'the author with the most lines in each district under this plinth — a region has no single one'
+        );
+        const list = el('div', { className: 'insp-links' });
+        for (const d of mayors.slice(0, 6)) {
+          const link = el('button', { type: 'button', className: 'insp-link', textContent: `${this.source.districtLabel(d)}: ${this._name(d.mayor)}`, title: 'inspect that folder' });
+          link.dataset.district = String(d.id);
+          list.append(link);
+        }
+        item.append(list);
+        people.push(item);
+      }
+    }
+    const contributors = districts.reduce((total, d) => total + (d.contributors || 0), 0);
+    if (contributors) {
+      people.push(fact('Contributors', String(contributors), 'distinct people who have written something in these folders'));
+    }
+    if (flags.authorship) {
+      const ranked = new Map();
+      for (const d of districts) {
+        for (const e of d.experts || []) ranked.set(e.name, Math.max(ranked.get(e.name) || 0, e.share));
+      }
+      const top = [...ranked.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+      if (top.length) {
+        people.push(fact(
+          'Who to ask',
+          top.map(([name]) => this._name(name)).join(', '),
+          `the recency-weighted lead of at least one folder on this plinth (${top.map(([name, share]) => `${this._name(name)} at ${pct(share)} of their own folder`).join(', ')}). ` +
+          'Those are shares inside one folder each, not shares of the plinth, and they do not add up to a hundred'
+        ));
+      }
+    }
+    if (flags.teams && districts.some((d) => d.recentAuthors !== undefined)) {
+      const recent = districts.reduce((total, d) => total + (d.recentAuthors || 0), 0);
+      const many = districts.filter((d) => d.manyCooks).length;
+      people.push(fact(
+        'Coordination',
+        `${plural(recent, 'person', 'people')} in 3 months · ${many} of ${districts.length} folders have no leader`,
+        many ? 'many cooks: in those folders nobody leads, and the top expert holds too little of the authorship to count as an owner' : 'every folder here has one person who leads it'
+      ));
+    }
+    if (people.length) this.metrics.append(section('People', people));
+
+    const activity = [];
+    if (flags.churn) {
+      // Both series are 24 monthly values, newest first, summed over the
+      // districts: the region's own history is the sum of what is on its plinth.
+      const months = Math.max(0, ...districts.map((d) => (d.activity || []).length));
+      const commits = new Array(months).fill(0);
+      const authors = flags.authorship ? new Array(months).fill(0) : null;
+      for (const d of districts) {
+        (d.activity || []).forEach((v, i) => { if (i < months) commits[i] += v; });
+        if (authors) (d.activeAuthors || []).forEach((v, i) => { if (i < months) authors[i] += v; });
+      }
+      const heat = districts.length
+        ? districts.reduce((total, d) => total + (d.heat || 0), 0) / districts.length
+        : 0;
+      activity.push(fact('Heat', heat ? `${Math.round(heat * 100)}%` : 'quiet', 'mean recent activity of the files on this plinth; the pavement warms with them'));
+      const trend = trendChart(commits, authors);
+      if (trend) activity.push(trend);
+    }
+    if (activity.length) this.metrics.append(section('Activity', activity, Boolean(flags.churn && activity.length > 1)));
+
+    const structure = this._regionStructure(region, districts, flags);
+    if (structure.length) this.metrics.append(section('Structure', structure));
+
+    if (flags.delta && source.manifest.delta) {
+      const changed = districts.reduce((total, d) => total + (d.changed || 0), 0);
+      this.metrics.append(section('Since the baseline', [fact(
+        'Changed files',
+        changed.toLocaleString(),
+        `in these ${plural(districts.length, 'district')}, since ${this._baselineLabel(source.manifest.delta)}`
+      )], changed > 0));
+    }
     this.hint.textContent = 'Click a block inside it to inspect one district. Everything outside this folder is dimmed.';
     this.selected.districtIds = districts.map((d) => d.id);
     this._announce();
+  }
+
+  /**
+   * A region's structure, over every district standing on it: the same
+   * questions a district's own Structure section asks, asked of the plinth.
+   *
+   * Cohesion is recovered rather than averaged, because a mean of ratios is not
+   * a ratio: `emit.py::_district_extras` publishes cohesion as
+   * `inner / (inner + edgesIn + edgesOut)`, so the edge counts invert back to
+   * the whole and the region's is the sum of insides over the sum of totals.
+   * Districts with no import traffic carry -1 and are counted as no traffic
+   * rather than as zero cohesion, which is a different claim.
+   */
+  _regionStructure(region, districts, flags) {
+    const manifest = this.source.manifest;
+    const deps = manifest.dependencies;
+    const items = [];
+    const ids = new Set(districts.map((d) => d.id));
+    // The count itself is already in "What you're looking at" (the region record
+    // carries it); what the plinth's own record does not is how much of that code
+    // is explained, so this row is about the documentation and not the total.
+    const buildings = districts.reduce((total, d) => total + (d.buildings || 0), 0);
+    const documented = districts.reduce((total, d) => total + (d.documented || 0), 0);
+    items.push(fact(
+      'Documented',
+      `${documented} of ${buildings}`,
+      'files with at least 10% documentation, summed over the districts on this plinth: the rest have dark facades'
+    ));
+    const islands = districts.filter((d) => d.cohesion === -1);
+    if (!deps || !flags.imports) return items;
+    let inner = 0;
+    let traffic = 0;
+    for (const d of districts) {
+      const crossing = (d.edgesIn || 0) + (d.edgesOut || 0);
+      if (d.cohesion < 0 || !crossing) continue;
+      const total = crossing / (1 - d.cohesion);
+      inner += d.cohesion * total;
+      traffic += total;
+    }
+    if (!traffic) {
+      items.push(fact(
+        'Cohesion',
+        islands.length === districts.length ? 'an island' : 'no import traffic',
+        'no import crosses or stays inside these folders, so there is nothing to be cohesive about'
+      ));
+    } else {
+      const cohesion = Math.min(1, inner / traffic);
+      items.push(fact(
+        'Cohesion',
+        pct(cohesion),
+        cohesion < 0.3
+          ? `a split candidate: only ${pct(cohesion)} of the imports touching these folders stay inside them, so the plinth is a shelf rather than a neighbourhood`
+          : `about ${pct(cohesion)} of the imports touching these folders stay inside them${islands.length ? `, with ${plural(islands.length, 'folder')} wired to nothing at all` : ''}`
+      ));
+    }
+    // Which of the plinth's own districts are inside a folder-level cycle: a
+    // different problem from a district that is merely big, because nothing in
+    // the cycle can be released on its own.
+    const inCycle = districts.filter((d) => d.scc >= 0);
+    if (inCycle.length) {
+      const components = new Map();
+      for (const d of inCycle) components.set(d.scc, [...(components.get(d.scc) || []), d]);
+      const item = fact(
+        'Folder cycles',
+        `${plural(inCycle.length, 'district')} in ${plural(components.size, 'cycle')}`,
+        'folders that import each other in a loop, counted once each. Nothing in a cycle can be understood, tested or released on its own, whatever its size'
+      );
+      const list = el('div', { className: 'insp-links' });
+      for (const d of inCycle.slice(0, 8)) {
+        const link = el('button', { type: 'button', className: 'insp-link', textContent: this.source.districtLabel(d), title: 'inspect that folder' });
+        link.dataset.district = String(d.id);
+        list.append(link);
+      }
+      item.append(list);
+      items.push(item);
+    }
+    const into = this._neighbourFolders(ids, deps.matrix || [], 'Depends on', 'folders outside this plinth that these districts import from (blue arcs)');
+    if (into) items.push(into);
+    const outOf = this._neighbourFolders(ids, deps.matrix || [], 'Depended on by', 'folders outside this plinth that import from these districts (amber arcs)');
+    if (outOf) items.push(outOf);
+    const coupled = this._neighbourFolders(ids, deps.coupling || [], 'Changes with', 'folders outside this plinth that change in the same commits, with no import to explain it (teal arcs)');
+    if (coupled) items.push(coupled);
+    const heavy = districts.filter((d) => d.ce + d.ca > 0).sort((a, b) => (b.ca + b.ce) - (a.ca + a.ce)).slice(0, 8);
+    if (heavy.length) {
+      const item = fact('Most coupled', heavy.map((d) => this.source.districtLabel(d)).join(', '), 'the districts here with the most imports in or out, which is where a boundary change would cost the most');
+      const list = el('div', { className: 'insp-links' });
+      for (const d of heavy) {
+        const link = el('button', { type: 'button', className: 'insp-link', textContent: `${this.source.districtLabel(d)} · Ca ${d.ca} Ce ${d.ce}`, title: 'inspect that folder' });
+        link.dataset.district = String(d.id);
+        list.append(link);
+      }
+      item.append(list);
+      items.push(item);
+    }
+    const outside = deps.matrix ? deps.matrix.filter(([a, b]) => !ids.has(a) && !ids.has(b)).length : 0;
+    if (outside) {
+      items.push(fact('Rest of the city', plural(outside, 'import'), 'between districts that are not on this plinth — the plinth is not the whole dependency story'));
+    }
+    return items;
   }
 }

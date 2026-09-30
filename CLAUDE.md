@@ -19,7 +19,7 @@ python3 zion.py build  /path/to/repo --compare REV   # delta against a revision 
 python3 bench/generate_repo.py bench/tmp/repo-50000 --files 50000 --commits 40   # synthetic repo for scale testing
 ```
 
-Tests (152 tests, stdlib only, no test runner dependency):
+Tests (307 tests, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -30,17 +30,19 @@ python3 -m unittest tests.test_golden.GoldenTest.test_town_hall_flags   # single
 `tests/capture.py` is a developer tool for screenshotting the HUD via the Chrome DevTools Protocol
 (needs `websocket-client`); it is **not** collected by `test_*.py` discovery.
 
-Headless viewer self-test (100+ interactive checks on a plain city, more when encrypted; dumps `ZION_SELFTEST {…}` JSON):
+Headless viewer self-test (117 results on a plain city, 124 with `&rawkey=` on an encrypted one; dumps
+`ZION_SELFTEST {…}` JSON — read `total` and `complete`, not just `ok`):
 
 ```
 "/path/to/Chrome" --headless=new --no-sandbox --enable-unsafe-swiftshader \
   --virtual-time-budget=60000 --dump-dom "http://127.0.0.1:PORT/?selftest=1"
 ```
 
+112 = 116 distinct `check()` names in `viewer/js/main.js::runSelfTest`, less the 8 `vault-*` names inside `if (encrypted)`, plus the raw `dom-probe` push, plus 3 `legend-<id>` steps from the loop over the rows the last batch added. Drive it over CDP on a wall clock instead and it is 112/112 with no red; under `--virtual-time-budget` the frozen frame loop makes `tour-no-jumps` read red on an unmodified tree.
+
 `--enable-unsafe-swiftshader` is required or Chrome reports `NO_WEBGL` and renders nothing. For an encrypted city pass
 `&rawkey=<base64url key>` (derive it with `analyzer.crypto.derive_key` and the manifest's salt): `&pass=` runs the
-310k-iteration PBKDF2 in the page, which never settles under the virtual clock. `tour-no-jumps` also fails headless on
-the unmodified tree (virtual-time frame pacing).
+310k-iteration PBKDF2 in the page, which never settles under the virtual clock.
 
 Encrypted build: `ZION_PASSPHRASE='…' python3 zion.py build /path/to/repo --encrypt`.
 
@@ -50,7 +52,7 @@ Encrypted build: `ZION_PASSPHRASE='…' python3 zion.py build /path/to/repo --en
 `testmap.py`, `deps.py`, `clones.py`) → `layout.py` (→ `architecture.py`) → `history.py` + `crypto.py` (if `--encrypt`) → `emit.py`; `report.py`
 renders the same analysis as Markdown/JSON for `zion.py report`. The viewer never parses source — it only receives numbers
 (the manifest + chunk JSON emitted by `emit.py`). `zion.py` is the CLI that wires this pipeline together
-for `stats`/`build`/`serve`/`bench`.
+for `stats`/`build`/`serve`/`report`/`bench`.
 
 - `walk.py` — file enumeration via `git ls-files -z --cached --others --exclude-standard` (one subprocess
   call); `.gitignore` semantics are never reimplemented. `--include-noise` switches to a filesystem walk
@@ -125,13 +127,17 @@ window rows equal parsed floor counts; `interior.js` builds/destroys building in
 folder arrows; `minimap.js` is the bottom-right 2D-canvas map (drawn from the manifest, tinted through `city.js::lensColour`,
 click-to-fly via `main.js::miniMapNavigate`); `cameras.js::TopCamera` is the plan view (`P`, straight down,
 north up, rotation set directly because `lookAt` is degenerate overhead);
-`selection.js` draws what the current selection is connected to (import lines, co-change rings, the blast-radius flood map, hidden-coupling and clone arcs, district arcs) —
-only for the selection, as its own scene group; `notes.js` (localStorage, keyed by repo name + path) and
-`views.js` (URL-hash saved views) are the reader's own state; `parts/structure.js` holds the no-entry sign,
-traffic cones, cross-bracing, survey stake, owner notice, note pin, smoke plume, potholes and code notice;
-`inspector.js` is the explaining building/district/region report; `cityhall/`, `tour.js`, `cameras.js`,
-`collision.js`, `sky.js` are self-explanatory;
-`vault.js` handles client-side WebCrypto decryption of encrypted cities.
+`selection.js` draws what the current selection is connected to (import lines, co-change rings, the blast-radius flood map, hidden-coupling and clone arcs, district and region arcs) —
+only for the selection, as its own scene group; `linkSummary()` is the plain-data twin the relationship key
+renders, so the key cannot drift from the arcs; `notes.js` (localStorage, keyed by repo name + path) and
+`views.js` (URL-hash saved views) are the reader's own state; `parts/structure.js` holds the geometry for the
+sign-and-prop layer — the no-entry sign, traffic cones, cross-bracing, survey stake, owner notice, note pin,
+smoke plume, potholes, debt tag, debt haze, debt pin, kerb segment, hazard kerb, hub collar, code notice,
+defect lamp, and the zombie and revert marks;
+`inspector.js` is the explaining building/district/region report; `tour.js` is both the guided tour and
+`CityHall` (there is no `cityhall/` module — the landmark's geometry is `createCityHall` in `city.js`),
+`cameras.js`, `collision.js`, `sky.js` and `facets.js` (the query language: `FLAG_BITS`/`FLAG_BITS2`/`NUMERIC`/
+`DERIVED`/`HELP`) are self-explanatory; `vault.js` handles client-side WebCrypto decryption of encrypted cities.
 
 ## Key invariants to preserve
 
@@ -157,10 +163,97 @@ traffic cones, cross-bracing, survey stake, owner notice, note pin, smoke plume,
   anything placed on it (props, cranes, beacons) must be positioned from the scaled dimensions, while
   collision, hover and the detail report keep the real footprint.
 - The City Guide (`#guide`) is the legend made switchable: `LEGEND_KEYS` in `viewer/js/main.js` maps each
-  manifest legend id to the layer it draws (`archetype`, `mesh` or `option`), its real on-screen colour and
-  the filter query that counts/highlights its buildings. A new legend entry needs a row there *and* a
+  manifest legend id to the layer it draws (`archetype`, `mesh`, `overlay` or `option`), its real on-screen
+  colour and the filter query that counts/highlights its buildings. A new legend entry needs a row there *and* a
   `(id, label, unit, group, description)` entry in `emit.py::LEGEND_SPEC`; an entry with no separate layer
-  is shown with an "always" badge, never as a dead switch.
+  is shown with an "always" badge, never as a dead switch (the next bullet says where that is declared).
+- A legend entry with no geometry layer of its own is declared in `emit.py::LEGEND_SPEC_NO_LAYER`, and the
+  guide gives it an **"always"** badge instead of a switch. `tests/test_third_layer.py::MirrorTests` asserts
+  every `LEGEND_SPEC` id has a `LEGEND_KEYS` row **or** is in that set, and never both, and that a
+  no-layer row's description still completes "X looks like Y because Z". A new legend id needs exactly one of
+  the two, declared on purpose. The set is currently **empty** — `zombie`, `reverts` and `cohesion` were its
+  last three members and `city.js` now draws all of them (`zombie-marks`, `revert-marks`,
+  `district-cohesion-edges`). Note that a `LEGEND_KEYS` row with `kind: null` is a *different* thing from this
+  set: it is a row that exists and offers no switch, and there are 13 of those (`externals` used to be one
+  of 14; it now carries a real switch for `harbour-crates` and `harbour-gantries`, which it had always
+  drawn). Do not conflate them.
+- A new query word is registered in `viewer/js/facets.js` and **its help text comes from `facets.js::HELP`**.
+  `#filter-help` is generated from `HELP` plus every key in `FLAG_BITS`, `FLAG_BITS2` and `FLAG_ALIASES`
+  (`main.js::renderFilterHelp`), and the `filter-help-complete` self-test reads the rendered list back out of
+  the DOM and fails on drift — so a hand-written list in `index.html` is a duplicate that will rot, and
+  `index.html` deliberately holds an empty `<div id="filter-help-body">`. `grade:` and `under:` are the
+  exception and are deliberately *not* in `facets.js`: they resolve against the manifest, not an index
+  column, so they are intercepted by `main.js::EXTRA_TERMS`/`extraClauses` and must be added to `HELP` by hand
+  or the generated help will not describe them.
+- `manifest.orientation`, `manifest.harbour` and `manifest.streetNames` are **additive manifest keys**, and
+  the analyzer owns their geometry: the harbour's edge, slot centres, heights and declared flag, and the
+  street-name pairing, all arrive computed. The viewer *draws* `manifest.harbour` (`city.js::_addHarbour`) and
+  *resolves* `manifest.streetNames` (`labels.js`); it must never re-derive placement from `bounds` or the
+  district list, or the plan view and the 3D quay will disagree. `manifest.orientation` is ids and string-table
+  indices only, never paths, so a locked city can render its structure with the names withheld.
+- The viewer's self-test must be able to fail loudly and completely. **A self-test that stops early with no
+  failures is itself a failure**, so re-rendering after every check is not enough on its own: a run that
+  reports three green verdicts and stops is indistinguishable from a run that proved three things.
+  `selfTestProgress` therefore records whether `runSelfTest` reached its last line, and `reportSelfTest`
+  sets `ok: passed === results.length && complete` with `stoppedAt` naming the step a truncated run died on.
+  `total` is the number to read; `ok` alone is not a verdict on the run's coverage.
+  Every promise the harness awaits goes through **`bounded()`**, which races the wait and turns a timeout
+  *or a rejection* into a red check rather than a missing one — the History slider's rAF-coalesced
+  `setTimeline` has its own frame budget for the same reason, and a bound the check then ignores is a
+  decorative one. Add `await`s to `runSelfTest` and you must add a bound with it; add a bare `await` and you
+  have not added a check, you have deleted all the ones after it.
+- **A prop cluster that nothing qualifies for is not built.** `city.js` never creates an empty `InstancedMesh`
+  to prove a layer exists, so a self-test must assert the implication in **both** directions: a qualifying
+  building on the near tier means the cluster exists *and has an instance in it*, and nothing qualifying
+  means the cluster is absent. Asserting only "the cluster is present" passes on a city where the layer was
+  dropped entirely — which is how six new layers shipped at 112/112 green. The near tier is the honest
+  qualifier for per-building props (`lodRadius` is a function of the camera, so which files sit near it is a
+  property of the repository, not of the viewer); ground, plaza and quay furniture is qualified by the
+  manifest alone. A layer the reader has switched off draws nothing and is not a missing layer —
+  `hiddenMeshTargets()` reads that out of the one table.
+- The `draw-calls` gate protects a **property, not a number**: draw calls must not scale with building count.
+  New storytelling layers legitimately raise the count, so the check compares two city sizes and keeps an
+  absolute ceiling as a backstop. Do not "fix" a rising count by lowering the ceiling until it is green.
+- `INDEX_COLUMNS` and `FLAG_*` are **append-only, and there is now a second bitmask**. `index.json` carries
+  `flags` and `flags2`; `flags2` exists because `1 << 31` is `-2147483648` in JavaScript, so a bit there would
+  sign-extend through the `&` that reads the column and every other bit would read wrong. A new flag goes in
+  `emit.py`'s `FLAG2_*` block starting again at bit 0, with a matching entry in `facets.js::FLAG_BITS2` —
+  **never into bit 31**, and never renumbering an existing bit. Python is authoritative: a bit it adds is legal
+  in the browser before `facets.js` catches up, and a word with no bit matches nothing. The first 21 columns
+  are frozen and `test_emit` pins them.
+- `is:codeviolation` is an **accepted spelling** of `is:codes**, resolved through `facets.js::FLAG_ALIASES`
+  before the bit is looked up — not a second bit, and deliberately kept out of `FLAG_BITS` so a mirror test
+  counting `1 << N` counts bits rather than aliases. If the two ever disagree, the Python name wins.
+- The analyzer's thresholds below are **constants with a reason**. Do not tidy them:
+  `health.REPO_DEFECT_MIN_COMMITS` (5) / `REPO_DEFECT_MIN_FIXES` (3) / `REPO_DEFECT_MIN_RATIO` (0.05) — a
+  repository needs a fire record, not one commit that happened to say "fix";
+  `clones.MAX_PAIRS` (600) — the pair set is ranked then cut, and `manifest.clones.pairsTruncated` says so;
+  `clones.MAX_SOURCE_BYTES` (400 000) — a generated blob is not a copy-paste candidate, and an oversized
+  source fingerprints to nothing at all rather than to a wrong answer;
+  `parse/brace.py::FLOOR_SPAN_CAP` (2000) — a floor whose extent cannot be bounded drops that file's parse
+  confidence to `"low"` rather than claiming a span the parser did not read;
+  `grades.FILE_CAP` (1.0) — one file with every flag cannot count for more than all of itself.
+  And the two ownership denominators in `owners.py` differ **by design**: `FileMetrics.ownership_share` is the
+  primary author over `sum(authors.values())` unfiltered (what the knowledge-risk and sole-tenant gates read),
+  while `author_shares` is each author over the entries with `v > 0` (what the inspector bar draws). They are
+  the same number whenever every entry is positive, which is the normal case. `tests/test_people.py` pins the
+  relationship, so do not "fix" one to match the other.
+- `history.SIGNALS` is append-only too, and a signal a baseline never recorded is never reported as newly
+  gained.
+- `LEGEND_SPEC` is 52 rows, and the legend-to-layer description is `viewer/js/main.js::LEGEND_KEYS` — that
+  table, not any prose, is the map. The rows the most recent batch added, and where each draws:
+  `zombie` → the `zombie-marks` prop cluster (an empty plot: kerb, bare slab, sign, sized by the file's own
+  footprint); `reverts` → the `revert-marks` cluster (a roof hook block and counterweight, cool iron to hot
+  red by ratio); `cohesion` → `district-cohesion-edges` (a per-district kerb whose dashes break up as the
+  folder's own import traffic falls — `unit: 'districts'`, so its guide count reads in folders, and cohesion
+  `-1` draws nothing, because a folder that imports nothing has no traffic to be a share of and inventing one
+  would contradict the number the analyzer refused to make). Alongside them `city.js` grew `grade-masts` (one
+  survey mast per graded district, height ∝ its score against that district's own tallest building),
+  `harbour-crates` / `harbour-gantries`, `census-colonnade`, `main-sequence-plane` / `main-sequence-dots`
+  (both on the City Hall plaza, never on a district plate — both come from `_addCivicGrounds`), and
+  `district-zone-rings` (the zone-of-pain hatched kerb). `parts/structure.js` carries the geometry for the
+  sign-and-prop layer behind all of these; it is a first-class module, not a scratch file.
+
 - The City Guide's `#guide-lens` and the Filter tab's `#lens-select` are one lens (`main.js::applyLens` keeps
   them, the key and the city in step; its options are copied from `#lens-select`). A fresh page opens on the
   reader's saved lens or `language`; `?selftest=1` always opens on `archetype`.
@@ -168,11 +261,14 @@ traffic cones, cross-bracing, survey stake, owner notice, note pin, smoke plume,
   copied into `minimap.js`.
 - Relationships are drawn for the selection only (`viewer/js/selection.js`). Never draw every import or co-change edge
   at once — that is the tangle the original skybridges were removed for.
-- `index.json` columns and `FLAG_*` bits are append-only; `viewer/js/facets.js::FLAG_BITS` must mirror `emit.py`
-  (`test_deeper.ContractTests` checks it). `history.SIGNALS` is append-only too, and a signal a baseline never
-  recorded is never reported as newly gained.
 - Relationship partners (hidden coupling, clone twins, tested-by) are emitted as building ids, never paths, and
-  debt-marker text goes through the string table, so nothing leaks under `--encrypt`.
+  debt-marker text goes through the string table, so nothing leaks under `--encrypt`. `out/ext.bin` is the one
+  deliberate exception and the one to remember: it is an **always-plaintext** extension table, written outside
+  the encryption branch, so `ext:` filters keep working in a locked city. Everything else that is encrypted is
+  `strings.bin`, `f/*.json` and `f/*.src`; everything else that is *not* is `city.json`, `d/*.json`,
+  `index.json`, `imports.json`, `bridges.json`, `summary.json` and `census.json`, which carry geometry, ids,
+  counts and HMAC-keyed paths rather than names. Don't add a new plaintext name table and call it a
+  consequence — `ext.bin` needed a reason and got one; a second one needs its own.
 - Nothing about the repository may reach `summary.json`, `imports.json` or `city.json` in plaintext under `--encrypt`:
   edges are building ids, summaries are HMAC-keyed, names go through the string table.
 - Streets are `[x, y, w, h, class]` and regions carry `level`; anything drawn on the ground (district

@@ -55,7 +55,7 @@ Everything in the city is one of these, and nothing is decoration.
 | binary artefacts | monuments |
 | files changed together in one commit | listed under "Changes together with" in the detail report |
 | first commit within the newest activity window | scaffolding |
-| recent, decay-weighted churn (percentile) | graded rooftop beacon (top decile: a crane instead); district ground heat |
+| recent, decay-weighted churn (percentile) | graded rooftop beacon — grey warm, amber busy, red very busy; district ground heat |
 | co-change degree + import in-degree + heat + author count | downtown towers (glass tint, antenna) |
 | one author owns ≥ 90% of a file's lines | a corner flag (bus factor 1) |
 | decision points per function/class (exact for Python, heuristic elsewhere) | floor complexity, shown in the detail report |
@@ -63,6 +63,7 @@ Everything in the city is one of these, and nothing is decoration.
 | **hotspot**: commit frequency × size, top 5% | striped hazard barriers around the plot |
 | **oversized**: top 5% by logical lines and ≥ 400 of them | raking shores (buttresses) braced against the walls |
 | **orphan candidate**: nothing imports it, not an entry point, untouched 6 months | boarded up: dark windows, a vacancy sign |
+| **zombie**: in the oldest quarter of this repository's own lifetime, imported by nothing, named by no linked test, and not a way in | **dead weight**: an empty plot — a kerb, a bare slab and a sign, sized by the file's own footprint, so the gap in the skyline is the file's own size. Drawn as *nothing* where there is no form to give it |
 | **import cycle** (strongly connected imports) | a rooftop pennant, one colour per cycle |
 | **knowledge risk**: main author inactive 6+ months | the corner flag turns red |
 | **layering violation**: an import against `.zion/rules.json`, or against the majority direction between two folders | a red no-entry sign at the plot corner |
@@ -76,10 +77,15 @@ Everything in the city is one of these, and nothing is decoration.
 | first commit dates | the History slider rebuilds the city as it stood on any day |
 | **blast radius**: every file that transitively imports the selected one | a flood map on the ground: deepest violet one hop away, paler per hop |
 | **bug-prone**: commits whose subject says they fix it (fix, bug, hotfix, regression), top 5% | smoke rising off the roof |
-| **debt markers**: TODO / FIXME / HACK / XXX in comments | potholes ringed in hazard yellow behind the plot |
+| **debt markers**: TODO / FIXME / HACK / XXX in comments | potholes ringed in hazard yellow behind the plot, one per few markers — the canonical form; a yellow tag on the facade per marker (up to five) is the secondary, countable one; a low haze over the whole plot, its spread and height growing with the count, is the form that reads from the air |
 | **building codes**: a limit declared under `codes` in `.zion/rules.json` is broken | an orange code notice at the back corner |
-| folder abstractness vs instability (Martin's main sequence) | *zone of pain* / *zone of uselessness* in the folder inspector, an A/I plot in the Health tab |
-| third-party packages imported, against `requirements*.txt`, `pyproject.toml`, `package.json` | the harbour: listed per file, per folder and in City Hall, with undeclared and unused packages |
+| **revert-heavy**: a quarter or more of a file's commits took the change back, over at least three of them | a **hook block and counterweight** on the roof, cool iron at a couple of reverts and hot red at a quarter of them. The exact inverse of smoke: churn says a file changes, this says some of that changing was wrong |
+| folder abstractness vs instability (Martin's main sequence) | *zone of pain* / *zone of uselessness* in the folder inspector, an A/I plot in the Health tab, and — on the ground — a **hatched kerb ring round the district plate** of a folder in the zone of pain |
+| **cohesion**: the share of a folder's whole import traffic — arriving, leaving, and passing between its own files — that never crosses the district boundary | a **kerb round the district plate whose dashes break up** as that share falls: green and almost continuous for a folder wired to itself, orange and broken for a district of strangers. `-1` (the folder imports nothing at all, so there is no traffic to be a share of) draws no kerb rather than an invented number |
+| third-party packages imported, against `requirements*.txt`, `pyproject.toml`, `package.json` | the harbour: a **crate per package on the quay along the south edge of the plan**, height ∝ the number of files importing it, and a **gantry straddling every undeclared one**; plus the full list per file, per folder and in City Hall |
+| **grades**: weighted share of flagged code per folder, A–F | a **survey mast at the district plate's corner**, height ∝ the score against that district's own tallest building, cap plate coloured on the A–F ramp — beside the letter on the folder's name |
+| the **census**: totals of the last 30 builds, one per commit | a **colonnade on the City Hall plaza** — one column per signal per build, height ∝ that build's total, oldest row at the back and darkest, so the question "when did this get worse" is answered by walking down it |
+| per-folder abstractness A against instability I | the **main sequence as ground beside City Hall**: a raised plane with the two zones shaded, the `A + I = 1` diagonal drawn and **one dot per folder** at (I, A), sized by how many files it holds. A fixed landmark, not a per-file view — it draws no relationship |
 
 The architect's signals (the last rows) are computed in `analyzer/health.py`,
 `analyzer/architecture.py`, `analyzer/testmap.py`, `analyzer/owners.py` and
@@ -87,15 +93,41 @@ The architect's signals (the last rows) are computed in `analyzer/health.py`,
 and gated on its own degeneration flag. Vendored third-party code (`vendor/`,
 `third_party/`, `*.min.js`) is left out of all of them.
 
+**When a new 3D layer is removed, the reader is told which rule removed it.** A layer
+that is not drawn says *off* in the guide and names the reason, so a missing
+landmark reads as a fact about the repository rather than a broken viewer:
+
+| Layer | Drawn when | What the reader sees instead |
+|---|---|---|
+| **waterfront / harbour** | the repository imports at least one third-party package | no quay; the harbour card says no package was found |
+| **grade masts** | a district has a grade, a score and a skyline taller than zero | no mast; the grade is still the letter on the folder's name |
+| **census colonnade** | `census.json` holds at least two builds, and the plaza strip beside City Hall is wide enough for one column per signal | no colonnade, no legend plate; the Health tab's sparklines are unaffected |
+| **main-sequence plane** | at least one folder has both a type definition and a resolved import, and the strip beside it is at least 6 m | no plane; the Health tab's A/I scatter and the `zone:pain` lens are unaffected |
+| **zone-of-pain kerb rings** | a district is at least 4 m on a side and its folder's `zone` is `pain` | no ring; a district too small to ring keeps its grade and zone in the inspector |
+| **cohesion kerbs** | the district is ringable **and** its cohesion is ≥ 0 | no kerb. Cohesion of `-1` — the folder imports nothing at all, so there is no traffic to be a share of — is an island, not a district of strangers, and drawing one would invent the number the analyzer deliberately refused |
+| **debt haze** | at least one file carries a debt marker | no haze; the file's marker count is still in its report |
+| **zombie plots / revert hooks** | at least one file qualifies | no mesh; `is:zombie` and `is:revertheavy` still return the buildings |
+| **the three newest rows** (`zombie`, `reverts`, `cohesion`) | — | these were schema-only rows with nothing to switch; `city.js` now draws all three, so `emit.py::LEGEND_SPEC_NO_LAYER` is an empty set and each is an ordinary switch |
+
+A prop cluster that nothing qualifies for is **not built at all** — the city
+never creates an empty `InstancedMesh` to prove a layer exists. So the reader
+must not read a missing landmark as a broken viewer: the row, the switch and the
+count still say whether the signal is there, and the self-test asserts "the
+cluster is drawn **or** nothing in the repository qualifies for it", never "the
+cluster is present". The three `legend-<id>` checks are exactly that, and they
+print which of the two they found.
+
 The **City Guide** (left panel, `L` to hide) is the legend made switchable,
 explained and counted. It has three tabs.
 
-- **Read the city.** Every legend entry is a row, grouped as *Size & shape*,
+- **Read the city.** The **orientation brief** and the **"what this city cannot
+  tell you"** card, then every legend entry as a row, grouped as *Size & shape*,
   *Ground*, *Construction & time*, *People*, *Civic*, *Health* and *Forms*. A row
   shows the entry's real on-screen colour, its one-line encoding, and a live
   count of the buildings in the whole repository that carry it.
-- **Health.** The architect's shortlist, described below.
-- **Filter.** The zoning filter and the colour lens.
+- **Health.** The architect's shortlist and the **"fix this first"** worklist,
+  described below.
+- **Filter.** The zoning filter, the colour lens and the **result list**.
 
 Clicking a row's name expands it into the full rule and the analogy behind it.
 Where a count exists, a **Highlight** button filters the city to exactly those
@@ -111,10 +143,62 @@ can be read one signal at a time. How a switch works depends on the layer:
 - **An encoding baked into the buildings** rebuilds the city with that option
   off: author tint, weathering, lit windows, downtown glass and boarded windows.
 
-Entries that are pure encodings (height, footprint, floors, district area, roads,
-plinths) show an *always* badge instead of a dead switch. An entry the
-degeneration rules turned off says *off* and why. *Show every layer* restores
-everything.
+Entries that are pure encodings, or that live in a report rather than in the
+geometry, show an **always** badge instead of a dead switch. Fourteen rows are
+like that today: `height`, `footprint`, `floors`, `district_area`, `roads`,
+`regions` (the layout itself), `main_sequence`, `instability`, `trend` and
+`abstractness` (colour lenses and charts), `externals`, `experts` and `teams`
+(lists in the inspector and City Hall), and `timeline` (the History slider).
+A row whose degeneration flag is off says *off* and why. *Show every layer*
+restores everything.
+
+### The five new cards
+
+**The orientation brief** is the first thing in *Read the city*, above the
+legend, because a reader who has never seen the repository should not have to
+learn it from a skyline. It answers, in this order: what this repository
+appears to be (the README's own first line, or a stand-in when there is no
+README), where to start (the entry points, ranked by how many files import them
+and how much code they hold), who to ask (the recency-weighted experts, with
+each one's share), the top risks (the files carrying the most health signals,
+each row naming which ones), documentation coverage as a share of files, and
+the heaviest files in the repository. Every one of those is a click that flies
+you there. All of it is generated by `analyzer/emit.py::_orientation` and
+carried as ids and string-table indices, never paths, so a locked city shows
+the structure and withholds the names rather than inventing either.
+
+**"What this city cannot tell you"** is the honest self-accounting the project
+promises, and it sits directly under the brief. It lists **every legend entry
+the degeneration rules turned off for this repository, with the reason** — not
+an empty row, and never a one-entry scale pretending to be a finding. If the
+history is too thin for defect-prone files, the card says so and says how thin.
+If a city's own history is thinner than a rewind, that is a fact about the
+repository, and the city says it out loud instead of leaving the reader to
+assume an empty row means "nothing to see". A locked city renders **no rows**
+rather than invent a reason it does not have.
+
+**"Fix this first"** is a worklist, at the top of the *Health* tab, ordered by
+population rather than by severity: it names the code breaches, the untested
+risks, the bug-prone files, the defects and the hotspots that together account
+for most of the repository's health loss, and gives each row the grade of the
+folder it sits in — computed the grader's own way, weighted by the square root
+of the folder's logical lines, and naming the folder total it came out of. It
+is the answer to "where do I start", and every row flies.
+
+**The filter result list** turns the filter bar from a count into a list. The
+query already resolved to a set of ids; they are now ranked and shown, each row
+`path · location · archetype · district`, click to fly, `↑`/`↓`/`Enter` to walk
+them. It answers *which*, not just *how many*, and it is a listbox with
+`aria-activedescendant` rather than a set of divs.
+
+**The relationship key** is the honesty panel for the selection overlay. It
+appears when something is selected and answers, per colour of arc: what the
+relationship *is*, **how many were drawn of how many**, and `+N more` when a cap
+bit. A hub with 100 importers draws 48, and the key says 48 of 100 rather than
+letting the reader assume that is all of them. The swatch is the colour the arc
+was actually drawn in, so the key cannot drift from the 3D. Beside the arcs it
+prints the analyzer's **exact** transitive-importer count, which is a different
+number from the flood map's 4-hop window, and says so.
 
 The **Health** tab lists the top hotspots, oversized files, import cycles,
 knowledge risks, possible dead code, layering violations, untested risk,
@@ -325,9 +409,17 @@ high **cyan arc** when either is selected. Tests and vendored code are left out.
 
 **Written-down debt.** `TODO`, `FIXME`, `HACK` and `XXX` — only as the first word
 of a comment or followed by a colon, so a comment that merely mentions the word
-is not debt — hang as **yellow tags** on the facade, one per marker up to five.
-The inspector lists each with its line; under `--encrypt` the comment text goes
-through the string table like every other piece of repository text.
+is not debt — are **potholes behind the plot**, one per few markers, which is
+the canonical form. Two secondary forms sit beside them: **yellow tags** hung
+across the south facade, one per marker up to five, which is the countable one
+because one tag is one marker; and a low **haze** over the whole plot whose
+spread and height grow with the count, saturating the way the pothole scale
+does, so a file with four markers and one with four hundred both read as deep
+in the red from the air. All three are the same number — `metrics.py` assigns
+the comment-scoped count, and the raw word count over comment text is not a
+second one. The inspector lists each marker with its line; under `--encrypt` the
+comment text goes through the string table like every other piece of repository
+text.
 
 **The main sequence.** Each folder's abstractness *A* (the share of its type
 definitions that are interfaces, ABCs, protocols or abstract classes — exact for
@@ -391,8 +483,16 @@ Line counts give 0 or 1 for both. Row counts give a tall silo and a shorter one,
 which is the truth. Data files are therefore streamed and measured by logical
 rows, and never fully loaded into memory.
 
-See [docs/VISUALIZATION_ROADMAP.md](docs/VISUALIZATION_ROADMAP.md) for planned visualizations —
-new-vs-old, hot-vs-stable, a "downtown", nested folders, slicing/filtering, and detail windows.
+All six of the visualizations this section once promised as planned have
+shipped, and the legend above is where each one now lives: new-vs-old is
+scaffolding, hot-vs-stable is the crane and the graded rooftop beacon, the
+downtown is glass and an antenna, nested folders are raised plinths one step
+per level, slicing is the filter bar with its result list, and detail is the
+`Open details` report. What is still being worked on is
+[docs/FEATURE_IMPROVEMENTS.md](docs/FEATURE_IMPROVEMENTS.md) — the single
+backlog, 175 items, each with the `file:line` it touches, its size and its
+acceptance criteria. `docs/VISUALIZATION_ROADMAP.md` is the archive of how the
+city got here and is kept as-is for that reason.
 
 ---
 
@@ -523,9 +623,16 @@ still looking down, so nothing jumps.
 
 **City Hall** is the one building that is not a file: it is the repository's own
 report card, standing at the centre of the plan on a plaza the districts are laid
-out around rather than over. It carries the language
-breakdown, the documentation coverage, the district table and the largest files,
-and **clicking any row flies you to that building**.
+out around rather than over. It opens with the **orientation brief** — what this
+repository appears to be, where to start, who to ask, the files to worry about,
+documentation coverage, and the list of signals this particular history could
+not support — then carries the language breakdown, the city-wide health grade
+with the three signals that cost the most points, the district table, the
+**main-sequence A/I chart** (click a point to fly there), the **harbour** and the
+largest files. **Clicking any row flies you to that building.** The brief and
+the "cannot tell you" list are the same objects the City Guide shows, rendered
+by the same `manifest.orientation`; a locked city shows the structure and
+withholds the names.
 
 **Interiors** are built when you enter and destroyed when you leave, at most two
 cached. Each floor shows the source the parser actually measured — sliced by byte
@@ -552,20 +659,63 @@ both.
 **The filter bar is a zoning map.** Type `ext:py`, `name:CLAUDE.md`, `is:test`,
 `loc>500`, `is:hotspot`, `is:cycle` or `-is:doc` into the Filter tab of the guide, and every
 non-matching building fades to ghost grey while the count, total lines and
-district spread of the match are reported live. `district:analyzer`,
-`owner:ada`, `imports:analyzer/health.py` (files that import it),
-`importedby:zion.py` (files it imports), `cx>=15`, `fanin>10`, `fanout>5` and
-`delta>50` reach the structure; `is:violation`, `is:untested`, `is:untestedrisk`,
-`is:braced`, `is:drift`, `is:unowned`, `is:added` and `is:grown` the new signals;
-`impact>20`, `fixes>3`, `debt>5`, `is:bugprone`, `is:debt`, `is:codes` and
-`zone:pain` / `zone:useless` the third layer;
-`OR` joins alternatives (`is:hotspot is:untested OR is:cycle`). The chips underneath fill it
-for you from the repo's own top languages, archetypes and special files
-(READMEs, `CLAUDE.md`, license, `Dockerfile`, CI configs). A colour-by dropdown
-next to it re-tints the whole city by archetype, health, language, author, era,
-heat, centrality, instability, test links, branchiest function, blast radius,
-fix commits, change since the baseline, or one author's territory; the key under it counts the buildings on
+district spread of the match are reported live — and the matches themselves are
+listed underneath, ranked, click to fly.
+
+The words, in the groups they answer:
+
+| Group | Words |
+|---|---|
+| what a file **is** | `ext:` `lang:` `name:` `path:` `archetype:` `under:` |
+| **people** | `owner:` (`author:`) |
+| **where it sits** | `district:` (`folder:`) `zone:pain` `zone:useless` `grade:A`…`F` |
+| **its relationships** | `imports:` `importedby:` `testfloors~:` (`symbol:`) |
+| **how big** | `loc>` `age` `heat` `cx` (`complexity`) `fanin` `fanout` `delta` `impact` `fixes` `trend` `debt` (`todo`) `depth` |
+| **how it is written** | `doc` (`docratio`) `own` (`ownership`) `gini` `bus` (`busfactor`) `commits` `churn` `revert` `instab` (`instability`) `cyc` (`cyclesize`) |
+| **`is:` flags** | `test doc binary ruin data hot new downtown soletenant hotspot oversized orphan cycle knowledge violation untested untestedrisk drift added grown shrunk braced unowned bugprone debt todo codes defect rising hub clone hiddencoupling warming cooling deep zombie revertheavy solefloor` |
+
+`doc` and `own` are the headline numbers that were on the building record and in
+the inspector long before they were queryable: `doc<0.2` is "undocumented
+bulk", `own>0.9` is a sole tenant, `gini>0.6` is authorship spread unevenly
+across one file, `bus<2` is a bus factor of one, `revert>0.25` is a quarter of a
+file's history taken back, and `cyc>3` is the size of the import cycle it sits
+in. `testfloors~:parse_query` finds a file by the name of one of its top-level
+definitions and `symbol:` is the shorter spelling. `grade:A` gives a folder's
+letter and `under:analyzer` every file in a sub-folder, so both are the same
+kind of word as `district:`; neither is a column in `index.json`, and both are
+resolved in the viewer against the manifest instead.
+
+`is:codeviolation` is an **accepted spelling** of `is:codes`, not a second
+signal — it reads the way the legend's own wording does and means exactly the
+same thing. `OR` joins alternatives (`is:hotspot is:untested OR is:cycle`) and
+`-` negates.
+
+**The query words list is generated, not written by hand.** Under the search
+box, *Query words* is built by `main.js::renderFilterHelp` from
+`viewer/js/facets.js`: the `HELP` table plus every key in `FLAG_BITS`,
+`FLAG_BITS2` and `FLAG_ALIASES`. A hand-written duplicate is exactly what rotted
+before, so there is not one — the self-test `filter-help-complete` reads the
+rendered list back out of the DOM and fails if the module understands a word the
+help does not describe.
+
+**Two bitmasks, because one ran out.** `index.json` carries `flags` and
+`flags2`. The first is full: `1 << 31` is `-2147483648` in JavaScript, so a bit
+there would sign-extend through the `&` that reads the column and every other
+bit would read wrong. `flags2` starts again at bit 0. Python is authoritative —
+a bit the emitter adds is legal in the browser before `facets.js` has caught up,
+and a word with no bit simply matches nothing, as an unknown `is:` word always
+has. If the two ever disagree, the Python name wins.
+
+The chips underneath fill the query for you from the repo's own top languages,
+archetypes and special files (READMEs, `CLAUDE.md`, license, `Dockerfile`, CI
+configs), and the **histogram chips** beside them are p50/p80/p95 of this
+repository's own values for the numeric dimensions — each chip is a real query,
+not a decorative label. A colour-by dropdown next to it re-tints the whole city
+by archetype, health, language, author, era, heat, centrality, instability, test
+links, branchiest function, blast radius, fix commits, change since the
+baseline, or one author's territory; the key under it counts the buildings on
 screen in each band.
+
 
 **New buildings wear scaffolding.** A file born in the newest slice of the
 repo's own history (at least 30 days, or the newest 10% of its lifetime,
@@ -583,10 +733,18 @@ rendered as a glass tint and an antenna. A district whose downtown density is
 at least twice the city's own average is a CBD, called out in its inspector
 and detail report.
 
-**"Open details"** on any building or district's inspector panel opens a report
-window (a new tab, or an in-page overlay in a `--single-file` build) with the
-full metric set, its floors, its co-changed files, and — for a district — its
-largest files, each one click away from flying the main view to it.
+**"Open details"** on any building or district's inspector panel opens the full
+metric set, its floors, its co-changed files, and — for a district — its largest
+files, each one click away from flying the main view to it. It opens as an
+**in-page overlay** (`#detail-overlay`), in every build. The tree also ships a
+standalone `detail.html` page — `viewer/detail.html`, copied to the output
+directory as `detail.html`, reachable by opening it directly or by
+`detail.html?b=<id>` / `?d=<id>` — but the button never navigates to it: a
+`--single-file` build has no second document to link to and `file://` cannot be
+relied on to navigate between two local documents, so the same
+`viewer/js/detail.js` renderer is used in-page in both cases. A file clicked
+inside the overlay posts a `fly` message on a `BroadcastChannel`, so the main
+view moves without a page load.
 
 ---
 
@@ -615,6 +773,37 @@ building moved.
 The legend stays readable while locked, deliberately: it describes what the city
 *means*, which is public schema. Notes and statistics describe the repository, so
 they stay encrypted.
+
+**What `--encrypt` does not cover — the leak surface, exactly.** Encryption is
+opt-in and it is not total. It is worth being precise about which files hold
+plaintext repository data even in a locked city, because that is the scope a
+security-minded reader needs:
+
+| File | Encrypted under `--encrypt`? |
+|---|---|
+| `strings.bin` — every name, path, author, docstring, commit subject, debt-marker text | **yes** |
+| `f/<id>.json` — per-floor detail | **yes** |
+| `f/<id>.src` — the raw source bodies behind the interiors | **yes** |
+| `city.json` — geometry, ids, flag bitmasks, index column names, the legend | no — by design, it *is* the shape of the city |
+| `d/<id>.json` — per-district chunks | no — building ids and measurements, byte-identical to the plain build |
+| `index.json` — the whole-repository filter table | no — numeric and flag columns, plus a `name` and `path` column reading through the *encrypted* string table |
+| `bridges.json` — co-change pairs | no — building id pairs |
+| `imports.json` — import edges | no — building id triples |
+| **`ext.bin` — the extension table** | **no, deliberately and permanently** |
+| `summary.json` — the per-build totals | no — counts, plus paths HMAC-keyed with the passphrase |
+| `census.json` — the last 30 builds' totals | no — counts only, never a path |
+
+`ext.bin` is the one leak that is a *choice* rather than a consequence. It is a
+small, always-plaintext string table of file **extensions** (`.py`, `.md`,
+`.ts`…), written by `analyzer/emit.py` next to the index. It exists so `ext:py`
+keeps working in a locked city: a filter the reader cannot run is not a
+protected feature, it is a broken one. An extension is not a filename, so
+withholding it behind the vault would buy no privacy — it would only make the
+locked city unable to answer a question about its own shape. That reasoning is
+the analyzer's, and it is the whole of the leak: **an attacker reading a locked
+city learns which extensions the repository contains, and nothing about which
+files use them.** If that is unacceptable for a particular repository, do not
+build it with `--encrypt` and share the directory.
 
 ### Why the cipher is written out by hand
 
@@ -756,8 +945,27 @@ the viewer and the ground the analyzer kept clear cannot drift apart.
 
 ---
 
-## Opening a city without a server
+## URL parameters
 
+Everything below is read once at load in `viewer/js/main.js`; nothing else in
+the address bar is interpreted, so an unknown parameter is inert rather than an
+error. The reader's own state — camera, filter, lens, selection and History date
+— travels in the **fragment**, not the query, and round-trips through *Copy view
+link*.
+
+| Parameter | Effect |
+|---|---|
+| `?selftest=1` | run the scripted pass and print `ZION_SELFTEST {…}` into `<pre id="selftest">` and the document title. Also pins the colour lens to `archetype` and starts with no archetype switched off, so the result is the same on every repository. This is the number the verification section quotes |
+| `?bench=1` | the scale benchmark: report draw calls, resident counts and chunk counts as `ZION_BENCH {…}` |
+| `?maxres=N` | cap the resident building working set at `N`. The benchmark needs it: software rendering in headless Chrome cannot carry a 20,000-building working set with shadows on |
+| `?shadows=0` | build with shadows off, for the same reason |
+| `?capture=1` | `preserveDrawingBuffer: true`, so `tests/capture.py` and any other CDP screenshot can read the canvas back |
+| `?rawkey=<base64url>` | install an already-derived AES key and skip PBKDF2. **Developer and CI only**: it is how the headless self-test exercises the whole decryption chain, because a 310,000-iteration PBKDF2 promise never settles under Chrome's virtual clock. Derive the value with `analyzer.crypto.derive_key` and the manifest's salt. Putting a real key in a URL puts it in shell history and in the browser's history |
+| `?pass=<passphrase>` | unlock with a passphrase. This one is legitimate to use by hand on a locked city, and the user-facing flow is the `U` key, which derives the key in the browser |
+
+---
+
+## Opening a city without a server
 `file://` cannot fetch, and streaming needs `fetch()`, so these two requirements
 cannot both hold in one artifact. Zion ships both halves honestly:
 
@@ -789,8 +997,18 @@ any name appears. This is the natural artifact to share.
 ## How it is verified
 
 ```
-python3 -m unittest discover -s tests -p 'test_*.py'     # 74 tests, stdlib only
+python3 -m unittest discover -s tests -p 'test_*.py'     # 307 tests, stdlib only
 ```
+
+307 across 16 modules, 85 s on a laptop. Reproduce it exactly:
+
+```
+python3 -m unittest discover -s tests -p 'test_*.py' | tail -3
+grep -c "^    def test_" tests/test_*.py
+```
+
+The second command is the count that has to agree: 16 files, 307 test methods,
+no test runner dependency.
 
 **Analyzer.** Golden tests build a committed fixture repository of known shape and
 assert its city: four districts, a Town Hall in `alpha` and not in `beta`, a park
@@ -830,29 +1048,75 @@ because "it renders" is not the same as "it works":
   --virtual-time-budget=60000 --dump-dom "http://127.0.0.1:PORT/?selftest=1"
 ```
 
-which returns `ZION_SELFTEST {…}` containing 73 checks: walk gravity (simulated
-until the player actually comes to rest on a surface), a collision test that
-drives the player into a building and asserts they stop outside it, drag-to-look
-rotating the camera without capturing the pointer or opening the inspector, a
-click on a building's projected position opening it, hover reporting the same
-building that the click then acts on, interior floors and source, an interior
-wall texture confirmed to contain rendered text, City Hall's clickable rows,
-teleport, the tour and its caption, hover/click agreement, district hover and
-district click, the tour's dwell share and district highlight, the City Guide
-covering every legend entry with its switches actually reaching the geometry, a
-guide row expanding into its explanation and highlighting its buildings, one road
-mesh per road class and one plinth per region, the inspector explaining a
-building's floors with its architect's notes, the health lens and Health tab, and
-that the level of detail follows the camera (fly past the LOD radius and the
-nearest building must be in the near tier, not a far-tier box), the hover
-pipeline surviving every target kind it can be handed (a region, which crashed
-the outline pass), and the draw-call budget.
+which returns `ZION_SELFTEST {…}` containing **117 results on a plain city** (120 on a locked one opened without a passphrase, where 8 of them report themselves as not run because the city cannot evaluate them), 124 on an encrypted one opened with `&rawkey=`,
+every step name distinct, 117 passing. Reproduce it with:
+
+```
+python3 zion.py build . -o /tmp/zion-city
+(cd /tmp/zion-city && python3 -m http.server 8815 --bind 127.0.0.1) &
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --headless=new --enable-unsafe-swiftshader --virtual-time-budget=60000 \
+  --dump-dom "http://127.0.0.1:8815/?selftest=1" | grep -o 'ZION_SELFTEST {.*}' | head -c 200
+```
+
+Where 117 comes from, so the number can be re-derived rather than trusted: the
+harness declares **121 distinct `check()` names** across 126 call sites in
+`viewer/js/main.js::runSelfTest`. **Nine of them are `vault-*`** and live inside
+the `if (encrypted)` branch, so eight of those are encrypted-only. One of the
+nine, `vault-detected`, runs on every city — it asserts the viewer noticed
+whether it is locked at all, which is true in both directions. That leaves 113
+literal steps a plain city reaches. Four more are emitted without a literal
+call site: `dom-probe` is pushed directly, and `legend-zombie`,
+`legend-reverts` and `legend-cohesion` come from a loop over the three legend
+rows that gained a real layer. 113 + 4 = **117**. To count them without running
+a browser:
+
+```
+grep -o "check('[^']*'" viewer/js/main.js | sed "s/check('//;s/'$//" | sort -u | wc -l   # 121
+grep -c "check('" viewer/js/main.js                                                    # 126 call sites
+grep -o "check('vault-[^']*'" viewer/js/main.js | sort -u                               # the 9
+```
+
+An encrypted city opened with `&rawkey=` runs all 124: the same 117 plus the
+eight `vault-*` steps that only a locked city can reach.
+
+What the 117 cover: walk gravity (simulated until the player actually comes to
+rest on a surface), a collision test that drives the player into a building and
+asserts they stop outside it, drag-to-look rotating the camera without capturing
+the pointer or opening the inspector, a click on a building's projected position
+opening it, hover reporting the same building that the click then acts on,
+interior floors and source, an interior wall texture confirmed to contain
+rendered text, City Hall's clickable rows, teleport, the tour and its caption,
+the tour's dwell share and district highlight, hover/click agreement, district
+hover and district click, the City Guide covering every legend entry with its
+switches actually reaching the geometry, a guide row expanding into its
+explanation and highlighting its buildings, one road mesh per road class and
+one plinth per region, the inspector explaining a building's floors with its
+architect's notes, the health lens and Health tab, that the level of detail
+follows the camera (fly past the LOD radius and the nearest building must be in
+the near tier, not a far-tier box), the hover pipeline surviving every target
+kind it can be handed (a region, which crashed the outline pass), the filter
+result list, the relationship key, `grade:` and `under:` queries, the generated
+`#filter-help` read back out of the DOM, the orientation brief on a locked city,
+and the draw-call budget.
+
+Two of those are the ones worth knowing about, because they are rules rather
+than features. `lod-follows-camera` guards an invariant that a static assertion
+would miss. And a self-test that stops early with **no** failures is itself a
+failure, so every promise the harness awaits is bounded — the History slider's
+coalesced `setTimeline` is raced against a timeout for exactly that reason.
 
 `--enable-unsafe-swiftshader` is required. Without it, headless Chrome reports
 `NO_WEBGL` and renders nothing, which is a silent failure rather than an error.
+Frame times are not published from these runs: `--virtual-time-budget` freezes
+the clock during a synchronous render loop, so `performance.now()` deltas come
+back as `0`. The same freeze is why `tour-no-jumps`, which asserts the tour never
+teleports, can read red under `--dump-dom` on an unmodified tree while passing
+under a wall-clock driver. Draw calls and resident counts are the deterministic
+gates.
 
 **The HUD itself** needs eyes, not assertions: contrast is the one property none
-of those 73 checks measures. Chrome's `--screenshot` flag cannot capture this
+of those 117 checks measures. Chrome's `--screenshot` flag cannot capture this
 viewer at all — the frame loop never lets `--virtual-time-budget` expire, so the
 process hangs — so `tests/capture.py` drives Chrome over the DevTools Protocol,
 waits on wall-clock time, and runs a snippet before capturing (opening the
@@ -911,33 +1175,67 @@ python3 zion.py build bench/tmp/repo-50000 -o /tmp/zion50k
 ## Repository layout
 
 ```
-zion.py                  CLI: build | serve | stats | bench
+zion.py                  CLI: stats | build | serve | report | bench
 analyzer/
   walk.py                git-first file enumeration
   parse/                 python_ast · notebook · brace · markup · tabular
+                         · filenames (test/config name classification)
   gitmeta.py             one `git log --numstat` pass → authorship, churn,
-                         recency, co-change coupling, fix commits
+                         recency, co-change coupling, fix and revert commits
   metrics.py             per-file metrics, confidence and degeneration rules
   health.py              architect's signals: hotspots, knowledge risk,
                          oversized, orphans, import cycles, defect-prone,
-                         trend, hubs, import depth
-  architecture.py        folder coupling, layering, hidden coupling,
-                         main sequence, coordination cost
+                         trend, hubs, import depth, blast radius, zombies
+  owners.py              recency-weighted experts, author shares and Gini,
+                         CODEOWNERS parsing and drift
+  testmap.py             test→source links by import and by name stem,
+                         per-floor test attribution
+  deps.py                third-party trade: undeclared and unused packages
   clones.py              clone twins by winnowed fingerprints
   grades.py              A-F health grade per folder, now and at the baseline
+  architecture.py        folder coupling, layering, hidden coupling,
+                         main sequence, coordination cost
   layout.py              district depth rule, nested treemap, road classes,
                          region plinths, building grid
+  history.py             summary.json, the delta baseline, the census
   crypto.py              AES-256-GCM + PBKDF2, WebCrypto-compatible framing
-  emit.py                manifest, chunks, floor detail, string table, inlining
+  emit.py                the emit contract: LEGEND_SPEC, flags, INDEX_COLUMNS,
+                         the manifest, chunks, floor detail, string table
+  report.py              the same analysis as Markdown/JSON for `zion.py report`
 viewer/
-  index.html · css/hud.css
-  js/  main · loader · city · stream · interior · cityhall/tour · cameras
-       · collision · inspector · labels · minimap · palette · selection · sky · vault
+  index.html · detail.html · css/hud.css
+  js/  main · loader · city · stream · interior · tour · cameras
+       · collision · inspector · detail · labels · minimap · palette
+       · selection · shapes · primitives · facade · sky · notes · views
+       · facets · vault
        parts/ massing · civic · construction · parks · beacons · health
+             · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   139 stdlib tests + committed fixture repositories
+tests/                   307 stdlib tests + committed fixture repositories
 bench/                   synthetic repository generator and measured results
 ```
+
+Two notes on that tree, because both were once wrong in this file. There is no
+`viewer/js/cityhall/` module and there never was: **`CityHall` is a class in
+`viewer/js/tour.js:20`** and the geometry that builds the landmark is
+`createCityHall` in `viewer/js/city.js:3173`. And `parts/structure.js` is not
+an afterthought — it carries the geometry for **eight** legend rows' worth of
+props: the no-entry sign, the traffic cones, the cross-bracing, the survey
+stake, the owner notice, the note pin, the smoke plume, the potholes, the debt
+tag, the debt haze, the debt pin, the kerb segment, the hazard kerb, the hub
+collar, the code notice, the defect lamp and the zombie and revert marks.
+
+**Line counts come in two conventions, and both are right.** `bench/results.md`
+reports **logical** lines — code only, blanks and comments excluded, the number
+the city's heights are built from. The `zion.py stats` output quoted under
+*The reference repositories* below reports **physical** lines — every line in
+the file, which is what `wc -l` reports. So `macro-harness` is 2,562 logical and
+3,066 physical, and `interactive-courses` is 155,157 logical and 152,491
+physical in HTML alone; neither document is wrong, the labels were just missing,
+which is why they looked like they disagreed. The two only ever converge by
+accident, because a repository can be mostly comments (logical far below
+physical) or mostly generated data (logical above, and for a data file the unit
+is rows, not lines).
 
 **Nothing is committed as a generated demo city.** Both example repositories live
 outside this one and are analyzed by path on demand, so a fresh clone contains

@@ -1,17 +1,18 @@
 """Brace-family scanner for js/ts/jsx/tsx/java/go/c/cpp/cs/rs/kt/swift/php/scala.
 
-This is a **heuristic**.  It strips strings and comments with a small state
-machine, tracks brace depth, and regex-matches declarations that sit at depth 0.
-That is enough to count floors and comment ratio honestly; it is not an AST and
-must not be trusted for anything semantic.  Results carry
-``confidence="medium"`` to say so out loud.
+This is a **heuristic**.  It strips strings, comments and (in js/ts) regex
+literals with a small state machine, tracks brace depth, and regex-matches
+declarations at the shallowest depth that has any.  That is enough to count
+floors and comment ratio honestly; it is not an AST and must not be trusted for
+anything semantic.  Results carry ``confidence="medium"`` to say so out loud,
+and ``"low"`` when a floor's extent could not be bounded (see FLOOR_SPAN_CAP).
 """
 
 from __future__ import annotations
 
 import re
 
-from . import DEBT_MARKER, Floor, ParseResult, _shorten
+from . import DEBT_MARKER, Floor, ParseResult
 
 STRING_QUOTES = {'"', "'", "`"}
 
@@ -46,6 +47,14 @@ _RE_METHOD_FORM = re.compile(
 
 METHOD_FORM_LANGS = {"java", "csharp", "cpp", "c", "dart", "groovy", "scala", "kt", "kotlin"}
 
+# How far the search for a floor's closing brace may walk.  Normally it stops
+# at the next line back at base depth, which costs one line per floor; when
+# the braces never balance it would instead run to EOF and be paid again by the
+# complexity pass, once per floor.  The ceiling makes that a constant per
+# floor.  A body that hits it is reported truncated and the file drops to
+# "low" confidence rather than claiming a span it did not read.
+FLOOR_SPAN_CAP = 2000
+
 # Keywords that a method-form match must not be mistaken for.
 _CONTROL = {
     "if", "for", "while", "switch", "catch", "return", "do", "else", "case", "new",
@@ -53,16 +62,76 @@ _CONTROL = {
     "await", "yield", "assert", "sizeof", "namespace",
 }
 
+# --------------------------------------------------------------------------
+# Regex literals (js/ts only)
+# --------------------------------------------------------------------------
+
+# Only these languages spell a regex as `/…/`; in C/Java/Go a `/` is always
+# division or a comment, so the branch below never runs for them.
+REGEX_LANGS = {"javascript", "typescript"}
+
+# A `/` that can only be division opens nothing.  Everything else may start a
+# regex literal -- including after a keyword that takes an expression
+# (`return /x/`) -- which is the best a scanner can do without parsing.
+_REGEX_PRECEDING = {
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+    "case", "do", "else", "yield", "await", "throw",
+}
+_WORD_CHARS = "_$"
+
+
+def _ends_expression(last_char: str, last_word: str) -> bool:
+    """True when a `/` here is division rather than the start of a regex.
+
+    Whitespace is not part of the answer, so the caller tracks the last
+    non-space character.  An empty one (start of file) may be a regex.
+    """
+    if last_word in _REGEX_PRECEDING:
+        return False
+    return bool(last_char) and (last_char.isalnum() or last_char in "_$)]}\"'`")
+
+
+def _regex_end(source: str, start: int) -> int:
+    """Index just past the `/…/` literal opening at `start`, else -1.
+
+    A regex literal cannot span lines and cannot be unterminated, so a newline
+    or the end of the file before the closing slash means this `/` was
+    division after all -- the caller falls back rather than swallowing the rest
+    of the file.  A `/` inside a character class is an ordinary member.
+    """
+    i = start + 1
+    n = len(source)
+    in_class = False
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "\n":
+            return -1
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "/":
+            return i + 1
+        elif ch == "[":
+            in_class = True
+        i += 1
+    return -1
+
 
 def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], int]:
     """Return (masked lines, depth at start of each line, pure-comment lines,
     debt markers written inside comments).
 
-    Strings and comments are replaced by spaces while newlines are preserved, so
-    offsets stay aligned with the original source and regex matching cannot see
-    a declaration inside a string literal.
+    Strings, comments and js/ts regex literals are replaced by spaces while
+    newlines are preserved, so offsets stay aligned with the original source
+    and regex matching cannot see a declaration inside a literal.  Braces in a
+    regex (`/[{}]/`, `s.replace(/{/g, "")`) must be masked too, or they move the
+    depth and drop every declaration after them.
     """
     hash_comments = language in {"php", "perl", "shell", "ruby", "python", "r"}
+    regex_langs = language in REGEX_LANGS
     out: list[str] = []
     depth_at_line: list[int] = []
     comment_only: set[int] = set()
@@ -75,6 +144,9 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
     line_has_code = False
     line_has_comment = False
     depth_at_line.append(0)
+    # The last piece of code seen, to tell a regex literal from a division.
+    last_char = ""
+    last_word = ""
 
     def newline() -> None:
         nonlocal line, line_has_code, line_has_comment
@@ -113,6 +185,17 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
             i += 2
             debt += len(DEBT_MARKER.findall(source, start, min(i, n)))
             continue
+        if ch == "/" and regex_langs and not _ends_expression(last_char, last_word):
+            end = _regex_end(source, i)
+            if end > 0:
+                # A regex literal holds no newline, so spaces keep the line
+                # offsets intact.
+                out.append(" " * (end - i))
+                line_has_code = True
+                last_char = ""
+                last_word = ""
+                i = end
+                continue
         if ch in STRING_QUOTES:
             quote = ch
             i += 1
@@ -125,7 +208,7 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
                     i += 1
                     break
                 if cur == "\n":
-                    # Unterminated string (or a regex literal): stop at line end.
+                    # Unterminated string: stop at line end.
                     newline()
                     i += 1
                     if quote != "`":
@@ -133,6 +216,8 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
                     continue
                 i += 1
             line_has_code = True
+            last_char = quote
+            last_word = ""
             continue
         if ch == "{":
             depth += 1
@@ -140,6 +225,11 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
             depth = max(0, depth - 1)
         if not ch.isspace():
             line_has_code = True
+            if ch.isalnum() or ch in _WORD_CHARS:
+                last_word += ch
+            else:
+                last_word = ""
+            last_char = ch
         out.append(ch)
         i += 1
 
@@ -166,13 +256,25 @@ def _relative_imports(source: str) -> list[str]:
 # The other half: bare specifiers (`'react'`, `'@scope/pkg/sub'`, `'node:fs'`)
 # are packages from outside the repository -- its external trade. Reduced to
 # the package name (`@scope/pkg`, `lodash`), which is what a manifest declares.
+#
+# The first alternative's run between `export` and `from` is **bounded**.  Left
+# unbounded it is quadratic on an ordinary repository: a generated module is
+# thousands of quote-free `export const x = compute(1);` lines, and at each of
+# them the lazy run walks the whole rest of the file looking for a `from` that
+# is not there.  A real `from` clause is on the same line as its `import`, or a
+# short braced list below it; 200 characters covers that and bounds the work
+# per start position at a constant.
 _RE_BARE_IMPORT = re.compile(
-    r"""(?:^|[\s;])(?:import|export)\s[^'"]*?from\s+['"]([^'"./][^'"]*)['"]"""
+    r"""(?:^|[\s;])(?:import|export)\s[^'"]{0,200}?from\s+['"]([^'"./][^'"]*)['"]"""
     r"""|(?:^|[\s;])import\s+['"]([^'"./][^'"]*)['"]"""
     r"""|\brequire\(\s*['"]([^'"./][^'"]*)['"]\s*\)"""
     r"""|\bimport\(\s*['"]([^'"./][^'"]*)['"]\s*\)""",
     re.MULTILINE,
 )
+# A specifier is named by a quote and reached through one of these three words,
+# so a source with none of them cannot produce a package however the pattern
+# above is written.  Substring tests over the source, so linear.
+_BARE_HINTS = ("import", "export", "require")
 
 
 def package_name(spec: str) -> str:
@@ -184,6 +286,16 @@ def package_name(spec: str) -> str:
 
 
 def _bare_packages(source: str) -> list[str]:
+    """The packages a js/ts source imports by bare specifier, in first-seen order.
+
+    The two guards are what a generated module needs: it is long, and it is
+    mostly quote-free, so the pattern has nothing to latch onto and every start
+    position is a full-length retry.
+    """
+    if "'" not in source and '"' not in source:
+        return []
+    if not any(hint in source for hint in _BARE_HINTS):
+        return []
     found = []
     for match in _RE_BARE_IMPORT.finditer(source):
         spec = next(g for g in match.groups() if g)
@@ -191,10 +303,6 @@ def _bare_packages(source: str) -> list[str]:
         if name and name not in found:
             found.append(name)
     return found
-
-
-# A class-kind floor whose declaration names an interface-like form.
-_RE_ABSTRACT_DECL = re.compile(r"\b(?:interface|trait|protocol)\s|\babstract\s+(?:\w+\s+)*class\s")
 
 
 # Keyword-count complexity heuristic, applied to a floor's own masked line
@@ -285,27 +393,33 @@ def parse_brace(source: str, language: str) -> ParseResult:
     # at depth 0.  Wrapping everything in an IIFE -- `(function (global) { ... })`
     # -- is extremely common in browser JS, and a strict depth-0 rule reports
     # zero floors for a 1,384-line module.
+    confidence = "medium"
     if candidates:
         base = min(depth for depth, _ in candidates)
+        last_line = len(lines) + 1
 
-        def block_end(start_line: int) -> int:
-            """First line after `start_line` where the body has closed again.
+        def block_end(start_line: int) -> tuple[int, bool]:
+            """First line after `start_line` where the body has closed again,
+            and whether the walk stopped at the span cap instead of at EOF.
 
             Gives each function a real extent rather than a single line, so an
             interior can show the function body and not just its signature.
             """
-            for line_no in range(start_line + 1, len(depth_at_line) + 1):
+            limit = min(last_line, start_line + FLOOR_SPAN_CAP)
+            for line_no in range(start_line + 1, limit + 1):
                 if depth_of(line_no) <= base:
-                    return line_no
-            return len(lines) + 1
+                    return line_no, False
+            return limit, limit < last_line
 
         for depth, floor in candidates:
             if depth != base:
                 continue
-            floor.end_line = block_end(floor.line)
+            floor.end_line, capped = block_end(floor.line)
             floor.loc = max(1, floor.end_line - floor.line)
             floor.complexity = _complexity_of_lines(masked_lines, floor.line, floor.end_line)
             floor.is_entrypoint = floor.name in ("main", "run")
+            if capped:
+                confidence = "low"
             floors.append(floor)
 
     class_count, abstract = _abstractness(masked_lines, language)
@@ -316,7 +430,7 @@ def parse_brace(source: str, language: str) -> ParseResult:
         floors=floors,
         comment_lines=comment_lines,
         doc_lines=comment_lines,
-        confidence="medium",
+        confidence=confidence,
         imports=_relative_imports(source) if is_js else [],
         packages=_bare_packages(source) if is_js else [],
         debt_markers=debt,

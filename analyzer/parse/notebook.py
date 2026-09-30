@@ -4,6 +4,12 @@ Notebook bytes are a lie.  A notebook that is 4.9 MB on disk can hold 115 lines
 of actual code, because the rest is base64 PNG output.  Height therefore comes
 from *cell source* only, and outputs are never even looked at.
 
+A *logical line* here is a non-blank line of a code cell that is not a ``#``
+comment -- so a cell docstring counts as code, unlike python_ast.py, which
+subtracts docstring bodies from a module.  A cell is a fragment with no module
+docstring, and the string that opens it is usually a markdown header written in
+triple quotes, not documentation anyone asked for.
+
 Note: neither reference repository contains a notebook, so this parser is proven
 by fixtures rather than by the demo cities.
 """
@@ -16,6 +22,7 @@ from . import Floor, ParseResult, _shorten
 
 
 def _logical_lines(source: str) -> int:
+    """Non-blank, non-comment lines of one cell's source."""
     count = 0
     for line in source.splitlines():
         stripped = line.strip()
@@ -42,12 +49,6 @@ def parse_notebook(source: str) -> ParseResult:
     code_loc = 0
     code_comments = 0
     markdown_lines = 0
-    kernel = ""
-    meta = doc.get("metadata")
-    if isinstance(meta, dict):
-        kernelspec = meta.get("kernelspec")
-        if isinstance(kernelspec, dict):
-            kernel = kernelspec.get("language") or kernelspec.get("name") or ""
 
     for cell in cells:
         if not isinstance(cell, dict):

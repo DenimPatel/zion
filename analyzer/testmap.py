@@ -27,10 +27,20 @@ from .health import _is_code
 
 BRACE_COMPLEXITY = 15
 # Languages that are markup, data or configuration rather than code with behaviour to test.
+# A `.sql` migration, a `.sh` installer and a `.vue`/`.svelte` component are all
+# deployed code, but the parsers have no floors for them and no test in such a
+# repository names them, so treating them as source only paints a whole
+# infrastructure district as untested. (`.tf`/`.bicep` are not in the parsers'
+# extension table at all, so they already read as `unknown` and are below.)
 NOT_SOURCE = {
     "markdown", "text", "html", "css", "json", "jsonl", "yaml", "toml", "ini", "conf", "xml",
-    "csv", "tsv", "data", "notebook", "docker", "make", "unknown",
+    "csv", "tsv", "data", "notebook", "docker", "make", "unknown", "sql", "shell", "vue", "svelte",
 }
+# How many floors a building's list of tested (or untested risky) floors carries.
+FLOOR_LIMIT = 20
+# A test file is read once, and never past this many bytes.
+TEST_SOURCE_BYTES = 1_000_000
+_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 
 
 def test_stem(name: str) -> str:
@@ -62,6 +72,62 @@ def _common_prefix(a: str, b: str) -> int:
     return count
 
 
+def _stem_of(record) -> str:
+    return os.path.splitext(record.name)[0].lower()
+
+
+def _name_links(test, by_stem: dict[str, list], by_language: dict[str, list]) -> list:
+    """The source files a test's *name* points at, exact match first.
+
+    An exact stem (`test_layout.py` -> `layout.py`) is what the name means, and
+    when several folders hold that stem the ones nearest the test win. When they
+    all tie -- the `utils.py` in every package of a monorepo -- the stem names
+    nothing in particular, so nothing is linked rather than everything. Only
+    then is a prefix match allowed, and only where exactly one source file's
+    stem the test's stem starts with, in the test's own language.
+    """
+    stem = test_stem(test.name)
+    if not stem:
+        return []
+    exact = [o for o in by_stem.get(stem, ()) if o.language == test.language]
+    if exact:
+        if len(exact) == 1:
+            return exact
+        scored = [(_common_prefix(test.rel, o.rel), o) for o in exact]
+        best = max(score for score, _ in scored)
+        winners = [o for score, o in scored if score == best]
+        return winners if len(winners) < len(exact) else []
+    prefix = [
+        o for o in by_language.get(test.language, ())
+        if _stem_of(o) != stem and stem.startswith(_stem_of(o))
+    ]
+    return prefix if len(prefix) == 1 else []
+
+
+def _test_words(test) -> set[str]:
+    """The identifiers a test file mentions, read from its own source.
+
+    There is no identifier set on the record -- `parse_text` does not keep one --
+    so this is the one place that re-reads a file, and only for a test that
+    actually links somewhere, and never past `TEST_SOURCE_BYTES`.
+    """
+    try:
+        with open(test.abspath, "rb") as fh:
+            source = fh.read(TEST_SOURCE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return set()
+    return {word.lower() for word in _IDENTIFIER.findall(source)}
+
+
+def _floor_tested(floor, words: set[str]) -> bool:
+    """A floor is tested when a linked test names it: `render`, `render_markdown`
+    and `Widget::render` (brace parsers) all count.  Names under three
+    characters are not counted, because `id`, `ok` and `f` name a test's own
+    locals more often than a function."""
+    candidates = [floor.name] + [part for part in re.split(r"[.:/]+", floor.name) if part]
+    return any(candidate.lower() in words for candidate in candidates if len(candidate) >= 3)
+
+
 def _is_source(record) -> bool:
     return (
         _is_code(record)
@@ -78,14 +144,18 @@ def finalize_tests(analysis) -> None:
     by_rel = {f.rel: f for f in files}
     sources = [f for f in files if _is_source(f)]
     by_stem: dict[str, list] = {}
+    by_language: dict[str, list] = {}
     for record in sources:
-        by_stem.setdefault(os.path.splitext(record.name)[0].lower(), []).append(record)
+        by_stem.setdefault(_stem_of(record), []).append(record)
+        by_language.setdefault(record.language, []).append(record)
 
     for record in files:
         record.tested_by = []
         record.is_tested = False
         record.is_untested = False
         record.untested_risk = False
+        record.tested_floors = []
+        record.untested_risky_floors = []
         # Functions and methods only: a class's count is the sum of its methods
         # where the parser could not split them, which is not "one definition".
         record.brace_complexity = max(
@@ -100,13 +170,9 @@ def finalize_tests(analysis) -> None:
             other = by_rel.get(target)
             if other is not None and _is_source(other) and not target.endswith("__init__.py"):
                 linked.add(target)
-        stem = test_stem(test.name)
         # A name only links within one language: test_health.py is not about health.js.
-        options = [o for o in by_stem.get(stem, ()) if o.language == test.language] if stem else []
-        if options:
-            best = max(_common_prefix(test.rel, o.rel) for o in options)
-            linked.update(o.rel for o in options if _common_prefix(test.rel, o.rel) == best)
-        for rel in linked:
+        linked.update(o.rel for o in _name_links(test, by_stem, by_language))
+        for rel in sorted(linked):
             by_rel[rel].tested_by.append(test.rel)
 
     for record in sources:
@@ -121,4 +187,36 @@ def finalize_tests(analysis) -> None:
         for record in sources:
             record.is_untested = not record.is_tested
             record.untested_risk = record.is_untested and (record.is_hotspot or record.is_oversized or record.downtown)
+        _attribute_floors(sources, by_rel)
     flags.complexity = any(r.is_braced for r in files)
+
+
+def _attribute_floors(sources: list, by_rel: dict) -> None:
+    """Which of a file's own floors its tests actually name.
+
+    A file is tested by the fact that a test exists; a file is *covered* floor by
+    floor, and the floors worth naming are the ones no test mentions -- a 400-line
+    class with one test on its constructor is not a tested class.  The parsers
+    keep no identifier set for a test file, so the only honest source is its own
+    text: it is read once per linked test, bounded by `TEST_SOURCE_BYTES`.
+    """
+    cache: dict[str, set[str]] = {}
+    for record in sources:
+        if not record.tested_by or not record.floors:
+            continue
+        words: set[str] = set()
+        for rel in record.tested_by:
+            if rel not in cache:
+                cache[rel] = _test_words(by_rel[rel])
+            words |= cache[rel]
+        if not words:
+            continue
+        tested = [fl for fl in record.floors if fl.name and _floor_tested(fl, words)]
+        seen = {id(fl) for fl in tested}
+        record.tested_floors = [fl.name for fl in tested[:FLOOR_LIMIT]]
+        risky = [
+            fl for fl in record.floors
+            if fl.name and id(fl) not in seen and int(fl.complexity) >= BRACE_COMPLEXITY
+        ]
+        risky.sort(key=lambda fl: (-int(fl.complexity), -fl.loc, fl.name))
+        record.untested_risky_floors = [fl.name for fl in risky[:FLOOR_LIMIT]]
