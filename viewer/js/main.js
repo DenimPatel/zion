@@ -2568,10 +2568,24 @@ function escapeHtml(text) {
 function disposeGroup(group) {
   group.traverse((node) => {
     if (node.geometry) node.geometry.dispose();
-    if (node.material) {
-      if (node.material.map) node.material.map.dispose();
-      node.material.dispose();
+    // One material, or a multi-material index array.
+    const materials = node.material
+      ? (Array.isArray(node.material) ? node.material : [node.material])
+      : [];
+    for (const material of materials) {
+      if (material.map) material.map.dispose();
+      // A ShaderMaterial keeps its textures in uniforms, not on `map`.
+      for (const uniform of Object.values(material.uniforms || {})) {
+        if (uniform && uniform.value && uniform.value.isTexture) uniform.value.dispose();
+      }
+      material.dispose();
     }
+    // The shadow pass owns a second material per mesh (`facade.js::
+    // makeMassingDepthMaterial` mints a fresh one every call), and it hangs off
+    // the mesh rather than off `material`. Nothing else reaches it, so a
+    // rebuild that did not dispose it here stranded it -- once per mesh, per
+    // rebuild, and a tour rebuilds about 1.7 times a second.
+    if (node.customDepthMaterial) node.customDepthMaterial.dispose();
   });
 }
 

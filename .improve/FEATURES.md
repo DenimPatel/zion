@@ -1858,3 +1858,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-033
 - **Priority score:** 8
 - **Notes:** Filed by the IMP-033 attempt-2 verifier.
+
+### IMP-141 — Close the two mutation gaps in the disposal tests
+
+- **Status:** TODO
+- **Category:** testing    **Type:** test
+- **Area / files:** `tests/test_architecture.py` (`tests/test_architecture.py:970-1060`, added by IMP-061), `viewer/js/main.js:2568-2590`
+- **Intent:** IMP-061's four source-level tests fail on 5 of the 7 mutations tried, but a verifier found two that stay green: one that **silently restores the exact leak** IMP-061 fixed, and one that produces 83 page errors per session while still passing. A regression test that cannot see the regression it was written for is worse than no test, because it reports confidence it has not earned.
+- **Acceptance criteria:** 1. Each of the two surviving mutations fails at least one test in `tests/test_architecture.py`. 2. The tests assert the *relationship* between minting and freeing (every minted depth material is freed exactly once, on every disposal path), not merely that the strings `customDepthMaterial` and `dispose` appear near each other. 3. `python3 zion.py selftest --check` and `node tools/verify_city.mjs` stay green.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_architecture.py' -q`; re-run the full mutation battery and show 7/7
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-061
+- **Priority score:** 10
+- **Notes:** Filed by the IMP-061 verifier. The full mutation list is in `.improve/reports/verify-IMP-061.md`.

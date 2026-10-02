@@ -158,7 +158,7 @@ roadmap-derived item against `recon-viewer.md` section B, `recon-analyzer.md` an
 | `analyzer/parse/brace.py:51-56` | `_RE_METHOD_FORM` is quadratic on whitespace runs (ReDoS-prone). |
 | `analyzer/parse/tabular.py:124` | Per-character JSON scan. |
 | `analyzer/emit.py:2828,3009` + `:1644` + `:2628` | Manifest built twice, README purpose computed 4×, every file read twice (measured). |
-| `viewer/js/main.js:2568` | `disposeGroup` never disposes `customDepthMaterial`; `viewer/js/facade.js:462` mints one per mesh and the tour rebuilds the city ~1.7 Hz → unbounded leak. |
+| `viewer/js/main.js:2568` | `disposeGroup` never disposes `customDepthMaterial`; `viewer/js/facade.js:462` mints one per mesh and the tour rebuilds the city (measured at ~0.08-0.11 Hz in IMP-061's verification, not the ~1.7 Hz originally claimed) → unbounded leak. |
 | `viewer/js/loader.js:62` | File-supplied `count` → `new Array(count)` with no bound. |
 | `viewer/js/main.js:114` | `setPixelRatio` set once; DPR changes never picked up. |
 | `viewer/js/collision.js:30` | `building.x` unguarded → `NaN` cell key, silently non-solid. |

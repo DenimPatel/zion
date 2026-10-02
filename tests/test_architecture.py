@@ -16,6 +16,7 @@ lines over one window).
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import unittest
 from unittest import mock
@@ -27,6 +28,7 @@ from support import (
     read_bytes,
     read_json,
     read_string_table,
+    read_text,
     resolve,
 )
 
@@ -963,6 +965,99 @@ def summarise(records, by=None, limit=0):
         ranked = ranked[:limit]
     return ranked
 '''
+
+
+def _js_function(source: str, name: str) -> str:
+    """The body of a top-level ``function name(...) { ... }`` in a viewer module.
+
+    Brace-balanced from the declaration, so the test reads the function the
+    viewer actually runs rather than the next 20 lines of the file.
+    """
+    head = re.search(r"^(?:export\s+)?function\s+%s\s*\(" % re.escape(name), source, re.MULTILINE)
+    if head is None:
+        raise AssertionError("no `function %s(` in the module" % name)
+    start = source.index("{", head.end() - 1)
+    depth = 0
+    for index in range(start, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start + 1 : index]
+    raise AssertionError("`function %s(` is never closed" % name)
+
+
+class DepthMaterialDisposalTests(unittest.TestCase):
+    """IMP-061: the shadow pass's own material must die with its owner.
+
+    `facade.js::makeMassingDepthMaterial` mints a *new* `MeshDepthMaterial` on
+    every call and `city.js` hangs it on `mesh.customDepthMaterial`, a slot
+    `disposeGroup` never looked at. `rebuildCity` disposes the previous city on
+    every streaming/LOD rebuild -- rate-limited to about 1.7 a second, which is
+    what a guided tour drives it at -- so the depth material of every mesh of
+    every previous city was stranded.
+
+    The 23 viewer modules have no executable JavaScript suite in this repo
+    (`tools/verify_city.mjs` is the only one, and it needs an emitted city), so
+    this is the check: a source-level pairing of the two facts that have to
+    hold together, or the leak comes straight back.
+    """
+
+    # `X.customDepthMaterial ... .dispose()` on one line -- deleting the dispose
+    # call, or replacing it with a bare reference, fails this.
+    _DISPOSES_DEPTH = re.compile(r"customDepthMaterial[^\n;]*\.dispose\(\s*\)")
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.facade = read_text(os.path.join(ROOT, "viewer", "js", "facade.js"))
+        self.city = read_text(os.path.join(ROOT, "viewer", "js", "city.js"))
+        self.body = _js_function(self.main, "disposeGroup")
+
+    def test_dispose_group_disposes_the_custom_depth_material(self):
+        self.assertIn(
+            "customDepthMaterial",
+            self.body,
+            "disposeGroup never mentions customDepthMaterial",
+        )
+        self.assertRegex(
+            self.body,
+            self._DISPOSES_DEPTH,
+            "disposeGroup reads customDepthMaterial but does not dispose it",
+        )
+
+    def test_dispose_group_handles_a_material_array_and_uniform_textures(self):
+        # The other half of the same traversal: a multi-material mesh, and a
+        # ShaderMaterial whose textures sit in uniforms rather than on `map`.
+        self.assertIn("Array.isArray", self.body, "a material array is not unwrapped")
+        self.assertIn("uniforms", self.body, "a ShaderMaterial's uniforms are not walked")
+        self.assertIn("isTexture", self.body, "a uniform value is not checked for being a texture")
+
+    def test_facade_still_mints_one_depth_material_per_call(self):
+        mint = _js_function(self.facade, "makeMassingDepthMaterial")
+        self.assertIn(
+            "new THREE.MeshDepthMaterial(",
+            mint,
+            "the depth material is no longer allocated per call",
+        )
+        # ...and it is not hoisted into a module-level cache, which would make
+        # "one per mesh" false and make disposing it per mesh wrong.
+        self.assertIsNone(
+            re.search(r"^(let|const|var)\s+\w*DepthMaterial", self.facade, re.MULTILINE),
+            "the depth material is cached at module scope, so it is not one per mesh",
+        )
+
+    def test_every_depth_material_is_owed_to_the_disposal_group(self):
+        """Each assignment site in `city.js` is a per-mesh one this test knows."""
+        sites = re.findall(r"^\s*(\w+)\.customDepthMaterial = (\w+)\(.*$", self.city, re.MULTILINE)
+        self.assertTrue(sites, "no customDepthMaterial assignment left in city.js")
+        for mesh, factory in sites:
+            self.assertEqual(
+                factory,
+                "makeMassingDepthMaterial",
+                "%s gets its depth material from %s, which disposeGroup does not know about"
+                % (mesh, factory),
+            )
 
 
 if __name__ == "__main__":
