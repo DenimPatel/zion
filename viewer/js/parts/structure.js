@@ -78,7 +78,30 @@ const WHITE = [0.96, 0.95, 0.92];
 const POST = [0.42, 0.43, 0.46];
 const ORANGE = [1.0, 0.42, 0.08];
 
-/** A thin box between two points (same member `health.js` uses for shores). */
+/**
+ * A one-metre survey peg, for the demotion census (Z-272).
+ *
+ * The peg is the city's own vocabulary: `surveyStakeGeometry` is a survey stake
+ * with a flag, and this is the same object without the flag, because there is
+ * no per-file signal to attach here. A peg standing in a field IS the surveyor
+ * saying "this corner is a data point, not a building", and a demoted building
+ * is exactly that: a box standing where a file is, with none of the detail
+ * that made the file legible. The census is then pegs on a grid at the
+ * city's outer edge -- a measured field, which is what it is.
+ *
+ * Metres, at the origin. Painted steel rather than `instanceColor`, because it
+ * is not per-building data and the far tier's material path is a plain box.
+ */
+export function surveyPegGeometry(THREE) {
+  return mergeColouredParts(THREE, [
+    paint(THREE, cylinder(THREE, { rTop: 0.05, rBottom: 0.07, y0: 0, y1: 1.15, segments: 5, part: PART_FIXED }), [0.78, 0.79, 0.82]),
+    paint(THREE, box(THREE, { w: 0.34, d: 0.34, y0: 0, y1: 0.07, part: PART_FIXED }), [0.5, 0.51, 0.54]),
+    paint(THREE, cylinder(THREE, { rTop: 0.0, rBottom: 0.1, y0: 1.15, y1: 1.32, segments: 5, part: PART_FIXED }), [0.86, 0.87, 0.9]),
+  ]);
+}
+
+/**
+ * A thin box between two points (same member `health.js` uses for shores). */
 function strut(THREE, from, to, w) {
   const a = new THREE.Vector3(...from);
   const b = new THREE.Vector3(...to);
@@ -164,6 +187,72 @@ export function surveyStakeGeometry(THREE) {
     cylinder(THREE, { rTop: 0.02, rBottom: 0.03, y0: 0, y1: 1, segments: 5, part: PART_FIXED }),
     pennant(THREE, { poleX: 0, y0: 0.7, y1: 0.98, length: 0.42, part: PART_FIXED }),
     box(THREE, { w: 0.1, d: 0.1, y0: 0, y1: 0.05, part: PART_FIXED }),
+  ]);
+}
+
+/**
+ * The survey stake as the far tier draws it: a low band round the base and a
+ * single tall fin above it, so one instance is legible at the distance where
+ * the detailed stake's own pin is a sub-pixel dot.
+ *
+ * This exists because demotion used to be silent (Z-272). A building pushed to
+ * the far tier lost every prop except the baseline ghost and the reader's own
+ * note pins -- so a repository whose delta layer was switched on looked the
+ * same whether a hundred changed files were near the camera or all of them were
+ * over the horizon. The fin is the same meaning at a hundred metres: a marked
+ * site. The white fin is painted rather than an instance colour, because the far
+ * tier is a plain box by default (see the material comment in `city.js`); a
+ * far-tier mesh that DID need per-instance colour would have to be declared
+ * somewhere this file cannot reach, so the delta's added/unchanged distinction
+ * stays a detailed-tier fact and the far tier says only "a stake is here".
+ *
+ * X/Z in [-0.5, 0.5], Y in [0, 1]; the caller scales it with the footprint.
+ */
+export function surveyStakeFarGeometry(THREE) {
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 1, d: 1, y0: 0, y1: 0.1, part: PART_FIXED }), [0.62, 0.64, 0.68]),
+    paint(THREE, box(THREE, { w: 0.1, d: 0.1, y0: 0.05, y1: 1, part: PART_FIXED }), [0.74, 0.76, 0.8]),
+    paint(THREE, tag(new THREE.ConeGeometry(0.3, 0.42, 4).translate(0, 0.79, 0), PART_FIXED, 0.58, 1), [0.98, 0.98, 0.98]),
+  ]);
+}
+
+/**
+ * A NOTICE board with no board: the same two posts and a small head, in the
+ * far tier's vocabulary.
+ *
+ * The far-tier form of the CODEOWNERS drift notice (Z-272). What the board
+ * SAID is a three-line claim that does not survive at 400 m; what it MEANS --
+ * someone marked this plot, and it is not the obvious person -- does. A red
+ * head on two posts is that.
+ *
+ * Metres, at the origin, so the caller places it at a plot corner exactly as
+ * the detailed notice is placed.
+ */
+export function ownerNoticeFarGeometry(THREE) {
+  return mergeColouredParts(THREE, [
+    paint(THREE, cylinder(THREE, { rTop: 0.05, rBottom: 0.06, y0: 0, y1: 1.4, x: -0.45, segments: 4, part: PART_FIXED }), POST),
+    paint(THREE, cylinder(THREE, { rTop: 0.05, rBottom: 0.06, y0: 0, y1: 1.4, x: 0.45, segments: 4, part: PART_FIXED }), POST),
+    paint(THREE, box(THREE, { w: 1.1, d: 0.08, y0: 0.85, y1: 1.5, part: PART_FIXED }), [0.85, 0.25, 0.3]),
+  ]);
+}
+
+/**
+ * A wireframe band round the base, at the far tier's scale.
+ *
+ * The hub collar's meaning is a band round the shaft, and a band is all it
+ * needs to stay meaning at 300 m: the steel section is a detail, "this file is
+ * imported by many and imports many" is the signal (Z-272). X/Z in [-0.5, 0.5]
+ * with the same overhang the detailed collar has, Y in [0, 1], scaled by the
+ * caller.
+ */
+export function hubCollarFarGeometry(THREE) {
+  const o = 0.53;
+  const t = 0.06;
+  return mergeParts(THREE, [
+    box(THREE, { w: o * 2, d: t, x: 0, z: o - t / 2, y0: 0, y1: 1, part: PART_FIXED }),
+    box(THREE, { w: o * 2, d: t, x: 0, z: -o + t / 2, y0: 0, y1: 1, part: PART_FIXED }),
+    box(THREE, { w: t, d: o * 2, x: o - t / 2, z: 0, y0: 0, y1: 1, part: PART_FIXED }),
+    box(THREE, { w: t, d: o * 2, x: -o + t / 2, z: 0, y0: 0, y1: 1, part: PART_FIXED }),
   ]);
 }
 

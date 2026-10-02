@@ -11,26 +11,56 @@ is vanilla JS + a vendored `three.js`, no build step, no `npm`/`node_modules`.
 ## Commands
 
 ```
-python3 zion.py stats  /path/to/repo        # text report, no build artifacts
+python3 zion.py stats  /path/to/repo [--json] # text report (or JSON), no build artifacts
 python3 zion.py build  /path/to/repo [-o DIR] [--district-depth N] [--include-noise] [--encrypt] [--single-file]
 python3 zion.py serve  /path/to/repo        # build if needed, serve, open a browser
 python3 zion.py report /path/to/repo [--format md|json] [--compare REV] [--baseline summary.json] [--fail-on LIST]
 python3 zion.py build  /path/to/repo --compare REV   # delta against a revision instead of the last build
+python3 zion.py selftest [--check]          # derive (and gate) the viewer's check() totals from the tree
 python3 bench/generate_repo.py bench/tmp/repo-50000 --files 50000 --commits 40   # synthetic repo for scale testing
 ```
 
-Tests (307 tests, stdlib only, no test runner dependency):
+Six subcommands: `stats`, `build`, `serve`, `report`, `bench`, `selftest`. `bench`
+takes one action, `generate` — there is no `bench run`, and there must not be one
+in `choices` again, because a subcommand that is advertised and can only print
+*not implemented yet* is worse than an absent one. `selftest` needs neither a
+browser nor a built city: it parses `viewer/js/main.js::runSelfTest` and prints
+the derivation.
+
+`build` with no `-o` writes to `cache_dir_for(repo)` — `$ZION_CACHE`, else
+`~/.cache/zion/<slug>-<sha10>` — and says so on the printed line. It is **not**
+`$CWD/out`, and `serve` reads the same place, so a plain `build` is immediately
+servable and a build never drops files into the directory you happened to be
+standing in. `serve` runs the build first and refuses to bind if it failed or
+wrote no `city.json`.
+
+Tests (458 tests in 20 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
-python3 -m unittest tests.test_layout                 # single module
-python3 -m unittest tests.test_golden.GoldenTest.test_town_hall_flags   # single test
+python3 -m unittest discover -s tests -p 'test_layout.py'         # single module
+python3 -m unittest discover -s tests -p 'test_golden.py' -k town_hall   # single test by name
 ```
 
 `tests/capture.py` is a developer tool for screenshotting the HUD via the Chrome DevTools Protocol
 (needs `websocket-client`); it is **not** collected by `test_*.py` discovery.
 
-Headless viewer self-test (117 results on a plain city, 124 with `&rawkey=` on an encrypted one; dumps
+`tools/verify_city.mjs` is the other one: a Playwright harness that serves a built city over loopback,
+drives it through 15 named states, writes one screenshot per state plus `verify-report.json`, and exits 1
+if any state's own assertion failed, any console error appeared, or the self-test did not complete. Node
+is a **development dependency only** — `build`, `serve`, `stats`, `report` and `selftest` need neither node
+nor npm, and this harness is not collected by discovery. It resolves Playwright from a global
+`@playwright/mcp` install (`$ZION_PLAYWRIGHT` overrides) and never writes into a `node_modules`. Three of
+its rules matter when you read a red: a state is green only on its own assertion, every state runs under a
+deadline so a hang becomes a red rather than a wedged run, and **a missing screenshot is reported apart
+from a red state** because a slow machine and a broken city are different findings.
+
+Note the invocation: `tests/support.py` puts the repository root on `sys.path`, but not `tests/` itself, so
+`python3 -m unittest tests.test_layout` fails with `ModuleNotFoundError: No module named 'support'`. Every
+`tests/test_*.py` module does `from support import …`, so **discovery** is the working form. `-k` filters by
+substring and is the way to run one test.
+
+Headless viewer self-test (153 results on a plain city, 161 with `&rawkey=` on an encrypted one; dumps
 `ZION_SELFTEST {…}` JSON — read `total` and `complete`, not just `ok`):
 
 ```
@@ -38,7 +68,25 @@ Headless viewer self-test (117 results on a plain city, 124 with `&rawkey=` on a
   --virtual-time-budget=60000 --dump-dom "http://127.0.0.1:PORT/?selftest=1"
 ```
 
-112 = 116 distinct `check()` names in `viewer/js/main.js::runSelfTest`, less the 8 `vault-*` names inside `if (encrypted)`, plus the raw `dom-probe` push, plus 3 `legend-<id>` steps from the loop over the rows the last batch added. Drive it over CDP on a wall clock instead and it is 112/112 with no red; under `--virtual-time-budget` the frozen frame loop makes `tour-no-jumps` read red on an unmodified tree.
+Those numbers are **derived, not asserted**. `python3 zion.py selftest` reads `viewer/js/main.js::runSelfTest`
+and reports them; `python3 zion.py selftest --check` holds every self-test figure in this file and in
+`README.md` to the derived value and exits 1 on a mismatch. The derivation: **157 distinct `check()` names**
+across 200 call sites; **ten** are `vault-*`, of which eight live inside `if (encrypted)` and are
+encrypted-only, and the other two run on every city; that leaves 149 literal steps a plain city reaches; four
+more are emitted without a literal call site — `dom-probe` pushed directly, and `legend-zombie`,
+`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 149 + 4 =
+**153**, and a locked city opened with `&rawkey=` runs 153 + 8 = **161**.
+
+`derive_self_test` finds the end of `runSelfTest` by scanning braces while skipping strings, comments,
+template literals and their `${…}` interpolations, and by treating a `/` after a character that cannot end
+an expression as the start of a regex. All four matter: `runSelfTest` contains detail strings with braces in
+them, and one focus-ring check matches `/[^;}]/i`, whose `}` is not a closing brace. A bare brace count
+closed the span early, dropped the last two checks from the total, and made this document wrong — which is
+the failure mode the whole command exists to prevent.
+
+Do not count these by hand with `grep -o "check('"`, and do not use `grep -c "check('" viewer/js/main.js`
+instead. About a third of the invocations have the name on the next line, so both greps see a different
+number again — which is exactly how the four wrong totals in the tree survived.
 
 `--enable-unsafe-swiftshader` is required or Chrome reports `NO_WEBGL` and renders nothing. For an encrypted city pass
 `&rawkey=<base64url key>` (derive it with `analyzer.crypto.derive_key` and the manifest's salt): `&pass=` runs the
@@ -52,7 +100,7 @@ Encrypted build: `ZION_PASSPHRASE='…' python3 zion.py build /path/to/repo --en
 `testmap.py`, `deps.py`, `clones.py`) → `layout.py` (→ `architecture.py`) → `history.py` + `crypto.py` (if `--encrypt`) → `emit.py`; `report.py`
 renders the same analysis as Markdown/JSON for `zion.py report`. The viewer never parses source — it only receives numbers
 (the manifest + chunk JSON emitted by `emit.py`). `zion.py` is the CLI that wires this pipeline together
-for `stats`/`build`/`serve`/`report`/`bench`.
+for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
 
 - `walk.py` — file enumeration via `git ls-files -z --cached --others --exclude-standard` (one subprocess
   call); `.gitignore` semantics are never reimplemented. `--include-noise` switches to a filesystem walk
@@ -69,7 +117,7 @@ for `stats`/`build`/`serve`/`report`/`bench`.
 - `health.py` — the architect's signals, from numbers `metrics.py` already has: first/last author, bus
   factor, owner-inactive knowledge risk, hotspots (commit frequency × size), oversized files, orphan
   candidates and import cycles (iterative Tarjan), blast radius (`impact`: exact transitive importers via SCC
-  condensation + int bitsets -- never a per-file BFS, which is quadratic on a long chain), bug-prone files (fix
+  condensation + int bitsets — never a per-file BFS, which is quadratic on a long chain), bug-prone files (fix
   commits) and debt markers (TODO/FIXME/HACK/XXX, counted by the parsers inside comments only). Also the deeper
   signals: defect-prone files (share of commits whose subject matches `gitmeta.FIX_RE`), trend (last quarter vs
   the one before, rising hotspots), hubs (top decile fan-in *and* fan-out), import depth (longest chain on the
@@ -91,15 +139,22 @@ for `stats`/`build`/`serve`/`report`/`bench`.
   (gitignore semantics, last match wins) with drift = the named individuals commit but did not write the file. Teams
   are never called drifted. Needs `gitmeta`'s author emails.
 - `testmap.py` — links tests to sources by resolved import and by same-language name stem; `untested_risk` only for
-  hotspot/oversized/downtown files and only when at least one link exists (`flags.tests`). Also `is_braced`
-  (a *function or method* with ≥ 15 decision points — class totals are sums, not one definition).
+  hotspot/oversized/downtown files and only when at least one link exists (`flags.tests`). It also answers *which*
+  floor: `tested_floors` is the floors a linked test named (at `stem` confidence or better) and
+  `untested_risky_floors` is the risky floors nothing named, so "this file is untested" can be followed by "and
+  this definition is the one" in the interior's floor list rather than guessed at. Also `is_braced` (a *function or
+  method* with ≥ 15 decision points — class totals are sums, not one definition).
 - `deps.py` — external trade: unresolved Python imports (minus stdlib and the repo's own folder/module names) and
   bare JS/TS specifiers become package names, checked against `requirements*.txt`, `pyproject.toml`, `package.json`
   (read-only) for undeclared and unused packages. Only ecosystems whose imports the parsers collect are judged.
 - `history.py` — `summary.json` per build (paths HMAC-keyed under `--encrypt`), the delta against the last build in
   the same output dir (or the one before it when the head did not move), and `analyze_revision` for `--compare REV`
   (`git archive` into a temp dir; never touches the analyzed working tree). `census.json` keeps the totals of the last 30
-  builds (one per commit, counts only) for the Health tab's census sparklines.
+  builds (one per commit, counts only) for the Health tab's census sparklines. It also owns `StageClock`, the timing
+  table behind `manifest.stages`, and the **fault list**: a `summary.json` or `census.json` that is present and
+  *unreadable* records a fault, which `drain_faults` prints to stderr and turns into a `flags.notes` line. A fault is
+  not the same as an absent file — the delta is what the previous build said, so a corrupt one used to make every
+  "since the baseline" claim vanish while `manifest.caps` said nothing had been cut.
 - `layout.py` — chooses district depth (most structure within a readable district-count band, preferring
   no single-building district, ties toward shallower), then lays the leaf districts out as a *nested*
   treemap over their folder tree: each folder that splits becomes a region (raised plinth) and the roads
@@ -109,13 +164,16 @@ for `stats`/`build`/`serve`/`report`/`bench`.
   match what WebCrypto's `decrypt` expects in the browser. Uses `vendor/aes_gcm.py` (hand-written,
   standard-library-only cipher pinned to FIPS-197 and NIST GCM test vectors) rather than `cryptography`
   (not available) or shelling out to Node.
-- `emit.py` — writes the manifest, per-district chunks, floor detail, and (for `--single-file`) inlines
-  the viewer + three.js + city data into one `city.html`.
+- `emit.py` — writes the manifest (including `manifest.caps`, the ordered disclosure of every list this build
+  truncated, and `manifest.stages`, the pre-emit timing snapshot), per-district chunks, floor detail, and (for
+  `--single-file`) inlines the viewer + three.js + city data into one `city.html`. `CAP_ORDER` is the closed
+  vocabulary of `manifest.caps` ids and is enforced by `_require_cap_id`, which names the offending id, the set and
+  the fix rather than letting a `sorted()` raise a bare `KeyError` mid-build.
 
 **Viewer (`viewer/js/`, no framework):** `main.js` is the entry point/orchestrator; `loader.js`/`stream.js`
 handle fetching and camera-centred chunk streaming (bounded by radius then building count); `city.js`
-builds the instanced meshes (one `InstancedMesh` per archetype per LOD tier — draw calls don't scale with
-building count); `shapes.js` is the registry of unit-normalised geometry, built from the shared
+builds the instanced meshes (one `InstancedMesh` per archetype per LOD tier — **three** tiers now,
+`near`/`mid`/`far` — and draw calls don't scale with building count); `shapes.js` is the registry of unit-normalised geometry, built from the shared
 `primitives.js` kit and, for anything elaborate, an assembly under `viewer/js/parts/` (`massing.js`,
 `civic.js`, `construction.js`, `parks.js`, `beacons.js`, `health.js`) — every form is a unit-space geometry with
 podium/shaft/setback/crown part tags, so layout, collision and picking never learn which file it came
@@ -124,16 +182,23 @@ window rows equal parsed floor counts; `interior.js` builds/destroys building in
 (max 2 cached), slicing source by byte offset so displayed text matches exactly what was measured;
 `labels.js` projects region/district names as DOM labels, revealed by camera distance per level;
 `palette.js` is the Ctrl+K go-to finder over `index.json`; `selection.js::PlanFlows` draws the plan view's capped
-folder arrows; `minimap.js` is the bottom-right 2D-canvas map (drawn from the manifest, tinted through `city.js::lensColour`,
+folder arrows; `selection.js::MAP_STYLE` is the map's shared palette-and-geometry table, read by
+`minimap.js` for every colour and every arrow dimension the flat map draws (see the invariant below);
+`minimap.js` is the bottom-right 2D-canvas map (drawn from the manifest, tinted through `city.js::lensColour`,
 click-to-fly via `main.js::miniMapNavigate`); `cameras.js::TopCamera` is the plan view (`P`, straight down,
 north up, rotation set directly because `lookAt` is degenerate overhead);
 `selection.js` draws what the current selection is connected to (import lines, co-change rings, the blast-radius flood map, hidden-coupling and clone arcs, district and region arcs) —
 only for the selection, as its own scene group; `linkSummary()` is the plain-data twin the relationship key
 renders, so the key cannot drift from the arcs; `notes.js` (localStorage, keyed by repo name + path) and
-`views.js` (URL-hash saved views) are the reader's own state; `parts/structure.js` holds the geometry for the
-sign-and-prop layer — the no-entry sign, traffic cones, cross-bracing, survey stake, owner notice, note pin,
-smoke plume, potholes, debt tag, debt haze, debt pin, kerb segment, hazard kerb, hub collar, code notice,
-defect lamp, and the zombie and revert marks;
+`views.js` (URL-hash saved views) are the reader's own state; the `viewer/js/parts/` modules are
+where geometry lives, split by what the form *is*, and they are first-class modules, not scratch files:
+`parts/structure.js` holds the sign-and-prop layer — the no-entry sign, traffic cones, cross-bracing,
+survey stake (near and far), survey peg, owner notice (near and far), note pin, smoke plume, potholes,
+debt tag, debt haze, debt pin, kerb segment, hazard kerb, hub collar (near and far), code notice and
+defect lamp; `parts/civic.js` holds the standing landmarks and the surveyor's furniture — the census
+column, the grade mast, the harbour crate, the main-sequence dot, the scale bar, the north arrow and the
+street-name plate; `parts/health.js` holds the hazard barrier, raking shore, vacancy board, cycle pennant
+and the zombie and revert marks;
 `inspector.js` is the explaining building/district/region report; `tour.js` is both the guided tour and
 `CityHall` (there is no `cityhall/` module — the landmark's geometry is `createCityHall` in `city.js`),
 `cameras.js`, `collision.js`, `sky.js` and `facets.js` (the query language: `FLAG_BITS`/`FLAG_BITS2`/`NUMERIC`/
@@ -143,7 +208,9 @@ defect lamp, and the zombie and revert marks;
 
 - Building height is always **logical source lines** (or logical rows for data files), never bytes on
   disk — see the README's "Why height is never bytes on disk" section for the reasoning; don't reintroduce
-  byte-size-based height.
+  byte-size-based height. The one exception is a *category*, not a measurement: a binary artefact has
+  neither lines nor rows, so a monument is `12 + min(28, log2(bytes) × 1.6)`, capped at 40 m. Everything
+  with source in it comes from `metrics.py::height_for(language, logical_loc, rows, is_binary)`.
 - Degeneration rules in `metrics.py` must stay in sync with what `layout.py`/the viewer actually disable —
   a legend entry that is turned off must also stop rendering the related geometry (e.g. no cranes without
   churn eligibility).
@@ -152,13 +219,30 @@ defect lamp, and the zombie and revert marks;
   repository under the resident cap keeps every district resident and the streamer then never reports a
   change — without that rebuild the near/far ranking would stay frozen around the opening camera and
   everything past it would keep its far-tier box (`lod-follows-camera` guards this).
+- **There are three LOD tiers, not two, and they are budgeted per district.** `near` (inside the
+  district's own radius) gets the painted detailed massing; `mid` (out to `MID_TIER_FACTOR` = 2× that
+  radius) gets a low-part-count real form from `shapes.js`; `far` gets the plain box. Two tiers put the
+  cliff at an arbitrary distance, and the cliff is what reads as "this city is boxes". The budget is
+  `districtLodRadii` in `viewer/js/city.js`: each district's radius from its own size, clamped into the
+  old global formula's `[240, min(1800, span)]` bounds so a repository that satisfied the old formula
+  district by district still gets the same city, and the `MAX_DETAILED` count allowance shared out in
+  proportion to `districts[].buildings` with a per-district floor. A global budget is what left the dense
+  quarter of a city consuming everything and a sparse quarter all boxes (`lod-budgeted-per-district`
+  guards the shape).
 - Vertex colours are only valid on the detailed tier. `farGeometry` is a plain box with no colour
   attribute, so a material with `vertexColors: true` renders it black — enable vertex colours as
-  `detailed && …` (see `PAINTED` in `viewer/js/city.js`). Every near form is painted (massing forms by part tag
+  `detailed && …` (see `PAINTED` in `viewer/js/city.js`). The same applies to the mid tier's own
+  geometry, which is painted but cheap. Every near form is painted (massing forms by part tag
   via `primitives.js::paintByPart`, park/monument/town hall piece by piece via `paint` + `mergeColouredParts`),
   and the paint shows only under the `archetype` lens: `CityMesh.recolour` flips `material.vertexColors` off for any
   data lens so each building is one flat colour. Park and monument take a near-white base (`SELF_COLOURED`) under
   the archetype lens so their palette is not multiplied by their legend colour. A new form must be painted too.
+- **The far tier is not empty, and what it loses is counted.** About two dozen prop clusters have no
+  far-tier form, so a demoted building silently lost all of them. `city.js` now keeps `city.demoted`,
+  `city.demotion` (which clusters have no far form) and a bounded field of survey pegs on the west
+  margin, cleared unconditionally on a rebuild that demotes nothing (`demotion-disclosed`). Each
+  cluster that hits its own instance budget records a `city.propCaps` row — kept, dropped, and the
+  ranking that decided — which is the viewer half of the "What was cut" audit.
 - Drawn size is not measured size. `LANDMARK_SCALE` enlarges a civic form's massing on screen, so
   anything placed on it (props, cranes, beacons) must be positioned from the scaled dimensions, while
   collision, hover and the detail report keep the real footprint.
@@ -174,9 +258,12 @@ defect lamp, and the zombie and revert marks;
   the two, declared on purpose. The set is currently **empty** — `zombie`, `reverts` and `cohesion` were its
   last three members and `city.js` now draws all of them (`zombie-marks`, `revert-marks`,
   `district-cohesion-edges`). Note that a `LEGEND_KEYS` row with `kind: null` is a *different* thing from this
-  set: it is a row that exists and offers no switch, and there are 13 of those (`externals` used to be one
-  of 14; it now carries a real switch for `harbour-crates` and `harbour-gantries`, which it had always
-  drawn). Do not conflate them.
+  set: it is a row that exists and offers no switch, and there are **14** of those —
+  `height`, `footprint`, `floors`, `district_area`, `roads`, `regions`, `main_sequence`, `instability`,
+  `import_depth`, `trend`, `abstractness`, `experts`, `teams` and `timeline`. `externals` used to be one
+  of them; it now carries a real switch for `harbour-crates` and `harbour-gantries`, which it had always
+  drawn. `import_depth` joined them when the depth lens got its legend row, because the number is a lens
+  and an inspector line, not a form. Do not conflate the two things.
 - A new query word is registered in `viewer/js/facets.js` and **its help text comes from `facets.js::HELP`**.
   `#filter-help` is generated from `HELP` plus every key in `FLAG_BITS`, `FLAG_BITS2` and `FLAG_ALIASES`
   (`main.js::renderFilterHelp`), and the `filter-help-complete` self-test reads the rendered list back out of
@@ -240,8 +327,9 @@ defect lamp, and the zombie and revert marks;
   relationship, so do not "fix" one to match the other.
 - `history.SIGNALS` is append-only too, and a signal a baseline never recorded is never reported as newly
   gained.
-- `LEGEND_SPEC` is 52 rows, and the legend-to-layer description is `viewer/js/main.js::LEGEND_KEYS` — that
-  table, not any prose, is the map. The rows the most recent batch added, and where each draws:
+- `LEGEND_SPEC` is 53 rows, and the legend-to-layer description is `viewer/js/main.js::LEGEND_KEYS` — that
+  table, not any prose, is the map. `LEGEND_KEYS` has a row for each of them, and the two tables are held
+  together by `tests/test_third_layer.py::MirrorTests`. The rows the most recent batch added, and where each draws:
   `zombie` → the `zombie-marks` prop cluster (an empty plot: kerb, bare slab, sign, sized by the file's own
   footprint); `reverts` → the `revert-marks` cluster (a roof hook block and counterweight, cool iron to hot
   red by ratio); `cohesion` → `district-cohesion-edges` (a per-district kerb whose dashes break up as the
@@ -250,15 +338,42 @@ defect lamp, and the zombie and revert marks;
   would contradict the number the analyzer refused to make). Alongside them `city.js` grew `grade-masts` (one
   survey mast per graded district, height ∝ its score against that district's own tallest building),
   `harbour-crates` / `harbour-gantries`, `census-colonnade`, `main-sequence-plane` / `main-sequence-dots`
-  (both on the City Hall plaza, never on a district plate — both come from `_addCivicGrounds`), and
-  `district-zone-rings` (the zone-of-pain hatched kerb). `parts/structure.js` carries the geometry for the
-  sign-and-prop layer behind all of these; it is a first-class module, not a scratch file.
-
+  (both on the City Hall plaza, never on a district plate — both come from `_addCivicGrounds`),
+  `district-zone-rings` (the zone-of-pain hatched kerb), `street-name-plates` (one instanced mesh for
+  the whole network, each plate on the road it names and at that road's own `plinthTop` level), and the
+  surveyor's furniture on the frame band: `scale-bar` (a round number of metres chosen from the city's
+  own span, in six equal graduations), `north-mark` (along −Z, because the layout has no north) and
+  `lens-key` (one chip per band of the active lens, recoloured with the city).
+- **A cap that cannot count its tail records `dropped: null`, and must say so.**
+  `manifest.caps` rows are `{ id, label, kept, dropped, note }` and a renderer must not print `null` as
+  a number — `0 cut` is a measurement nobody made, so the panel prints *"tail not counted"* and the
+  row's own `note` carries the reason. `main.js::renderCapsAudit` is the reader, and it always renders
+  its "What was cut" group: an empty audit is the positive claim that nothing was cut, and a group that
+  only appears when it has something in it cannot be told apart from one that failed to load.
+- **`city.json` is plaintext even under `--encrypt`, so a row, a flag or a note that would name
+  repository text has to go through the string table.** `manifest.caps`, `manifest.legend`,
+  `manifest.orientation` and `manifest.flags.notes` are all in the clear in both builds and carry
+  geometry, ids, counts and public prose. A note added straight into the manifest is a leak that ships
+  in every encrypted build and reads as a consequence rather than a choice — `ext.bin` needed a reason
+  and got one, and anything else needs its own.
+- `analyzer/emit.py` reports its timings in **two** places, on purpose. `manifest["stages"]` is the
+  pre-emit snapshot written by `history.StageClock`, and it deliberately **omits `emit`**: the clock
+  holds the stages that finish before the manifest is written, so an `emit` figure there would be
+  "elapsed into emit" dressed up as a measurement of emit. The real emit figure comes back on
+  `EmitResult.stages`, which is Python-side only. Read the manifest for the pipeline and the result
+  object for the emitter, and never move `emit` into the manifest copy.
+- **There are two shared colour/geometry tables for the map, not one.** `city.js::lensColour` colours
+  every building and the minimap calls it through the host's `colourOf`, so a lens is added there and
+  never copied into `minimap.js`. Separately, `selection.js::MAP_STYLE` owns the map's *chrome* — the
+  selection amber, the camera cone blue, the match dot, City Hall's disc, the note pin, the grade
+  letter classes, the panel custom property and the plan arrow's bend, spread and head size — and
+  `minimap.js` reads every one of them from there, including the two the stylesheet owns by name
+  (`gradeClass`, `panelProperty`) read out of the sheet at paint time. Copying a hex out of
+  `hud.css` into JavaScript is how two views of one city stop agreeing, and there is no test that
+  notices a colour that simply stopped being drawn.
 - The City Guide's `#guide-lens` and the Filter tab's `#lens-select` are one lens (`main.js::applyLens` keeps
   them, the key and the city in step; its options are copied from `#lens-select`). A fresh page opens on the
   reader's saved lens or `language`; `?selftest=1` always opens on `archetype`.
-- The city and the minimap colour through one function, `city.js::lensColour`. A new lens is added there, never
-  copied into `minimap.js`.
 - Relationships are drawn for the selection only (`viewer/js/selection.js`). Never draw every import or co-change edge
   at once — that is the tangle the original skybridges were removed for.
 - Relationship partners (hidden coupling, clone twins, tested-by) are emitted as building ids, never paths, and

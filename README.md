@@ -18,12 +18,25 @@ To someone who doesn't know what it encodes, it is just a city. That is the
 point.
 
 ```
-python3 zion.py stats  /path/to/repo        # text report, no 3D at all
-python3 zion.py build  /path/to/repo        # write a city into ./out
+python3 zion.py stats  /path/to/repo [--json] # text report (or JSON), no 3D at all
+python3 zion.py build  /path/to/repo        # write a city into the cache dir
 python3 zion.py serve  /path/to/repo        # build if needed, serve, open a browser
 python3 zion.py report /path/to/repo        # the architect's report as Markdown (or --format json)
+python3 zion.py selftest                    # derive the viewer's check() totals from the tree
 python3 zion.py build  /path/to/repo --compare v1.2   # mark everything that changed since a release
 python3 zion.py report /path/to/repo --compare main --fail-on new-cycle,new-violation   # a CI gate
+```
+
+**Where a city is written.** `build` takes `-o DIR`, and with no `-o` it writes to a
+per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`) rather than
+`./out`, and the printed line says so. `serve` uses the same place, so a plain `build` is now
+immediately servable and a `build` never drops files into the working directory you happened to
+be standing in. Pass `-o ./out` for the old location.
+
+**Never serve a city that is not there.** `serve` runs the build first and refuses to bind if the
+build fails or wrote no `city.json`, and `--no-rebuild` on a directory with no city says so and
+exits 2 instead of printing a URL. `serve` also accepts `--encrypt`, `--single-file` and
+`--no-source`, so it can build what `build` can build.
 ```
 
 Pure standard library. No `npm`, no `node_modules`, no third-party packages, no
@@ -86,6 +99,20 @@ Everything in the city is one of these, and nothing is decoration.
 | **grades**: weighted share of flagged code per folder, A–F | a **survey mast at the district plate's corner**, height ∝ the score against that district's own tallest building, cap plate coloured on the A–F ramp — beside the letter on the folder's name |
 | the **census**: totals of the last 30 builds, one per commit | a **colonnade on the City Hall plaza** — one column per signal per build, height ∝ that build's total, oldest row at the back and darkest, so the question "when did this get worse" is answered by walking down it |
 | per-folder abstractness A against instability I | the **main sequence as ground beside City Hall**: a raised plane with the two zones shaded, the `A + I = 1` diagonal drawn and **one dot per folder** at (I, A), sized by how many files it holds. A fixed landmark, not a per-file view — it draws no relationship |
+| a road the layout gave a class and a name | a **name plate standing on the road it names**, oriented along that road's own long axis and as wide as the carriageway it names — one instanced mesh for the whole network. The name is a string-table index, so a locked city leaves the roads unplated rather than inventing "Street 4" |
+| which floors of a file are risky | the interior's floor list carries, per floor, whether a test is linked to it and whether *that floor* is risky — so "this file is untested" can be answered with "and this definition is the one" |
+
+**The surveyor's furniture, which encodes nothing and is still not decoration.**
+A city you cannot measure, orient or read the key of is a picture. Three
+instanced marks stand on the frame band beside City Hall: a **scale bar** whose
+length is a round number of metres chosen from the city's own span and divided
+into six equal graduations (a bar of 3/7 of the city is not a scale bar, it is a
+decoration); a **north mark** pointing along −Z, because the layout has no north
+and an unexplained compass is worse than none; and a **ground lens key** — one
+chip per band of the active colour lens, recoloured with the city — so the key
+that counts buildings on screen is visible from the air as well as in the panel.
+All three are read back out of the drawn geometry rather than restated, so the
+number in the label is the number of metres between the end posts.
 
 The architect's signals (the last rows) are computed in `analyzer/health.py`,
 `analyzer/architecture.py`, `analyzer/testmap.py`, `analyzer/owners.py` and
@@ -109,6 +136,23 @@ landmark reads as a fact about the repository rather than a broken viewer:
 | **zombie plots / revert hooks** | at least one file qualifies | no mesh; `is:zombie` and `is:revertheavy` still return the buildings |
 | **the three newest rows** (`zombie`, `reverts`, `cohesion`) | — | these were schema-only rows with nothing to switch; `city.js` now draws all three, so `emit.py::LEGEND_SPEC_NO_LAYER` is an empty set and each is an ordinary switch |
 
+**What the city cut, it says out loud.** A list that was truncated is a fact
+about the build, so the City Guide ends with a **"What was cut"** group that
+holds two audits of the same question. `manifest.caps` is the analyzer's: every
+list it shortened while writing the manifest, each with the reason it applied.
+`city.propCaps` is the viewer's: every prop cluster whose per-cluster instance
+budget bit, each naming the ranking that decided which instances survived. They
+used to have nowhere to meet — the analyzer's rows had no surface at all, and
+the viewer's were written and never read back.
+
+One rule makes the empty case honest. **A cap that cannot count its tail records
+`dropped: null`, and its row has to say the tail's size is unknown.** Printing a
+null as `0 cut` would be a number nobody measured, so the panel prints *"tail not
+counted"* instead. And the group always renders: a repository small enough that
+nothing truncates gets an empty audit and the sentence *"Nothing was cut. Every
+list in this build fit its budget"* — because a panel that only appears when it
+has something in it cannot be told apart from a panel that failed to load.
+
 A prop cluster that nothing qualifies for is **not built at all** — the city
 never creates an empty `InstancedMesh` to prove a layer exists. So the reader
 must not read a missing landmark as a broken viewer: the row, the switch and the
@@ -122,7 +166,8 @@ explained and counted. It has three tabs.
 
 - **Read the city.** The **orientation brief** and the **"what this city cannot
   tell you"** card, then every legend entry as a row, grouped as *Size & shape*,
-  *Ground*, *Construction & time*, *People*, *Civic*, *Health* and *Forms*. A row
+  *Ground*, *Construction & time*, *People*, *Civic*, *Health* and *Forms*, then
+  the **"What was cut"** audit. A row
   shows the entry's real on-screen colour, its one-line encoding, and a live
   count of the buildings in the whole repository that carry it.
 - **Health.** The architect's shortlist and the **"fix this first"** worklist,
@@ -146,10 +191,13 @@ can be read one signal at a time. How a switch works depends on the layer:
 Entries that are pure encodings, or that live in a report rather than in the
 geometry, show an **always** badge instead of a dead switch. Fourteen rows are
 like that today: `height`, `footprint`, `floors`, `district_area`, `roads`,
-`regions` (the layout itself), `main_sequence`, `instability`, `trend` and
-`abstractness` (colour lenses and charts), `externals`, `experts` and `teams`
+`regions` (the layout itself), `main_sequence`, `instability`, `import_depth`,
+`trend` and `abstractness` (colour lenses and charts), `experts` and `teams`
 (lists in the inspector and City Hall), and `timeline` (the History slider).
-A row whose degeneration flag is off says *off* and why. *Show every layer*
+`import_depth` joined them when the depth lens got its legend row: the number is
+a lens and an inspector line, not a form, so it has nothing of its own to
+switch. `externals` is no longer one of them: it carries a real switch for the
+quay. A row whose degeneration flag is off says *off* and why. *Show every layer*
 restores everything.
 
 ### The five new cards
@@ -166,6 +214,23 @@ the heaviest files in the repository. Every one of those is a click that flies
 you there. All of it is generated by `analyzer/emit.py::_orientation` and
 carried as ids and string-table indices, never paths, so a locked city shows
 the structure and withholds the names rather than inventing either.
+
+`manifest.stats` is the other block a reader of `city.json` meets first, and it
+is deliberately flat: authors, folder count, district count (drawn and total),
+districts carrying a README, file count, the language histogram, logical lines,
+documented files and documentation coverage as a share, total bytes, the largest
+files, and `flags.notes`. Nothing in it is derived from geometry; it is all
+counts.
+
+It overlaps `zion.py stats --json` — file count, districts, documented files,
+languages, logical lines and the flag block mean the same thing in both — but it
+is not the same key set. The CLI adds what only a CLI knows (which walker ran,
+how many files `.gitignore` hid, the auto-chosen district depth and its
+candidates, physical lines, bytes on disk, archetype histogram, whether noise was
+excluded, and the `truncated` counts); the manifest adds what only a city needs
+(authors, folder count, districts with a README, coverage as a share, the largest
+files). Neither is derived from the other's absence, and the six shared numbers
+agree, which is the part worth knowing.
 
 **"What this city cannot tell you"** is the honest self-accounting the project
 promises, and it sits directly under the brief. It lists **every legend entry
@@ -291,6 +356,25 @@ cycle or broke a rule; the delta lens and `is:added` / `is:grown` / `is:shrunk`
 find them. The **History** slider (and its play button) rebuilds the city as it
 stood on any day of its history, each file appearing on the day of its first
 commit.
+
+**An unreadable baseline is a fact, not an absence.** A `summary.json` or
+`census.json` that is present and unreadable used to be indistinguishable from
+one that was simply not there, and the manifest then claimed nothing had been
+cut. `analyzer/history.py` now records a **fault** for each: the build prints the
+sentence to stderr and the fault becomes a `flags.notes` line rather than a quiet
+absence — so a corrupt baseline reads as a corrupt baseline. A `summary.json`
+this build has just replaced whole forgets its own pending fault, because there
+is nothing left to be wrong about; a `census.json` read *after* that drain keeps
+its own, because it is still the news.
+
+**Where the build's seconds went.** `manifest.stages` is a timing table of the
+pipeline stages that actually ran, in seconds — a stage that is not wired simply
+does not appear. `emit` is deliberately **absent** from it, because the clock
+holds the stages that finish before the manifest is written and would otherwise
+report "elapsed into emit" as if it were a measurement of emit; the emit stage's
+own figure comes back on `EmitResult.stages` in Python instead, where it is
+honest. The manifest copy is a pre-emit snapshot, which is exactly why it cannot
+carry that one number.
 
 **Views and notes.** *Copy view link* puts the exact view on the clipboard —
 camera, filter, lens, selection and History date — so a finding can be pasted
@@ -449,10 +533,11 @@ a **wireframe ghost** of their old height.
 **Go to anything.** `Ctrl+K` (or `/`) opens a fuzzy finder over every file and
 folder in the repository — not just what is loaded — and Enter flies there.
 
-**Export.** The Health tab downloads every file as CSV: path, folder, language,
-size, age, heat, owner, complexity, fan-in/out, fix commits, trend, debt markers,
-import depth, change since the baseline, its folder's grade and its signals by
-name.
+**Export.** The Health tab downloads every file as CSV — the whole repository
+from `index.json`, not only what is resident: path, folder, language, building
+form, logical lines, age in days, heat, owner, max complexity, fan-in, fan-out,
+fix commits, trend, debt markers, import depth, lines changed since the baseline,
+its folder's grade, and its signals spelled out by name.
 
 **More gates.** `--fail-on` also takes `defects`, `rising-hotspots`, `hubs`,
 `clones`, `hidden-coupling`, `debt` and `zone-of-pain`, and `budgets`: a rules
@@ -483,16 +568,33 @@ Line counts give 0 or 1 for both. Row counts give a tall silo and a shorter one,
 which is the truth. Data files are therefore streamed and measured by logical
 rows, and never fully loaded into memory.
 
+There is exactly one exception, and it is a category rather than a measurement:
+a **binary artefact** has no lines and no rows at all, so a monument's height is
+`12 + min(28, log2(bytes) × 1.6)` — a log-scaled byte size capped at 40 m. That
+is a *size*, not a line count, and it is the right signal for the one thing in a
+repository that has neither code nor records. Every building with source in it is
+measured from logical lines or logical rows.
+
 All six of the visualizations this section once promised as planned have
 shipped, and the legend above is where each one now lives: new-vs-old is
 scaffolding, hot-vs-stable is the crane and the graded rooftop beacon, the
 downtown is glass and an antenna, nested folders are raised plinths one step
 per level, slicing is the filter bar with its result list, and detail is the
-`Open details` report. What is still being worked on is
-[docs/FEATURE_IMPROVEMENTS.md](docs/FEATURE_IMPROVEMENTS.md) — the single
-backlog, 175 items, each with the `file:line` it touches, its size and its
-acceptance criteria. `docs/VISUALIZATION_ROADMAP.md` is the archive of how the
-city got here and is kept as-is for that reason.
+`Open details` report.
+
+The work in flight is in
+**[docs/FEATURES.md](docs/FEATURES.md)** — generation two of the backlog, 133
+items `Z-200`…`Z-332` in seven tracks, each with the `file:line` it touches, its
+emit-contract change, a size, and the exact test or `check()` that has to exist
+before it can be called `done`.
+**[docs/FEATURE_IMPROVEMENTS.md](docs/FEATURE_IMPROVEMENTS.md)** is generation
+one: its 175 items are the shipped history and are kept as it was, and a
+generation-one item with no successor in `FEATURES.md` is still open rather than
+closed.
+**[docs/VISUALIZATION_ROADMAP.md](docs/VISUALIZATION_ROADMAP.md)** is the
+archive of how the city got here — the original S1–S19 plan, the track F–K
+third layer, and per-item shipped/open verdicts. It is kept as history and
+cross-links rather than being rewritten.
 
 ---
 
@@ -666,13 +768,23 @@ The words, in the groups they answer:
 
 | Group | Words |
 |---|---|
-| what a file **is** | `ext:` `lang:` `name:` `path:` `archetype:` `under:` |
+| what a file **is** | `ext:` `lang:` `name:` `path:` `archetype:` `under:` `similar:` |
 | **people** | `owner:` (`author:`) |
 | **where it sits** | `district:` (`folder:`) `zone:pain` `zone:useless` `grade:A`…`F` |
 | **its relationships** | `imports:` `importedby:` `testfloors~:` (`symbol:`) |
-| **how big** | `loc>` `age` `heat` `cx` (`complexity`) `fanin` `fanout` `delta` `impact` `fixes` `trend` `debt` (`todo`) `depth` |
+| **how big** | `loc>` `age` `heat` `cx` (`complexity`) `fanin` `fanout` `delta` `impact` `fixes` `trend` `debt` (`todo`) `depth` `zombie` |
 | **how it is written** | `doc` (`docratio`) `own` (`ownership`) `gini` `bus` (`busfactor`) `commits` `churn` `revert` `instab` (`instability`) `cyc` (`cyclesize`) |
+| **what order the answer comes back in** | `sort:` — `sort:loc` biggest first, `sort:loc:asc` smallest first, `sort:score` closest first after `similar:`, `sort:id` index order |
 | **`is:` flags** | `test doc binary ruin data hot new downtown soletenant hotspot oversized orphan cycle knowledge violation untested untestedrisk drift added grown shrunk braced unowned bugprone debt todo codes defect rising hub clone hiddencoupling warming cooling deep zombie revertheavy solefloor` |
+
+`similar:` answers *which files are shaped like this one* — with a building
+selected, or `similar:analyzer/health.py`. It means **shape, not meaning**: the
+same language and extension, the same building form, the same folder, a
+comparable size, a comparable branchiest function and a comparable import
+profile, and a file has to earn at least 7 of the 13 marks. It cannot say how
+many fingerprints two files share, because the analyzer discards them. Use it
+alone: negated, it is every file that is *not* a twin, which is nearly all of
+them.
 
 `doc` and `own` are the headline numbers that were on the building record and in
 the inspector long before they were queryable: `doc<0.2` is "undocumented
@@ -805,6 +917,15 @@ city learns which extensions the repository contains, and nothing about which
 files use them.** If that is unacceptable for a particular repository, do not
 build it with `--encrypt` and share the directory.
 
+**The rule that keeps the table honest, because `city.json` is plaintext even
+under `--encrypt`.** A legend row, a flag, or a note that would carry repository
+text — a path, a name, a message, a marker — has to go through the string table
+like everything else. `city.json` carries geometry, ids, counts and the legend
+prose, and it carries them in the clear in both builds, so a "harmless" note
+added straight into the manifest is a leak that ships in every encrypted build
+and reads as a consequence rather than a choice. `ext.bin` needed a reason and
+got one; anything else needs its own.
+
 ### Why the cipher is written out by hand
 
 `cryptography` is **not installed** in this environment, and OpenSSL's `enc`
@@ -834,12 +955,20 @@ Measured, not estimated — see `bench/results.md`.
 | Build time | 0.25 s | 2.3 s | 41 s |
 | **Draw calls** | **10** | **9** | **18** |
 
+Those absolute counts are a **measurement from `bench/results.md`, taken before
+the current set of layers**, and they have not been re-measured since. New
+storytelling layers legitimately raise the count; the gate is the *property*, not
+the number — draw calls must not scale with building count — and the in-browser
+`draw-calls` check compares two city sizes and keeps an absolute ceiling as a
+backstop. Re-run the benchmark rather than trusting this table for today's figure.
+
 **Draw calls do not grow with building count.** One `InstancedMesh` exists per
 archetype per LOD tier, so 28 buildings and 20,000 resident buildings cost the
 same handful of calls. Per-building differences — footprint, height, tint, the
 fraction of lit windows, the storey height, the facade family, the weathering
 and the seed that decides the roofline — ride in the instance matrix, the
-instance colour, and six instanced attributes.
+instance colour, and three instanced attributes (`aTraits`, `aSeed` and
+`aFloorH`).
 
 **Detail does not grow them either.** Buildings are unique in three ways, none
 of which costs a call. Each archetype has its own massing (`viewer/js/shapes.js`,
@@ -862,15 +991,48 @@ Three mechanisms keep a big city finite:
 1. **Chunk streaming.** A camera-centred working set, bounded in metres and then
    capped by building count. The 50k benchmark holds 19,880 of 50,013 buildings
    across 129 of 320 chunks.
-2. **Level of detail.** Distant buildings keep their facade and their glow — the
-   metaphor has to survive at range — but fall back to box massing, which is
-   where the triangles actually go. The detailed tier is bounded by radius and
-   then by count, so a dense repository degrades gracefully instead of all at
-   once.
-3. **L3 district impostors.** Every district that is *not* resident is drawn as a
+2. **Level of detail, in three tiers, budgeted per district.** Distant buildings
+   keep their facade and their glow — the metaphor has to survive at range — so
+   what they lose is *geometry*, not meaning. A building inside its own district's
+   radius gets the detailed tier: painted massing with podium, shaft, setback and
+   crown. Between that radius and **twice** it, the mid tier gets a real form
+   built at a low part count — a shaft, a setback and a crown, enough triangles
+   to read as a tower and few enough that it is affordable at range. Past twice
+   the radius, the far tier is a plain box. Two tiers put the cliff at an
+   arbitrary distance; three put a second edge in a band where the buildings are
+   still recognisably buildings.
+
+   The budget is **per district**, not global, and that is the fix that matters.
+   A district's radius comes from its own size — a quarter of the way to see the
+   whole of it, clamped into the bounds the old global formula used, so a
+   three-file folder does not get a radius that would detail it from across the
+   city and a giant one does not take the whole frame's triangle budget alone.
+   The count allowance is then shared out in proportion to how many buildings each
+   district holds, with a floor, so every district is detailed at *its own* edge
+   instead of the dense quarter of the city consuming everything and leaving a
+   sparse one all boxes. Without that, `refreshResident` re-ranks on camera
+   travel and the ranking never moves on a repository under the cap.
+3. **District impostors.** Every district that is *not* resident is drawn as a
    single box sized from the manifest's own skyline envelope, so streaming leaves
    no hard edge at the horizon — for one extra draw call no matter how many
    districts are missing.
+
+**A tier that costs something is counted, and the far tier is not empty.** The far
+box is a plain box with no colour attribute, so about two dozen prop clusters
+that the detailed tier draws in full have no far form at all and simply do not
+appear — which used to be silent. The city now keeps a **demotion census**: how
+many buildings fell to the far tier, which clusters have no far-tier form, and,
+on the ground, a bounded field of survey pegs in the west margin, one per demoted
+building. A peg means exactly one thing: *this corner is a data point, not a
+building*. A build that demoted nothing gets **no field at all**, which is the
+honest thing to show rather than an empty one — and a rebuild that stops demoting
+clears the field instead of leaving the last one's pegs standing.
+
+The same discipline applies to prop clusters generally. Each cluster has its own
+instance budget and its own ranking that decides which instances survive, and
+every cluster that hit its budget records a row — how many were kept, how many
+dropped, and in what order — which is the viewer half of the **"What was cut"**
+audit described in *The legend*.
 
 Analysis, layout and geometry all happen in Python. The viewer never parses
 source; it receives numbers.
@@ -997,18 +1159,30 @@ any name appears. This is the natural artifact to share.
 ## How it is verified
 
 ```
-python3 -m unittest discover -s tests -p 'test_*.py'     # 307 tests, stdlib only
+python3 -m unittest discover -s tests -p 'test_*.py'     # stdlib only, no test runner
 ```
 
-307 across 16 modules, 85 s on a laptop. Reproduce it exactly:
+Reproduce the count exactly:
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py' | tail -3
-grep -c "^    def test_" tests/test_*.py
+ls tests/test_*.py | wc -l
 ```
 
-The second command is the count that has to agree: 16 files, 307 test methods,
-no test runner dependency.
+`python3 -m unittest tests.test_layout` does **not** work and never has:
+`tests/support.py` puts the repository root on `sys.path` but not `tests/`
+itself, and every `tests/test_*.py` module does `from support import …`, so the
+invocation dies with `ModuleNotFoundError: No module named 'support'`. Discovery
+is the working form, and `-k` is how you run one test:
+`python3 -m unittest discover -s tests -p 'test_golden.py' -k town_hall`.
+
+`tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
+the `test_*.py` pattern never collects them.
+
+The suite is **458 tests across 20 modules** as of this revision, all green.
+That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
+tests/test_*.py` happens to agree today, but it counts method *definitions*
+rather than executed tests, so it is a cross-check and not the number to quote.
 
 **Analyzer.** Golden tests build a committed fixture repository of known shape and
 assert its city: four districts, a Town Hall in `alpha` and not in `beta`, a park
@@ -1048,8 +1222,9 @@ because "it renders" is not the same as "it works":
   --virtual-time-budget=60000 --dump-dom "http://127.0.0.1:PORT/?selftest=1"
 ```
 
-which returns `ZION_SELFTEST {…}` containing **117 results on a plain city** (120 on a locked one opened without a passphrase, where 8 of them report themselves as not run because the city cannot evaluate them), 124 on an encrypted one opened with `&rawkey=`,
-every step name distinct, 117 passing. Reproduce it with:
+which returns `ZION_SELFTEST {…}`: **153 results on a plain city**, every step name distinct and none red;
+161 on an encrypted one opened with `&rawkey=`, which is the same 153 plus the eight `vault-*` steps only a
+locked city reaches. Reproduce it with:
 
 ```
 python3 zion.py build . -o /tmp/zion-city
@@ -1059,28 +1234,28 @@ python3 zion.py build . -o /tmp/zion-city
   --dump-dom "http://127.0.0.1:8815/?selftest=1" | grep -o 'ZION_SELFTEST {.*}' | head -c 200
 ```
 
-Where 117 comes from, so the number can be re-derived rather than trusted: the
-harness declares **121 distinct `check()` names** across 126 call sites in
-`viewer/js/main.js::runSelfTest`. **Nine of them are `vault-*`** and live inside
-the `if (encrypted)` branch, so eight of those are encrypted-only. One of the
-nine, `vault-detected`, runs on every city — it asserts the viewer noticed
-whether it is locked at all, which is true in both directions. That leaves 113
-literal steps a plain city reaches. Four more are emitted without a literal
-call site: `dom-probe` is pushed directly, and `legend-zombie`,
-`legend-reverts` and `legend-cohesion` come from a loop over the three legend
-rows that gained a real layer. 113 + 4 = **117**. To count them without running
-a browser:
+Or, without Chrome at all, derive every figure in this section from the source:
 
 ```
-grep -o "check('[^']*'" viewer/js/main.js | sed "s/check('//;s/'$//" | sort -u | wc -l   # 121
-grep -c "check('" viewer/js/main.js                                                    # 126 call sites
-grep -o "check('vault-[^']*'" viewer/js/main.js | sort -u                               # the 9
+python3 zion.py selftest            # print the derivation
+python3 zion.py selftest --check    # exit 1 if this file or CLAUDE.md disagrees
 ```
 
-An encrypted city opened with `&rawkey=` runs all 124: the same 117 plus the
-eight `vault-*` steps that only a locked city can reach.
+`selftest` reads `viewer/js/main.js::runSelfTest` and reports the distinct
+`check()` names, the call sites (**200** of them, across **157** distinct names),
+how many are `vault-*`, how many of those are encrypted-only, the steps pushed
+without a literal call site, the steps a loop emits once per id, and the plain and
+encrypted totals. `--check` holds four
+anchored numbers in this file and in `CLAUDE.md` to the derived value and exits 1
+on a mismatch, which is the mechanism that stops them rotting a fifth time.
 
-What the 117 cover: walk gravity (simulated until the player actually comes to
+Do not count these with `grep -o "check('[^']*'"`, and do not use
+`grep -c "check('" viewer/js/main.js`. About a third of the invocations put the
+name on the line after the `check(`, so both greps see a different number again —
+which is exactly how four wrong totals ended up in this file in the first place.
+`selftest` exists because those greps lied for months.
+
+What the checks cover: walk gravity (simulated until the player actually comes to
 rest on a surface), a collision test that drives the player into a building and
 asserts they stop outside it, drag-to-look rotating the camera without capturing
 the pointer or opening the inspector, a click on a building's projected position
@@ -1104,7 +1279,8 @@ Two of those are the ones worth knowing about, because they are rules rather
 than features. `lod-follows-camera` guards an invariant that a static assertion
 would miss. And a self-test that stops early with **no** failures is itself a
 failure, so every promise the harness awaits is bounded — the History slider's
-coalesced `setTimeline` is raced against a timeout for exactly that reason.
+coalesced `setTimeline` is raced against a timeout for exactly that reason, and
+`selfTestProgress.complete` is what tells a full run from a truncated one.
 
 `--enable-unsafe-swiftshader` is required. Without it, headless Chrome reports
 `NO_WEBGL` and renders nothing, which is a silent failure rather than an error.
@@ -1113,10 +1289,64 @@ the clock during a synchronous render loop, so `performance.now()` deltas come
 back as `0`. The same freeze is why `tour-no-jumps`, which asserts the tour never
 teleports, can read red under `--dump-dom` on an unmodified tree while passing
 under a wall-clock driver. Draw calls and resident counts are the deterministic
-gates.
+gates — which is one more reason the Playwright harness below drives a wall clock
+rather than the virtual one.
+
+**A Playwright harness drives the whole thing and takes a picture of each
+state.** `tools/verify_city.mjs` serves a built city over loopback, drives it
+with Playwright through **15 states**, writes one screenshot per state plus a
+`verify-report.json` into `--out`, and prints a JSON summary. It needs node on
+`PATH` and resolves Playwright from a global install rather than from a local
+`node_modules` — it never writes into one:
+
+```
+export PATH="/Users/pvrun/.nvm/versions/node/v24.21.0/bin:$PATH"
+node tools/verify_city.mjs --city /tmp/zion-city --out /tmp/zion-shots
+```
+
+**Node is a development dependency only.** Building and serving a city still
+needs neither node nor npm: `python3 zion.py build`, `serve`, `stats` and
+`report` are pure standard library, and this harness is not collected by
+`test_*.py` discovery. It is the one place in the tree that wants a browser
+driver, and it is optional.
+
+The states, in order: `01-city-stands`, `02-legend-rows`,
+`03-legend-switch-drives-geometry`, `04-lens-switch`, `05-query-language`,
+`06-inspector-building`, `07-interior`, `08-plan-view`, `09-minimap`,
+`10-city-hall`, `11-tour`, `12-palette`, `13-history-slider`, `14-walk-mode`,
+`15-narrow-viewport`. Three rules make its verdicts mean something:
+
+- **A state is green only when its own assertion passes.** Each state reads a
+  value back out of the live page and hands it to an `expect`; a false
+  expectation is a red state carrying the probe that produced it. A state is
+  also red if it logged a console error. Absence of output is not a verdict —
+  every state names the surface it exercised and the number it read.
+- **A state that hangs becomes a red, not a wedged run.** Every state runs under
+  a deadline, because a blocked renderer makes `page.keyboard.press` never
+  resolve and an awaited state with no deadline reports nothing at all, which is
+  indistinguishable from a box that is merely slow.
+- **A missing screenshot is reported separately from a red state.** The
+  assertion already had its answer before the picture was attempted, and
+  conflating "this city is broken" with "this machine was slow" produces a
+  first reading that is wrong. `summary.screenshotsMissing` carries the count
+  and `summary.screenshotsMissingIn` the names, and a missing picture never makes
+  `ok` false.
+
+`--skip-selftest` skips the `?selftest=1` leg entirely (it is the slow one).
+`--only 03,09` runs a subset by the two-digit prefix. `--boot-budget MS` (four
+minutes by default) is how long to wait for `window.zion`: a boot timeout on a
+loaded box is a **machine symptom, not a verdict on the city**, and the harness
+says so in the failure text rather than reporting a red state.
+`--state-budget MS` is the per-state deadline and `--budget MS` bounds the
+self-test collection.
+
+**The HUD works at 420 px wide with no horizontal overflow**, and `15-narrow-viewport`
+is what proves it: it sets the viewport to 420×780, reads
+`document.documentElement.scrollWidth` against `innerWidth`, screenshots what a
+phone sees, and reddens on overflow.
 
 **The HUD itself** needs eyes, not assertions: contrast is the one property none
-of those 117 checks measures. Chrome's `--screenshot` flag cannot capture this
+of the in-page checks measures. Chrome's `--screenshot` flag cannot capture this
 viewer at all — the frame loop never lets `--virtual-time-budget` expire, so the
 process hangs — so `tests/capture.py` drives Chrome over the DevTools Protocol,
 waits on wall-clock time, and runs a snippet before capturing (opening the
@@ -1172,10 +1402,49 @@ python3 zion.py build bench/tmp/repo-50000 -o /tmp/zion50k
 
 ---
 
+## Accessibility, and what it is not
+
+A 3D city is not reachable by assistive technology on its own terms, and this one
+does not pretend otherwise — it stops being a nameless rectangle. `viewer/index.html`
+gives the canvas a `role="img"` and an `aria-label`, and points it at a
+**visually-hidden text description** of what the scene currently holds, so a
+screen reader is told the city exists and roughly what is in it rather than
+landing on an unlabelled graphic. Live regions (`role="status"`,
+`aria-live="polite"`) carry the things that change without a page move — the
+filter summary, the tour caption, the vault's status line, and one `#hud-live`
+region for everything else. Focus is visible everywhere: the stylesheet used to
+carry a hand-written `:focus-visible` rule per control, and eleven controls had
+one while the rest had none, so there is now a **blanket rule** over
+`a`, `button`, `input`, `select`, `textarea`, `summary` and `[tabindex]`, with
+the old per-control rules kept only where they needed a different offset or
+colour. Legend switches are real `role="switch"` controls with `aria-checked`,
+not a `<div>` carrying a pressed state.
+
+And it fits: **`viewer/css/hud.css` has a `@media (max-width: 900px)`
+breakpoint**, so the HUD works at 420 px wide with no horizontal overflow — the
+panel and the title bar used to overlap outright there, and a status line ran off
+the right edge. The stylesheet now carries two media queries, the breakpoint and
+`prefers-reduced-motion`; it used to carry only the second.
+
+Six self-test checks hold this down rather than trusting it:
+`scene-has-accessible-name`, `scene-description-resolves`,
+`every-control-has-an-accessible-name`, `focus-rings-visible`,
+`live-regions-wired`, `hud-has-a-responsive-breakpoint`,
+`reduced-motion-has-a-blanket-rule` and `panels-sized-by-layout`.
+
+What this is not: there is no keyboard equivalent for flying a camera, no
+per-building accessible object, and no route from a screen-reader query to a
+selection in the 3D scene. The City Guide, the inspector, the palette, the filter
+bar and the query-word help are the reachable surfaces, and they carry the real
+content; the canvas carries an honest summary of it. The `15-narrow-viewport`
+Playwright state is what proves the 420 px claim.
+
+---
+
 ## Repository layout
 
 ```
-zion.py                  CLI: stats | build | serve | report | bench
+zion.py                  CLI: stats | build | serve | report | bench | selftest
 analyzer/
   walk.py                git-first file enumeration
   parse/                 python_ast · notebook · brace · markup · tabular
@@ -1189,7 +1458,7 @@ analyzer/
   owners.py              recency-weighted experts, author shares and Gini,
                          CODEOWNERS parsing and drift
   testmap.py             test→source links by import and by name stem,
-                         per-floor test attribution
+                         per-floor test attribution and per-floor risk
   deps.py                third-party trade: undeclared and unused packages
   clones.py              clone twins by winnowed fingerprints
   grades.py              A-F health grade per folder, now and at the baseline
@@ -1197,10 +1466,12 @@ analyzer/
                          main sequence, coordination cost
   layout.py              district depth rule, nested treemap, road classes,
                          region plinths, building grid
-  history.py             summary.json, the delta baseline, the census
+  history.py             summary.json, the delta baseline, the census,
+                         the stage clock, and faults for unreadable files
   crypto.py              AES-256-GCM + PBKDF2, WebCrypto-compatible framing
-  emit.py                the emit contract: LEGEND_SPEC, flags, INDEX_COLUMNS,
-                         the manifest, chunks, floor detail, string table
+  emit.py                the emit contract: LEGEND_SPEC, manifest.caps, flags,
+                         INDEX_COLUMNS, the manifest, chunks, floor detail,
+                         string table
   report.py              the same analysis as Markdown/JSON for `zion.py report`
 viewer/
   index.html · detail.html · css/hud.css
@@ -1211,19 +1482,31 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   307 stdlib tests + committed fixture repositories
+tests/                   458 stdlib tests + committed fixture repositories
+tools/                   verify_city.mjs — the Playwright harness (node, optional)
 bench/                   synthetic repository generator and measured results
 ```
 
-Two notes on that tree, because both were once wrong in this file. There is no
-`viewer/js/cityhall/` module and there never was: **`CityHall` is a class in
-`viewer/js/tour.js:20`** and the geometry that builds the landmark is
-`createCityHall` in `viewer/js/city.js:3173`. And `parts/structure.js` is not
-an afterthought — it carries the geometry for **eight** legend rows' worth of
-props: the no-entry sign, the traffic cones, the cross-bracing, the survey
-stake, the owner notice, the note pin, the smoke plume, the potholes, the debt
-tag, the debt haze, the debt pin, the kerb segment, the hazard kerb, the hub
-collar, the code notice, the defect lamp and the zombie and revert marks.
+`zion.py bench` takes one action, `generate`. There is no `bench run`: the
+subcommand was once listed in the parser's `choices` while printing *not
+implemented yet*, which is the worst of both — an advertised feature that can
+only fail. `zion.py selftest` is the sixth subcommand and needs neither a browser
+nor a built city; it derives the viewer's check counts straight from
+`viewer/js/main.js`.
+
+Three notes on that tree, because all three were once wrong in this file. There
+is no `viewer/js/cityhall/` module and there never was: **`CityHall` is a class in
+`viewer/js/tour.js:21`** and the geometry that builds the landmark is
+`createCityHall` in `viewer/js/city.js:4292`. And the `viewer/js/parts/` modules
+are not scratch files: they are where geometry lives, split by what it stands for.
+**`structure.js`** carries the sign-and-prop layer — the survey peg, the no-entry
+sign, the traffic cones, the cross-bracing, the survey stake (near and far), the
+owner notice, the note pin, the smoke plume, the potholes, the code notice, the
+defect lamp, the hub collar (near and far), the debt tag, the debt haze, the debt
+pin, the kerb segment and the hazard kerb. **`civic.js`** carries the standing
+landmarks and the surveyor's furniture — the census column, the grade mast, the
+harbour crate, the main-sequence dot, the scale bar, the north arrow and the
+street-name plate. `health.js` carries the zombie mark.
 
 **Line counts come in two conventions, and both are right.** `bench/results.md`
 reports **logical** lines — code only, blanks and comments excluded, the number

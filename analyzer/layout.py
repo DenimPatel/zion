@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from .history import stage_clock
 from .metrics import FileMetrics, RepoAnalysis
 
 # District count band.  Below the minimum the city has no neighbourhoods; above
@@ -509,6 +510,11 @@ def _grid_for(rect: Rect, count: int) -> tuple[int, int, float, float]:
 
 
 def build_layout(analysis: RepoAnalysis, depth: int | None = None) -> CityLayout:
+    with stage_clock().measure("layout"):
+        return _build_layout(analysis, depth)
+
+
+def _build_layout(analysis: RepoAnalysis, depth: int | None) -> CityLayout:
     files = analysis.files
     layout = CityLayout()
     if not files:

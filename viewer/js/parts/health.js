@@ -32,6 +32,19 @@
  *   revertMarkGeometry     a counterweight and a hook on the roof: this much of
  *                          the file's history was taken back. Uniform scale,
  *                          y 0..1, on the roof.
+ *
+ * The three far-tier forms below exist because a demoted building used to lose
+ * every prop silently (Z-272). Each one is the same signal in four boxes:
+ *
+ *   hazardBarrierFarGeometry   four short posts with a stripe, so a cordoned
+ *                              plot still reads as cordoned at 300 m. X/Z is
+ *                              the footprint, Y in metres.
+ *   zombieMarkFarGeometry      a low grey cap on the plot with one leaning
+ *                              board: the "nothing here any more" form. X/Z is
+ *                              the footprint, Y in metres.
+ *   revertMarkFarGeometry      a single rail along the roof, tilted: the
+ *                              "this much was taken back" form. Unit scale,
+ *                              y 0..1, on the roof.
  */
 
 import {
@@ -61,6 +74,60 @@ function brace(THREE, from, to, w) {
   );
   geometry.translate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
   return tag(geometry, PART_FIXED, Math.min(a.y, b.y), Math.max(a.y, b.y));
+}
+
+/**
+ * The far tier's cordon: four posts and a rail, in unit-footprint X/Z.
+ *
+ * The detailed barrier is 40 triangles of striped jersey barrier; at 300 m that
+ * is a smudge on the plate, and a smudge is not the same as "this plot is shut".
+ * A rail at chest height with an orange stripe on it is, and it is six boxes
+ * instead of forty triangles. A barrier with no far form was one of the losses
+ * Z-272 was about.
+ */
+export function hazardBarrierFarGeometry(THREE) {
+  const parts = [];
+  const e = 0.58;
+  const h = 2.2;
+  for (const [px, pz] of [[-e, -e], [e, -e], [-e, e], [e, e]]) {
+    parts.push(paint(THREE, box(THREE, { w: 0.12, d: 0.12, x: px, z: pz, y0: 0, y1: h, part: PART_FIXED }), [0.35, 0.36, 0.38]));
+  }
+  for (const z of [-e, e]) {
+    parts.push(paint(THREE, box(THREE, { w: e * 2, d: 0.07, y0: h * 0.62, y1: h * 0.62 + 0.34, z, part: PART_FIXED }), ORANGE));
+  }
+  for (const x of [-e, e]) {
+    parts.push(paint(THREE, box(THREE, { w: 0.07, d: e * 2, x, y0: h * 0.62, y1: h * 0.62 + 0.34, part: PART_FIXED }), ORANGE));
+  }
+  return mergeColouredParts(THREE, parts);
+}
+
+/**
+ * The far tier's cleared plot: a grey cap and one leaning board.
+ *
+ * A zombie's legend row says a dead building has no form to give it, so the
+ * near tier draws the ground and a sign. From three hundred metres the sign is
+ * the whole message and it is one pixel, so what survives is the part that is
+ * about the ground: a flat cap the plot's own plate does not have, and a board
+ * at an angle so it catches light differently from the box it replaces.
+ */
+export function zombieMarkFarGeometry(THREE) {
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 1, d: 1, y0: 0, y1: 0.5, part: PART_FIXED }), [0.4, 0.41, 0.44]),
+    paint(THREE, box(THREE, { w: 0.06, d: 0.5, x: 0.2, y0: 0.5, y1: 2.6, part: PART_FIXED }), [0.62, 0.63, 0.66]),
+  ]);
+}
+
+/**
+ * The far tier's revert mark: one tilted rail instead of a hook and jib.
+ *
+ * A roof rail at 30 degrees is "something came down off this" at any distance;
+ * a counterweight and a cable are not. Unit scale, y 0..1, seated on the roof.
+ */
+export function revertMarkFarGeometry(THREE) {
+  return mergeColouredParts(THREE, [
+    paint(THREE, tag(new THREE.BoxGeometry(0.16, 0.16, 3.4).applyMatrix4(new THREE.Matrix4().makeRotationX(0.5)), PART_FIXED, 0.1, 0.9), [0.95, 0.2, 0.33]),
+    paint(THREE, box(THREE, { w: 0.4, d: 0.4, y0: 0, y1: 0.12, part: PART_FIXED }), [0.4, 0.4, 0.42]),
+  ]);
 }
 
 /**

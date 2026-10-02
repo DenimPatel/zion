@@ -15,7 +15,7 @@
  * from.
  */
 
-import { columnIndex } from './facets.js';
+import { columnIndex, FLAG_BITS, FLAG_BITS2 } from './facets.js';
 import { CENSUS_SIGNALS } from './city.js';
 
 export class CityHall {
@@ -84,12 +84,19 @@ export class CityHall {
       const p = document.createElement('p');
       p.className = 'hall-grade';
       const moved = cityGrade.baselineGrade ? cityGrade.score - cityGrade.baselineScore : 0;
+      // `grade` and `baselineGrade` are analyzer output reached through
+      // `city.json`, and they are interpolated into `innerHTML` here like every
+      // other string in this file -- except that they were the two that were not
+      // escaped, so a repository whose grade text contains a `<` or a quote put
+      // live markup and an `onerror` handler into this panel. A letter grade
+      // cannot contain either, which is exactly why the hole survived: it takes
+      // a hand-written or generated manifest to walk through it.
       const trend = cityGrade.baselineGrade
         ? ` <span class="grade-trend ${moved > 0.5 ? 'better' : moved < -0.5 ? 'worse' : ''}">` +
-          `${moved > 0.5 ? '▲' : moved < -0.5 ? '▼' : '='} ${cityGrade.baselineGrade} at the baseline</span>`
+          `${moved > 0.5 ? '▲' : moved < -0.5 ? '▼' : '='} ${escapeHtml(cityGrade.baselineGrade)} at the baseline</span>`
         : '';
       const why = (cityGrade.gradeWhy || []).slice(0, 3).map(([sig, pts]) => `${escapeHtml(sig)} −${pts}`).join(', ');
-      p.innerHTML = `Health grade <span class="grade-badge grade-${cityGrade.grade}">${cityGrade.grade}</span> ` +
+      p.innerHTML = `Health grade <span class="grade-badge grade-${escapeHtml(cityGrade.grade)}">${escapeHtml(cityGrade.grade)}</span> ` +
         `${Math.round(cityGrade.score)} / 100${trend}${why ? ` · most points lost to ${why}` : ''}`;
       this.body.append(p);
     }
@@ -132,11 +139,14 @@ export class CityHall {
       const tr = document.createElement('tr');
       tr.className = 'clickable';
       tr.dataset.folderRow = district ? String(district.id) : '';
+      // Escaped for the same reason the city grade above is: these three are
+      // analyzer output, they land in `innerHTML`, and an unescaped `<` in them
+      // is an `onerror` handler rather than a letter.
       const g = district && district.grade
-        ? `<span class="grade-badge grade-${district.grade}">${district.grade}</span>` +
+        ? `<span class="grade-badge grade-${escapeHtml(district.grade)}">${escapeHtml(district.grade)}</span>` +
           (district.baselineGrade && district.baselineGrade !== district.grade
             ? `<span class="grade-trend ${district.score > district.baselineScore ? 'better' : 'worse'}">` +
-              `${district.score > district.baselineScore ? '▲' : '▼'}${district.baselineGrade}</span>`
+              `${district.score > district.baselineScore ? '▲' : '▼'}${escapeHtml(district.baselineGrade)}</span>`
             : '')
         : '—';
       tr.innerHTML =
@@ -220,14 +230,8 @@ CityHall.prototype._orientation = function _orientation(o, s) {
   // `_risk_reasons`), so the reader is told which signals fired and can look
   // each one up in the City Guide instead of being told "risky" and nothing
   // else. `LEGEND_SPEC`'s labels are whole sentences and would fill the table,
-  // so these are the short names -- one per id the analyzer can put there.
-  const RISK_SIGNALS = {
-    zombie: 'a zombie', hotspots: 'a hotspot', oversized: 'oversized',
-    defects: 'defect-prone', untested: 'risky and untested', hubs: 'a hub',
-    cycles: 'in an import cycle', orphans: 'possibly dead code',
-    knowledge: 'its owner has left', codes: 'breaks a declared building code',
-    debt: 'written-down debt',
-  };
+  // so these are the short names -- one per id the analyzer can put there, from
+  // the module-level `RISK_SIGNALS` table.
   const why = (reasonIdx) =>
     s(reasonIdx)
       .split(' ')
@@ -599,7 +603,12 @@ CityHall.prototype._folderHealth = function _folderHealth(manifest) {
     const ask = (district.experts || []).map((e) => this.source.s(e.name)).filter(Boolean).slice(0, 2).join(', ') || '—';
     const abst = district.abstractness >= 0 ? district.abstractness.toFixed(2) : '—';
     const dist = district.distance >= 0 ? district.distance.toFixed(2) : '—';
-    const zone = district.zone ? ` title="zone of ${district.zone}" class="num zone-${district.zone}"` : ' class="num"';
+    // A third unescaped analyzer string the item did not name: `zone` is a
+    // legend word from the manifest, interpolated into a `title` and a class
+    // here, so the same payload that broke the grade badge breaks this row.
+    const zone = district.zone
+      ? ` title="zone of ${escapeHtml(district.zone)}" class="num zone-${escapeHtml(district.zone)}"`
+      : ' class="num"';
     tr.innerHTML = `<td>${escapeHtml(this.source.districtLabel(district))}</td><td class="num">${district.ca || 0}</td>` +
       `<td class="num">${district.ce || 0}</td><td class="num">${inst}</td><td class="num">${abst}</td>` +
       `<td${zone}>${dist}</td><td class="num">${tested}</td><td>${escapeHtml(ask)}</td>`;
@@ -718,19 +727,148 @@ function escapeHtml(text) {
 const files = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
 
 /**
+ * The English name of every signal `analyzer/history.py::SIGNALS` can put in a
+ * grade's "why" list. Append-only, like the tuple it mirrors: a name missing
+ * here is printed as its own id, which is at least honest, but it reads as a
+ * bug, so the table is meant to be a superset.
+ *
+ * This is the canonical table. `viewer/js/inspector.js` carried a copy of it
+ * under the same name with the same keys; two copies is how they drift, so this
+ * one is exported and the inspector's is meant to import it. Only the *English
+ * names* were ever duplicated -- `RISK_SIGNALS` below is a different
+ * vocabulary, the legend ids `analyzer/emit.py::_risk_reasons` returns, and it
+ * was never the same table.
+ */
+export const SIGNAL_NAMES = {
+  hotspot: 'hotspots', defect: 'defect-prone', cycle: 'import cycles', violation: 'layering violations',
+  untested: 'untested risk', knowledge: 'an owner who has gone', rising: 'rising hotspots',
+  oversized: 'oversized files', hub: 'a hub', clone: 'copied code', hiddencoupling: 'hidden coupling',
+  orphan: 'possible dead code', drift: 'CODEOWNERS drift', bugprone: 'bug-prone files', codes: 'building codes',
+};
+
+/** One signal's English name, degrading to its own id rather than to nothing. */
+const signalName = (signal) => SIGNAL_NAMES[signal] || signal;
+
+/**
+ * The short name of every risk `analyzer/emit.py::_risk_reasons` can name.
+ *
+ * The analyzer's own words for a risk are legend ids ("hotspots oversized"),
+ * not `history.SIGNALS` ids: they are plural where the grade signal is singular
+ * (`hotspots` against `hotspot`) and they merge three grade signals into one
+ * risk (`defects` covers both `defect` and `bugprone`) and add one the grader
+ * has no signal for (`debt`). So this is a second table and not a synonym for
+ * the first, and it must be a superset of what `_risk_reasons` can return --
+ * an id missing here is printed raw, in the middle of a sentence.
+ */
+export const RISK_SIGNALS = {
+  zombie: 'a zombie', hotspots: 'a hotspot', oversized: 'oversized',
+  defects: 'defect-prone', untested: 'risky and untested', hubs: 'a hub',
+  cycles: 'in an import cycle', orphans: 'possibly dead code',
+  knowledge: 'its owner has left', codes: 'breaks a declared building code',
+  debt: 'written-down debt',
+};
+
+/** Exactly one full stop, whatever the clause it came from looked like. */
+const sentence = (text) => `${String(text).replace(/\.\s*$/, '')}.`;
+
+/**
+ * "a change here reaches 12 files" reads as a sentence start; a path does not.
+ * A first word made only of word characters is a clause, and anything with a
+ * slash or a dot in it is a name, so names keep the case they were given.
+ */
+const capitalise = (text) => (/^[a-z][\w'’-]* /.test(text) ? text[0].toUpperCase() + text.slice(1) : text);
+
+/**
+ * The one file in a district worth being shown, and the reasons it is worth it.
+ *
+ * The tour used to name a district and a handful of counts and nothing else,
+ * because `districtCaption` read nothing but the district record. The per-file
+ * rows are already in the browser -- `index.json` is fetched once, up front, for
+ * the facet index (`viewer/js/loader.js::CitySource::index`) -- so the sentence
+ * the tour could not say is a ranking over rows that are already in memory.
+ *
+ * The order is the worklist's (`viewer/js/main.js::WORKLIST_TERMS`) and the
+ * reasoning is its reasoning: a declared building code outranks a hotspot,
+ * because a code is a promise somebody wrote down. It is written out again
+ * rather than imported because main.js is the orchestrator that imports this
+ * file, and importing it back would close the cycle. The bit values are *not*
+ * written out again: they are `facets.js::FLAG_BITS`, the one table that
+ * mirrors `analyzer/emit.py`.
+ *
+ * A locked city gets no spotlight. Its string table is ciphertext, so a row has
+ * a path index and no name, and "building 47 is the one to look at" is not a
+ * thing a reader can act on -- the district's own counts carry the stop until
+ * the passphrase arrives.
+ */
+function spotlightTable(rows, col, s) {
+  const best = new Map();
+  for (const row of rows) {
+    const name = s(row[col.path]) || s(row[col.name]) || '';
+    if (!name) continue;
+    const flags = Number(row[col.flags]) || 0;
+    const flags2 = col.flags2 === undefined ? 0 : Number(row[col.flags2]) || 0;
+    const why = [];
+    const add = (weight, clause) => why.push({ weight, clause });
+    if (flags & FLAG_BITS.codes) add(5, 'it breaks a declared building code');
+    if (flags & FLAG_BITS.untestedrisk) add(4, 'it is risky and covered by no test');
+    if (flags2 & FLAG_BITS2.zombie) add(3, 'it is dead weight: old, imported by nobody, covered by no test');
+    const fixes = Number(row[col.fixes]) || 0;
+    // "3 fix commits say they are fixing it" is the claim; a count of one does
+    // not get to say "commits", and a single fix on a file with no other history
+    // is a different (weaker) statement than a run of them.
+    if (fixes > 1) add(3, `${files(fixes, 'fix commit')} say they are fixing it`);
+    else if (fixes === 1) add(3, 'its one commit so far is a fix');
+    const impact = Number(row[col.impact]) || 0;
+    if (impact > 0) add(2, `a change here reaches ${files(impact, 'file')}`);
+    if (flags2 & FLAG_BITS2.revertheavy) {
+      add(2, `${Math.round((Number(row[col.revert]) || 0) * 100)}% of its history was taken back`);
+    }
+    if (flags & FLAG_BITS.hotspot) add(1, 'it is a hotspot: big, and changing faster than anything around it');
+    if (!why.length) continue;
+    why.sort((a, b) => b.weight - a.weight);
+    const weight = why.reduce((sum, entry) => sum + entry.weight, 0);
+    const loc = Number(row[col.loc]) || 0;
+    const held = best.get(row[col.district]);
+    // Ties go to the bigger file: at equal alarm, the one with more to read is
+    // the one a tour should stop at.
+    if (!held || weight > held.weight || (weight === held.weight && loc > held.loc)) {
+      best.set(row[col.district], { name, weight, loc, clauses: why.slice(0, 2).map((entry) => entry.clause) });
+    }
+  }
+  return best;
+}
+
+/** The spotlight as one clause, or null when the district has none. */
+function spotlightClause(spot) {
+  if (!spot) return null;
+  const [first, second] = spot.clauses;
+  return `${spot.name} is the one to look at — ${first}${second ? `, and ${second}` : ''}`;
+}
+
+/**
  * One sentence about a district, carrying the most interesting true thing about
  * it.
  *
  * The caption used to be six counts in a row, which described a district the
- * way a spreadsheet does. A tour is read once, in motion, so each stop gets the
- * one thing a newcomer would want told about it, and the shape of the block
- * only when nothing is wrong with it. Every claim below is a field on the
- * district record (`analyzer/emit.py::_district_extras` and `_grade_fields`);
- * where the record cannot support a claim the clause is not written, which is
- * why the list is a ladder of `if`s rather than a template with holes in it.
+ * way a spreadsheet does, and it could not open a single per-file row, so it
+ * could never say "this is the one that keeps breaking". A tour is read once, in
+ * motion, so each stop leads with the most specific true thing available -- a
+ * named file, then the signal the folder's grade was lost to, then the shape of
+ * the block -- and falls back to the counts only when nothing is wrong with it.
+ * Every claim below is a field on the district record
+ * (`analyzer/emit.py::_district_extras` and `_grade_fields`) or one row of
+ * `index.json`; where the record cannot support a claim the clause is not
+ * written, which is why the list is a ladder of `if`s rather than a template
+ * with holes in it.
  */
-function districtCaption(district, s) {
-  const name = s(district.key) || `District ${district.id}`;
+function districtCaption(district, s, spot) {
+  // "(root)" is the key the layout sorts on, not a name a reader would use --
+  // `CitySource::districtName` already says "root files" for it, and the caption
+  // is the one line of the tour that names the block out loud. A locked city has
+  // no key to read, so the name falls back to the district's number, which is
+  // what a locked tour has always said.
+  const key = s(district.key);
+  const name = key ? (key === '(root)' ? 'Root files' : key) : `District ${district.id}`;
   const claims = [];
 
   if (district.zone === 'pain') {
@@ -780,10 +918,24 @@ function districtCaption(district, s) {
       'An ordinary block: no hotspot, no absent owner, no cycle and no untested-risk file among them.'
     );
   }
+  // Specificity is the order, not the wording: a named file first, then the
+  // signal the folder's grade was lost to, then the shape of the block. The
+  // caption is read once, in motion, so it leads with the most interesting
+  // true thing it can say and falls back to the counts only when the block is
+  // actually clean. `gradeWhy` is sorted largest-first by
+  // `analyzer/grades.py`, so its head is the signal that cost the most.
+  const lede = [];
+  const named = spotlightClause(spot);
+  if (named) lede.push(named);
+  const lost = (district.gradeWhy || [])[0];
+  if (lost && Number(lost[1]) > 0) {
+    lede.push(`it lost ${Number(lost[1]).toFixed(1)} of its 100 grade points to ${signalName(lost[0])}`);
+  }
+  const sentences = lede.concat(claims);
   // One claim is the headline; a second is its own sentence, so a stop reads as
   // two thoughts rather than as a list with commas in it.
-  const second = claims[1] ? ` ${claims[1][0].toUpperCase()}${claims[1].slice(1)}.` : '';
-  return `${name} — ${claims[0]}.${second}`;
+  const second = sentences[1] ? ` ${sentence(capitalise(sentences[1]))}` : '';
+  return `${name} — ${sentence(sentences[0])}${second}`;
 }
 
 /**
@@ -853,16 +1005,29 @@ export class Tour {
     this.route = null;
     this.phase = 'lead';
     this.elapsed = 0;
-    // The memo behind `stops`, and the `source.locked` value it was built at.
-    this._stops = null;
+    // The memo behind `stopPlan()`, and the `source.locked` value it was built at.
+    this._plan = null;
     this._stopsLocked = null;
+    // districtId -> the file a stop can name, filled in when `index.json` lands.
+    this._spotlight = null;
+    this._loadSpotlight();
   }
 
   /**
-   * One stop per district, carrying a sentence about it as the caption.
+   * One stop per district, carrying a sentence about it as the caption, plus the
+   * number of districts they were sampled from.
    *
    * Capped at `MAX_TOUR_STOPS`, sampled evenly, because a 320-district city
    * should still produce a watchable tour.
+   *
+   * This used to be a getter that also *assigned* `this.sampledFrom`, and the
+   * announcement read `this.sampledFrom` to decide whether to disclose the
+   * sampling. So the caption's "stop 3 of 19" could disagree with the caption
+   * "of 320 districts" depending on who read the property first and when, and a
+   * read had a side effect another method was silently depending on. The plan is
+   * one value now: `start()` carries `sampledFrom` into the route, which is
+   * where `_announce` reads it from, and reading `stops` builds nothing but the
+   * memo.
    *
    * Memoised, because this rebuilt every stop, eye point, target and caption on
    * every read -- and the self-test reads it three times. The memo is keyed on
@@ -870,9 +1035,9 @@ export class Tour {
    * that, a reader who unlocked the city mid-session would be left touring a
    * set of captions that still said "(locked)" forever.
    */
-  get stops() {
+  stopPlan() {
     const source = this.source;
-    if (this._stops && this._stopsLocked === source.locked) return this._stops;
+    if (this._plan && this._stopsLocked === source.locked) return this._plan;
     const manifest = source.manifest;
     const s = (i) => source.s(i);
     const all = manifest.districts;
@@ -882,7 +1047,6 @@ export class Tour {
         : Array.from({ length: MAX_TOUR_STOPS }, (_, i) =>
             all[Math.floor((i * all.length) / MAX_TOUR_STOPS)]
           );
-    this.sampledFrom = all.length;
     const stops = districts.map((district) => {
       const [x, z, w, h] = district.rect;
       const span = Math.max(w, h);
@@ -891,12 +1055,51 @@ export class Tour {
         district,
         eye: [x + w / 2 - span * 0.42, height * 1.35 + 18, z + h / 2 + span * 0.5],
         target: [x + w / 2, height * 0.35, z + h / 2],
-        caption: districtCaption(district, s),
+        caption: districtCaption(district, s, this._spotlightFor(district.id)),
       };
     });
-    this._stops = stops;
+    this._plan = { stops, sampledFrom: all.length };
     this._stopsLocked = source.locked;
-    return stops;
+    // The captions just written were composed against whatever the index knew;
+    // this is the one chance to pick it up before they are read.
+    this._loadSpotlight();
+    return this._plan;
+  }
+
+  get stops() {
+    return this.stopPlan().stops;
+  }
+
+  /**
+   * The per-file spotlight, from `index.json`.
+   *
+   * `index.json` is unauthenticated and always plaintext, so the rows are
+   * readable in a locked city -- but their *names* are string indices into a
+   * ciphertext table, which is why a locked city gets no spotlight at all. The
+   * fetch is `CitySource.index()`'s own memo, so this costs no request: the
+   * facet index asked for the same file at boot.
+   */
+  _loadSpotlight() {
+    const source = this.source;
+    if (source.locked) {
+      this._spotlight = null;
+      return;
+    }
+    source.index().then(
+      (rows) => {
+        const table = spotlightTable(rows, columnIndex(source.manifest.indexColumns), (i) => source.s(i));
+        this._spotlight = table;
+      },
+      () => {
+        // A city with no index (or one that failed to load) tours on the
+        // district record alone, which is what it did before.
+        this._spotlight = null;
+      }
+    );
+  }
+
+  _spotlightFor(districtId) {
+    return this._spotlight ? this._spotlight.get(districtId) || null : null;
   }
 
   start() {
@@ -904,7 +1107,8 @@ export class Tour {
       this.stopTour();
       return;
     }
-    const stops = this.stops;
+    const plan = this.stopPlan();
+    const stops = plan.stops;
     if (!stops.length) return;
     const THREE = this.THREE;
 
@@ -940,6 +1144,10 @@ export class Tour {
       eye: new THREE.CatmullRomCurve3(eyePoints, true, 'catmullrom', 0.5),
       look: new THREE.CatmullRomCurve3(lookPoints, true, 'catmullrom', 0.5),
       stops,
+      // How many districts the route was sampled from, carried on the route so
+      // the announcement can disclose the sampling from a value it was handed
+      // rather than from a field a getter happened to leave behind.
+      sampledFrom: plan.sampledFrom,
       legTimes: [],
       legStarts: [],
       total: 0,
@@ -1094,9 +1302,17 @@ export class Tour {
     this.stopIndex = index;
     const stop = this.route.stops[index];
     const total = this.route.stops.length;
-    const sampled =
-      this.sampledFrom && this.sampledFrom > total ? ` of ${this.sampledFrom} districts` : '';
+    // The disclosure, read off the route's own count. Taking it from the route
+    // rather than from a field the `stops` getter left behind is the whole
+    // point: the announcement now depends on a value it was handed.
+    const sampledFrom = this.route.sampledFrom;
+    const sampled = sampledFrom > total ? ` of ${sampledFrom} districts` : '';
     this.dom.label.textContent = `Tour ${index + 1} / ${total}${sampled}`;
+    // A caption is worth showing with the file it names when the camera has
+    // settled on the block, and `index.json` is fetched asynchronously, so the
+    // caption is composed when it is announced rather than only when the route
+    // was built. Recomposing it moves no camera and touches nothing else.
+    stop.caption = districtCaption(stop.district, (i) => this.source.s(i), this._spotlightFor(stop.district.id));
     this.dom.caption.textContent = stop.caption;
     // Tell the viewer which block is being described, so there is something to
     // look at while the camera holds.
@@ -1229,7 +1445,12 @@ function mainSequenceChart(districts, labelOf, onPick) {
       class: `ms-dot ${d.zone ? `ms-${d.zone}` : d.distance > 0.5 ? 'ms-far' : 'ms-near'}`,
       tabindex: 0,
     });
-    dot.append(make('title', {}, `${labelOf(d)} · A ${d.abstractness.toFixed(2)} · I ${d.instability.toFixed(2)} · D ${d.distance.toFixed(2)}`));
+    // `distance` is -1 in the record whenever architecture was not computed, and
+    // `d.distance.toFixed(2)` on that throws and takes the whole panel with it.
+    // `_placement` already filters for A and I, but it filters on two numbers,
+    // not three, and a district that has both can still have no D.
+    const dist = d.distance >= 0 ? d.distance.toFixed(2) : '—';
+    dot.append(make('title', {}, `${labelOf(d)} · A ${d.abstractness.toFixed(2)} · I ${d.instability.toFixed(2)} · D ${dist}`));
     dot.addEventListener('click', () => onPick(d));
     dot.addEventListener('keydown', (event) => { if (event.key === 'Enter') onPick(d); });
     svg.append(dot);

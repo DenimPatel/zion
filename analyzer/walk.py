@@ -24,6 +24,8 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 
+from .history import stage_clock
+
 # Directories and files that are never project content.  Only consulted on the
 # fallback (non-git) path, because git's own answer is strictly better.
 NOISE_DIRS = frozenset(
@@ -221,6 +223,14 @@ class FileWalker:
         self.max_buildings = max_buildings
 
     def walk(self) -> WalkResult:
+        # The walk is the first stage of every build, so it is where the build's
+        # stage clock starts: a new walk is a new build, and the seconds the
+        # next stages spend are then this build's and not the last one's.
+        stage_clock().reset()
+        with stage_clock().measure("walk"):
+            return self._walk()
+
+    def _walk(self) -> WalkResult:
         result = WalkResult()
         rels: list[str] | None = None
         if not self.include_noise and _is_git_worktree(self.root):

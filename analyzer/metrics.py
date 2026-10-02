@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from . import parse as parse_pkg
 from .gitmeta import GitIndex, days_since
-from .health import CONVENTIONAL_ENTRY_NAMES, _is_code, _rank
+from .health import CONVENTIONAL_ENTRY_NAMES, _is_code, _rank, is_vendored
 from .parse import Floor
 from .walk import FileEntry
 
@@ -83,6 +83,71 @@ def is_noise_path(rel: str) -> bool:
     if parts[-1] in NOISE_FILES:
         return True
     return parts[-1].endswith((".pyc", ".pyo"))
+
+
+# --------------------------------------------------------------------------
+# Debt: one field, one filter, one sort key
+# --------------------------------------------------------------------------
+#
+# A debt marker is a TODO / FIXME / HACK / XXX written inside a comment (see
+# `parse.scan_debt`).  Four surfaces count them -- `health.review`'s list,
+# `report.build_report`'s list, the manifest total in `emit._review`, and the
+# `debt` index column -- and they used to be four answers to one question:
+#
+#   * the record carried two fields, `debt_markers` (an int) and `debt` (the
+#     listed `(line, marker, text)` triples), written as if they could differ;
+#   * `health.finalize_health` cleared the *list* for a vendored file and left
+#     the *count*, so a vendored file was a building with 12 potholes and
+#     nothing to read at the first of them;
+#   * the two lists sorted by the count and by `len(list) or count` -- two
+#     different sort keys for one list, in the same order for every file whose
+#     two fields agreed and a different one for a vendored file.
+#
+# So the definition lives here, once, and the fields are written to satisfy it:
+# `record.debt_markers == len(record.debt)` for every file, by construction, and
+# a vendored file carries neither.  Every reader downstream (health, report,
+# emit) can then use either field and get the same number, and the two lists
+# rank identically because there is only one number to rank on.  `debt_lines`
+# and `debt_total` below are the accessors; the flag gate is in health.
+#
+# What this does NOT settle: which *population* the lists are over (every file,
+# or only code).  That is `health._is_code` vs "all files", and it is a
+# different question from this one -- see the note in `debt_total`.
+#
+# The one field this definition retires is `ParseResult.debt_markers`, the
+# parsers' raw word count: assigned by `parse/python_ast.py` and
+# `parse/brace.py`, read by no analyzer code (this assignment overwrites it
+# unconditionally), and asserted only by `tests/test_parsers.py` and
+# `tests/test_third_layer.py` against the parser's own output.  It is a
+# deletion in `analyzer/parse/` and two assertions in `tests/`, both outside
+# this file; the comment at the assignment in `analyze` says the same thing at
+# the point where the overwrite happens.
+
+def debt_lines(record: FileMetrics) -> list[tuple[int, str, str]]:
+    """This file's debt markers, the canonical list: empty for vendored code.
+
+    Vendored third-party code's TODOs are its upstream's, not this
+    repository's, so they are excluded here -- at the point of definition, once,
+    rather than by a filter bolted onto one of the four readers.
+    """
+    return [] if is_vendored(record.rel) else record.debt
+
+
+def debt_total(record: FileMetrics) -> int:
+    """The canonical marker count, always ``len(debt_lines(record))``.
+
+    Equal to ``record.debt_markers`` by construction, and equal to
+    ``len(record.debt)`` for a file this repository owns -- which is what makes
+    the two former sort keys (`-debt_markers` and `-(len(debt) or
+    debt_markers)`) the same key.  It is a function rather than a field read so
+    that a reader which forgot the vendored rule still gets it.
+    """
+    return len(debt_lines(record))
+
+
+def has_debt(record: FileMetrics) -> bool:
+    """Whether this file carries any debt marker worth drawing."""
+    return debt_total(record) > 0
 
 
 # --------------------------------------------------------------------------
@@ -333,6 +398,16 @@ class FileMetrics:
     file_instability: float = -1.0  # fan-out / (fan-in + fan-out); -1 with no imports either way
     # Ownership (analyzer/owners.py).
     author_shares: list[tuple[str, float]] = field(default_factory=list)
+    # What the `owners.MAX_AUTHOR_SHARES` cap left off the end of
+    # `author_shares`, over the same positive-lines denominator the listed
+    # shares use. Written by `owners.finalize_owners` (the recency-weighted
+    # author roll-up, beside `author_shares`), read by `emit`'s `authorShares`
+    # building key and by `tests/test_people.py::OwnershipShareTests`. Declared
+    # here because this module owns `FileMetrics`: a field another module
+    # monkey-patches onto a dataclass is invisible to `dataclasses.fields`, to
+    # `emit._required`, and to anyone reading the record. Append-only, default
+    # 0.0 so a record built without owners still lays out.
+    author_rest_share: float = 0.0
     expert_scores: dict[str, float] = field(default_factory=dict)
     experts: list[tuple[str, float]] = field(default_factory=list)
     author_buckets: dict[str, set[int]] = field(default_factory=dict)
@@ -358,6 +433,10 @@ class FileMetrics:
     fix_ratio: float = 0.0  # fix_commits / commits
     revert_ratio: float = 0.0  # revert_commits / commits, 0.0 for a file with no commits
     is_bugprone: bool = False  # top slice by fix commits, with a real share of them
+    # Debt markers, the two fields that used to disagree. Both are written once,
+    # in `analyze`, from the same list: `debt_markers == len(debt)` for every
+    # file, and both are 0/[] for a vendored file. Read them through
+    # `debt_total` / `debt_lines`, which state the rule rather than assume it.
     debt_markers: int = 0  # debt markers written down as markers, in comments (see parse.scan_debt)
     class_count: int = 0
     abstract_count: int = 0
@@ -372,7 +451,7 @@ class FileMetrics:
     zombie: bool = False
     is_hub: bool = False  # top decile of both fan-in and fan-out: a change ripples both ways
     import_depth: int = 0  # longest chain of imports reachable from this file (cycles collapsed)
-    debt: list[tuple[int, str, str]] = field(default_factory=list)  # (line, marker, text)
+    debt: list[tuple[int, str, str]] = field(default_factory=list)  # (line, marker, text); see debt_markers
     fingerprints: list[int] = field(default_factory=list)  # scratch for clones.py, emptied after
     clone_of: list[tuple[str, float]] = field(default_factory=list)  # (other rel, shared ratio)
     is_clone: bool = False
@@ -462,6 +541,12 @@ class RepoAnalysis:
     truncated: bool = False
     git: GitIndex | None = None
     languages: dict[str, int] = field(default_factory=dict)
+    # Bytes on disk, over every walked file. Read by `zion.py` (stats, the text
+    # report) and by `emit` (`stats.totalBytes`). Deliberately *not* read from
+    # `walk.WalkResult.total_bytes`, which is the same number under the same
+    # name, is written on every build by `walk.py` and is read by nothing --
+    # the analyzer takes the walk's file list and sums the sizes itself, so
+    # there is one place that number is computed and one place that says so.
     total_bytes: int = 0
     cycles: list[list[str]] = field(default_factory=list)  # import cycles, largest first
     architecture: object = None  # architecture.Architecture, once a layout exists
@@ -478,6 +563,15 @@ class RepoAnalysis:
     # root, the same convention `_finalize_impact` uses; districts are only
     # assigned later, by build_layout.
     folder_ownership_gini: dict[str, float] = field(default_factory=dict)
+    # The two folder roll-ups, keyed the way districts are named (every
+    # ancestor of a file's directory, "(root)" for the repository itself), each
+    # holding `revertRatio` and `ownershipGini` -- see `folder_rollup`. Filled
+    # by `analyze()` after the finalizers, because the revert half needs the
+    # commit counts gitmeta resolved and the ownership half needs the per-author
+    # lines owners summed. `emit._district_extras` is the reader: a district
+    # gains `revertRatio` and `ownershipGini` beside the `debt` and
+    # `fixCommits` it already carries.
+    folder_rollup: dict[str, dict[str, float]] = field(default_factory=dict)
 
     @property
     def total_logical_loc(self) -> int:
@@ -606,15 +700,24 @@ def analyze(
 
         record.raw_imports = result.imports
         record.packages = list(result.packages)  # brace languages; deps.py adds Python's
-        # The same count the parsers report as `debt`: a marker written down as
-        # a marker, at most one per line. `ParseResult.debt_markers` is a raw
-        # word count over comment text (`DEBT_MARKER.findall`), so a comment
-        # that merely *mentions* TODO in prose would put potholes on a building
-        # the report says has no debt, and the two numbers would never agree.
-        record.debt_markers = len(result.debt)
+        # Debt: one field and one list, written here so they cannot disagree.
+        # The count is the length of the list by construction. `ParseResult.
+        # debt_markers` -- the parsers' own raw word count over comment text
+        # (`DEBT_MARKER.findall`), assigned by `python_ast` and `brace` -- is
+        # deliberately *not* read here: a comment that merely mentions TODO in
+        # prose would put potholes on a building the report says has no debt,
+        # and the two numbers would never agree. It therefore has no reader in
+        # the analyzer at all (only `tests/test_parsers.py` and
+        # `tests/test_third_layer.py` assert the parsers' own value), so it is
+        # a candidate for deletion in `analyzer/parse/`, not a second number
+        # this one has to reconcile with.
+        # The vendored exclusion is applied at the same point rather than by
+        # one of the four readers, so a vendored file is not "23 markers and an
+        # empty list"; see the block comment above `debt_lines`.
+        record.debt = [] if is_vendored(entry.rel) else list(result.debt)
+        record.debt_markers = len(record.debt)
         record.class_count = result.class_count
         record.abstract_count = result.abstract_count
-        record.debt = list(result.debt)
         record.fingerprints = result.fingerprints
 
         file_git = git.files.get(entry.rel) if git is not None else None
@@ -676,6 +779,19 @@ def analyze(
     finalize_clones(analysis)
     # Last, because it reads the impact (health) and test links (testmap) above.
     _finalize_zombies(analysis)
+    # Also last: one measure of "decision points in one definition" over what
+    # finalize_health and finalize_tests each measured. See the block comment
+    # above `decision_points_in_one_definition`.
+    reconcile_decision_points(analysis)
+    # Last of all, and appended last on purpose: `emit._orientation` gives the
+    # first note matching a legend id's keyword to that row, so a note about
+    # the import graph has to sit behind health's and testmap's own sentences
+    # rather than answer for them. See `IMPORT_GRAPH_NOTE`.
+    if analysis.flags.imports and IMPORT_GRAPH_NOTE not in analysis.flags.notes:
+        analysis.flags.notes.append(IMPORT_GRAPH_NOTE)
+    # The two folder roll-ups, so they exist before anything is emitted rather
+    # than only if a reader remembers to compute them. See `folder_rollup`.
+    analysis.folder_rollup = folder_rollup(analysis)
     return analysis
 
 
@@ -737,9 +853,131 @@ def _finalize_time_signals(analysis: "RepoAnalysis", git: GitIndex) -> None:
 # ownership breadth.
 # --------------------------------------------------------------------------
 
-DOWNTOWN_FRACTION = 0.05
+# The fraction every "top N%" cut in the analyzer uses.  One number, so "top
+# 5%" means the same thing wherever it is written; what each cut is a fraction
+# *of* is the other half of the question, and it is answered per cut below.
+TOP_FRACTION = 0.05
+# A cut never returns an empty answer: a lens that can only be empty is a worse
+# lie than a small one (see `top_fraction`).
+TOP_FRACTION_MINIMUM = 1
+# `health.OVERSIZED_MIN_LOC`, named here rather than imported so this table can
+# state all four cuts' floors without importing the module that computes three
+# of them. If the two ever disagree, health.py is the one that runs.
+OVERSIZED_MIN_LOC = 400
+
+# Downtown's own cut, on the one fraction. The floor is the reason it exists:
+# a repository of five code files would otherwise get `round(0.25) == 0`
+# downtown towers, and a lens that can only be empty is a worse lie than a
+# small one. It is also the reason the realised share has to be stated.
+DOWNTOWN_FRACTION = TOP_FRACTION
 DOWNTOWN_MIN_FILES = 3
 CBD_DENSITY_MULTIPLE = 2.0
+
+# Every "top 5%" cut in the analyzer, the population its fraction is taken
+# over, and the site that computes it.  The three in `health.py` are *not* the
+# same cut as this one and do not share its denominator, which is exactly why
+# they are named here rather than left to be re-derived: the legend promises one
+# number for three mechanisms.
+#
+# The rule `top_fraction` states, once: the denominator is the population the
+# caller passes -- the files that were actually ranked, which for a score-based
+# cut is not the same list as "the repository's code files" -- the count is
+# never below one, and the realised share is returned so the caller can say
+# what the cut really was instead of repeating the fraction back.
+TOP_FRACTION_POLICIES = {
+    "downtown": {
+        "site": "analyzer/metrics.py::_finalize_downtown",
+        "fraction": TOP_FRACTION,
+        "denominator": "the code files that were ranked, by centrality",
+        "floor": DOWNTOWN_MIN_FILES,
+        "note": "the realised share is stated in flags.notes when the floor, not the fraction, decided it",
+    },
+    "hotspots": {
+        "site": "analyzer/health.py::finalize_health",
+        "fraction": 0.05,
+        "denominator": "len(code) -- every code file, while the ranking population is `scored` "
+                       "(the files whose hotspot score is above zero)",
+        "floor": 1,
+        "note": "on a repository where most code files score zero the cut is a much larger share "
+                "of the files that were ranked than 5% of the repository",
+    },
+    "oversized": {
+        "site": "analyzer/health.py::finalize_health",
+        "fraction": 0.05,
+        "denominator": "none: OVERSIZED_PERCENTILE is a percentile *rank* of logical lines, and "
+                       "`_rank` gives every tied value the higher rank",
+        "floor": OVERSIZED_MIN_LOC,
+        "note": "a repository of 400 equal-sized files marks all 400 of them oversized",
+    },
+    "bugprone": {
+        "site": "analyzer/health.py::_finalize_defects",
+        "fraction": 0.05,
+        "denominator": "len(code) -- every code file, while the ranking population is `ranked` "
+                       "(the files that clear BUGPRONE_MIN_FIXES and BUGPRONE_MIN_RATIO)",
+        "floor": 1,
+        "note": "a two-file repository still gets one bug-prone file, which is half of it",
+    },
+}
+
+
+def top_fraction(population, fraction: float = TOP_FRACTION, minimum: int = TOP_FRACTION_MINIMUM):
+    """(count, share, denominator): how many of `population` the "top 5%" is.
+
+    The one definition of a fractional cut, with the denominator stated rather
+    than inferred.  Three rules, all of them load-bearing:
+
+    * **The denominator is `len(population)`** -- the files that were actually
+      ranked.  It is an argument, never a closure over some other list, because
+      the whole defect of the three cuts in `health.py` is that their
+      denominator is a *different* list from the one they rank.  A caller that
+      means "the repository" passes the repository's code files; a caller that
+      means "the files that scored" passes those, and the two are now visibly
+      two arguments rather than one accidental `len(code)`.
+    * **The count never falls below `minimum`.**  On a population of five,
+      `round(0.25)` is 0, and a lens that can only be empty is a worse lie
+      than a small one -- but that also means the fraction is not the answer,
+      so `share` comes back to be stated.
+    * **`share` is the realised fraction**, returned so the caller can say
+      "3 of 91, 3.3%" instead of "the top 5%".  A cut whose floor decided it
+      has a share above `fraction`, and that is a fact about the repository
+      worth one line in `flags.notes` rather than a silent substitution.
+    """
+    total = len(population)
+    count = max(minimum, round(total * fraction))
+    share = round(count / total, 4) if total else 0.0
+    return count, share, total
+
+
+# --------------------------------------------------------------------------
+# Folder roll-ups: the two numbers the analyzer measures and the district
+# record never carried
+# --------------------------------------------------------------------------
+#
+# Two questions only make sense about a *folder* rather than a file, and both
+# were measured on every build and stopped one step short of the reader:
+#
+#   * **How evenly is this folder's work shared?**  `owners.finalize_owners`
+#     already rolls the per-author added lines up per folder and stores the
+#     normalised Gini on `analysis.folder_ownership_gini`.  The per-file half of
+#     the same question ships as the `gini` index column and the
+#     `ownershipGini` building key; the folder's own shape shipped nowhere,
+#     although `topShare` -- one author's share of decayed lines -- cannot
+#     separate two people at 50/50 from nine at 11%.
+#   * **How much of this folder's work gets taken back?**  `district_revert_ratio`
+#     below has answered it, commit-weighted, since it was written, and nothing
+#     called it.  The live per-file number (`FileMetrics.revert_ratio`, rounded
+#     to three places) is what the `reverts` legend row draws, and a folder of
+#     one heavily-reverted file among nine untouched ones has a ratio no
+#     average of the ten would give.
+#
+# `folder_rollup` below is where the two are joined, keyed the way
+# `owners.folder_keys` keys its own roll-up, so a district's entry is a lookup
+# rather than a second opinion.  The emitter has to read it: `districts[]` in
+# `city.json` gains `revertRatio` and `ownershipGini` beside the `debt` and
+# `fixCommits` it already carries, and the per-file names (`revertRatio`,
+# `ownershipGini`) are reused deliberately so the two levels read the same.
+
+FOLDER_ROLLUP_KEYS = ("revertRatio", "ownershipGini")
 
 
 def _python_module_map(files: list[FileMetrics]) -> dict[str, str]:
@@ -828,6 +1066,319 @@ def district_revert_ratio(members) -> float:
     return round(sum(f.revert_commits for f in members) / commits, 4)
 
 
+def district_ownership_gini(members) -> float:
+    """A folder's ownership Gini: how evenly its authors shared its added lines.
+
+    The same question as `owners.ownership_gini`, asked of the folder's summed
+    per-author lines rather than of one file's -- which is what
+    `analysis.folder_ownership_gini` already holds, under every ancestor key of
+    a file's directory so that the key the city draws a district under always
+    has an entry.  A district of one author is 1.0 whether that is one person
+    writing a whole module or one person holding a whole folder, and 0.0 for a
+    folder split evenly between two or between nine, which is the one thing
+    `architecture.DistrictDeps.top_share` cannot say.
+
+    Recomputed from the members' own author lines rather than read from the
+    analysis, so a district whose key is deeper than any single file's parent
+    (which `build_layout` can produce) still gets a number rather than a
+    lookup miss.  The two agree exactly when the district *is* one of the
+    folder keys.
+    """
+    from .owners import ownership_gini
+
+    lines: dict[str, int] = {}
+    for record in members:
+        for author, count in record.authors.items():
+            if count > 0:
+                lines[author] = lines.get(author, 0) + count
+    return ownership_gini(list(lines.values()))
+
+
+def district_rollup(members) -> dict[str, float]:
+    """The two folder roll-ups for one district: `revertRatio`, `ownershipGini`.
+
+    The emit-side entry point.  `emit._district_extras` already receives the
+    district's `members` and already carries `fixCommits` and `debt` beside
+    them, so these two numbers join that block rather than opening a new one.
+    Both keys are spelled the way the per-file record spells them
+    (`revertRatio` at the file level, `ownershipGini` beside `gini`), so the two
+    levels of the city read as one measurement at two scales.
+
+    Degenerate on purpose rather than absent: a folder with no commits reads
+    `revertRatio: 0.0` ("nothing was taken back, because nothing was done") and
+    a folder nobody has committed to reads `ownershipGini: 0.0`, the same
+    convention `owners.ownership_gini` uses.  Neither is a claim that the folder
+    is healthy; `flags.authorship` is the gate that says whether either is worth
+    reading.
+    """
+    return {
+        "revertRatio": district_revert_ratio(members),
+        "ownershipGini": district_ownership_gini(members),
+    }
+
+
+def folder_rollup(analysis: "RepoAnalysis") -> dict[str, dict[str, float]]:
+    """Both folder roll-ups for every folder, keyed the way districts are named.
+
+    Computed here rather than left to each reader, so the two numbers exist
+    before anything is emitted and can be asserted: this is the "computed on
+    every build and never reaches the district record" defect, and the fix on
+    this side of the boundary is to make the measurement part of the analysis
+    (`analysis.folder_rollup`) rather than something a reader has to remember
+    to do.
+
+    Keyed by every ancestor of a file's directory, matching
+    `owners.folder_keys` -- including "(root)" for the repository's own top
+    level -- so `district_rollup(members)` and this dict agree for any district
+    whose key is one of those.  Districts are only assigned later, by
+    `build_layout`, so the keys here are paths, not district keys; the emitter
+    re-keys with `district_rollup` for a district it holds the members of.
+    """
+    from .owners import folder_keys
+
+    rollup: dict[str, dict[str, float]] = {}
+    for record in analysis.files:
+        for key in folder_keys(record.rel):
+            bucket = rollup.setdefault(key, {"members": []})  # type: ignore[dict-item]
+            bucket["members"].append(record)
+    return {
+        key: district_rollup(bucket["members"])  # type: ignore[arg-type]
+        for key, bucket in rollup.items()
+    }
+
+
+# --------------------------------------------------------------------------
+# "Decision points in one definition": the one definition
+# --------------------------------------------------------------------------
+#
+# A repository's own rules file can declare this limit twice -- once as a
+# building code (`architecture.CODE_LIMITS["max_cx"]`, a limit per file) and
+# once as a budget (`report.BUDGETS["max_function_cx"]`, a report/CI gate) --
+# and the two are read from the *same* `.zion/rules.json`.  They used to be
+# different numbers, and neither was the number the reader was shown:
+#
+#   * `health.finalize_health` took the maximum over *every* floor, classes and
+#     headings included, and wrote it to `max_complexity`;
+#   * `testmap.finalize_tests` took the maximum over functions and methods
+#     only, and wrote it to `brace_complexity` -- which is what `is_braced`, the
+#     cross-bracing geometry, the inspector's "busiest function" and the
+#     `braceComplexity` key all read;
+#   * `architecture.CODE_LIMITS["max_cx"]` read `brace or max` -- the
+#     definition figure if there was one, the whole-file figure if there was
+#     not, and therefore a *third* number;
+#   * `report.BUDGETS["max_function_cx"]` read `max(max, brace)` -- the
+#     whole-file figure whenever a class out-summed its own methods, which is
+#     the common case, and a *fourth*.
+#
+# So a class of thirty two-decision methods was a 30 in the report and a 2 in
+# the geometry, and `cx>15` selected buildings the cross-bracing never reached.
+# `decision_points_in_one_definition` below is the single answer, and
+# `analyze()` writes it to `FileMetrics.max_complexity` so the two shipped
+# tables and the `cx` index column all read it without being edited.
+#
+# The definition is *per definition*: a class total is a sum over its methods
+# (or over a class body the parser could not split), and a sum is not a number
+# of decision points in one thing.  The reader-facing names already say so --
+# `facets.js`: "cyclomatic complexity of the busiest definition", the Filter
+# tab's "branchiest function", the inspector's "busiest function" -- so the
+# column now means what the words around it claim.
+#
+# `emit.py` keeps both `maxComplexity` and `braceComplexity` in the building
+# record and `cx` in the index; they are one number now, and the emit contract
+# should say which definition each names.
+
+DEFINITION_FLOOR_KINDS = ("function", "method")
+
+# Where the same question used to be answered a second, third or fourth time.
+# Named, not reimplemented: the values are the canonical one, so a reader who
+# finds one of these sites knows what it is looking at, and the test below
+# asserts the shipped tables still agree with `decision_points_in_one_definition`.
+DECISION_POINT_MEASURES = {
+    "analyzer/health.py": "FileMetrics.max_complexity -- reconciled in analyze()",
+    "analyzer/testmap.py": "FileMetrics.brace_complexity -- functions and methods only",
+    "analyzer/architecture.py": 'CODE_LIMITS["max_cx"]: brace_complexity or max_complexity',
+    "analyzer/report.py": 'BUDGETS["max_function_cx"]: max(max_complexity, brace_complexity)',
+}
+
+
+def decision_points_in_one_definition(record) -> int:
+    """The branchiest *definition* in this file: 0 when the file has none.
+
+    Functions and methods, which is what `is_braced` has always meant and what
+    the cross-bracing is drawn from.  A class floor's count is a sum over its
+    own body, so it is not a claim about one definition and is not used when
+    the file has a method or function to point at.
+
+    The fallback is the whole-file maximum, for the file the parser could not
+    split into definitions at all -- a brace-language module with no
+    recognised function, a script, a notebook cell.  There the file *is* the
+    smallest thing the data supports calling one definition, and returning 0
+    would be a lie about a file the parser did read: "we could not find a
+    definition" and "the definition has no branches" are different sentences.
+    """
+    definitions = [int(fl.complexity) for fl in record.floors if fl.kind in DEFINITION_FLOOR_KINDS]
+    if definitions:
+        return max(definitions)
+    return max((int(fl.complexity) for fl in record.floors), default=0)
+
+
+def reconcile_decision_points(analysis: "RepoAnalysis") -> None:
+    """Write the canonical decision-point count onto every record.
+
+    Runs last in `analyze`, after `finalize_health` (which takes the
+    whole-file maximum) and `finalize_tests` (which takes the per-definition
+    one) have both had their say, so the two fields agree and the tables in
+    `architecture` and `report` -- which are lambdas over those fields -- read
+    the same number without being touched.  `brace_complexity` is left exactly
+    as `testmap` wrote it: it is the per-definition count with no fallback, and
+    `is_braced` was decided against it.
+    """
+    for record in analysis.files:
+        record.max_complexity = decision_points_in_one_definition(record)
+
+
+# --------------------------------------------------------------------------
+# The one import graph, and the four filtered views of it
+# --------------------------------------------------------------------------
+#
+# `FileMetrics.imports_resolved` is filled in `_finalize_downtown` below, and
+# it is the *only* record of what this repository imports.  Four readers
+# consume it, and each used to apply its own filter to it, so the word
+# "imports" meant four different sets of edges:
+#
+#   * `health.finalize_health` (the cycle lens) takes every file's targets and
+#     drops a package's `__init__.py` re-export hop -- and applies no
+#     eligibility filter, so a spec file's and a vendored blob's edges are in
+#     its graph;
+#   * `health._finalize_impact` (a file's blast radius) drops spec files and
+#     vendored code as *sources*, drops self-edges, and keeps the `__init__`
+#     edges the cycle lens drops;
+#   * `architecture.finalize_architecture` (folder Ca/Ce, the folder matrix,
+#     the layering violations) drops spec files and vendored code on *both*
+#     ends and drops the `__init__` targets, so it agrees with the blast radius
+#     on eligibility and with the cycle lens on re-exports;
+#   * `architecture._hidden_coupling` reads the *raw* `imports_resolved` lists
+#     -- no eligibility filter, no re-export drop, no self-edge drop -- so a
+#     pair can be called "hidden coupling" (no import either way) while the
+#     matrix one screen away records a real edge between the same two
+#     districts.
+#
+# The predicates below are that definition, once, with the view each reader
+# takes named beside it.  `analyze()` states the rule in `flags.notes` so the
+# plan view's arrows and the inspector's fan-in numbers cannot be read as two
+# different answers to one question without the reader being told they are.
+#
+# Nothing here changes what a reader computes: `import_edges` is exactly what
+# `imports_resolved` already holds, and each view is exactly what the reader
+# above already builds.  What is new is that the filters are named, and
+# testable, in the module that decides what an import is.
+
+def import_edges(files) -> dict[str, set[str]]:
+    """The one import graph: importer rel -> the rels it imports.
+
+    Every edge in the city comes from here, or from a filtered view of it.  No
+    eligibility filter and no re-export drop, because this is the measurement
+    rather than a claim about the design: a spec file importing the module it
+    exercises and a vendored blob importing the library it wraps both happened,
+    and hiding them at the source would make "nothing imports this" the
+    resolver's silence rather than the repository's fact.
+    """
+    return {f.rel: set(f.imports_resolved) for f in files if f.imports_resolved}
+
+
+def is_design_file(record) -> bool:
+    """True for a file whose imports say something about the design.
+
+    A spec file's imports say what is exercised and a vendored blob's say what
+    upstream linked, so neither is a dependency of *this* repository: it is not
+    in the folder matrix, and it does not widen a blast radius.  This is the
+    rule ``architecture._eligible`` and ``health._is_dependent`` already share.
+    """
+    return not record.is_test and not is_vendored(record.rel)
+
+
+def is_package_re_export(target: str) -> bool:
+    """True for a package's own ``__init__.py``, the hop a re-export is.
+
+    A submodule reaching its own package's ``__init__`` to pick up a
+    re-export, while that ``__init__`` imports the submodule, is how Python
+    packages are built.  It is a real edge -- the blast radius and the folder
+    matrix both keep it -- and it is not a cycle, so only the cycle lens drops
+    it.
+    """
+    return target.endswith("/__init__.py")
+
+
+def cycle_graph(files) -> dict[str, set[str]]:
+    """The cycle lens's view: every file, minus the re-export hop.
+
+    Drops ``is_package_re_export`` targets and nothing else, so a cycle made of
+    spec files is still found (a cycle is a cycle whoever wrote it) and a
+    re-export is not mistaken for one.
+    """
+    return {
+        rel: {t for t in targets if not is_package_re_export(t)}
+        for rel, targets in import_edges(files).items()
+        if any(not is_package_re_export(t) for t in targets)
+    }
+
+
+def dependent_graph(files) -> dict[str, set[str]]:
+    """The blast radius's view: design files only, no self-edges.
+
+    What a change here can reach: a spec file or a vendored blob that imports
+    this module is not a dependent the repository has to worry about, and the
+    re-export hop is kept, because ``pkg/__init__.py`` really is an importer of
+    every submodule it re-exports.
+    """
+    by_rel = {f.rel: f for f in files}
+    imports: dict[str, set[str]] = {}
+    for record in files:
+        if not is_design_file(record):
+            continue
+        targets = {t for t in record.imports_resolved if t != record.rel and t in by_rel}
+        if targets:
+            imports[record.rel] = targets
+    return imports
+
+
+def design_edges(files) -> list[tuple[str, str]]:
+    """The folder view's view: design files on both ends, no re-export hop.
+
+    Returned as a list of pairs rather than a dict because the folder matrix
+    counts edges rather than deduplicating them, and a file that imports the
+    same target twice is two matrix cells.
+    """
+    by_rel = {f.rel: f for f in files}
+    edges: list[tuple[str, str]] = []
+    for record in files:
+        if not is_design_file(record):
+            continue
+        for target in record.imports_resolved:
+            other = by_rel.get(target)
+            if other is None or not is_design_file(other) or is_package_re_export(target):
+                continue
+            edges.append((record.rel, target))
+    return edges
+
+
+# The four views, named.  The value is what the reader does with them, so a
+# reader who finds one of these sites knows which of the three predicates above
+# it is applying and which it is not.
+IMPORT_GRAPH_VIEWS = {
+    "cycles": "health.finalize_health -- cycle_graph: every file, no re-export hop",
+    "blast radius": "health._finalize_impact -- dependent_graph: design files, no self-edge",
+    "folder Ca/Ce and the matrix": "architecture.finalize_architecture -- design_edges: design files, no re-export hop",
+    "hidden coupling": "architecture._hidden_coupling -- import_edges: the raw lists, no predicate at all",
+}
+
+IMPORT_GRAPH_NOTE = (
+    "Import edges come from one resolved graph: the design views (folder Ca/Ce, the folder matrix, a file's "
+    "blast radius) drop spec files and vendored blobs, and the cycle lens additionally drops a package "
+    "__init__ re-export hop, so a pair the cycle detector calls a cycle can be missing from the fan-in numbers."
+)
+
+
 def _finalize_downtown(analysis: "RepoAnalysis", git: GitIndex | None) -> None:
     """Score every file's centrality and mark the top slice as downtown.
 
@@ -901,10 +1452,23 @@ def _finalize_downtown(analysis: "RepoAnalysis", git: GitIndex | None) -> None:
         record.centrality = sum(w * ranks.get(record.rel, 0.0) for w, ranks in components) / weight_total
 
     ranked = sorted(code, key=lambda f: -f.centrality)
-    cutoff = max(DOWNTOWN_MIN_FILES, round(len(code) * DOWNTOWN_FRACTION))
+    # One fractional cut, with its denominator stated: these are the files that
+    # were ranked, and the count that came out of them. `DOWNTOWN_MIN_FILES` is
+    # the floor, so on a small repository the floor is the answer and the
+    # realised share is several times the fraction -- which is said out loud
+    # below rather than left for the reader to notice in a list of three towers
+    # described as "the most central 5%".
+    cutoff, share, population = top_fraction(ranked, DOWNTOWN_FRACTION, DOWNTOWN_MIN_FILES)
+    marked = 0
     for record in ranked[:cutoff]:
         if record.centrality > 0:
             record.downtown = True
+            marked += 1
+    if share > DOWNTOWN_FRACTION:
+        analysis.flags.notes.append(
+            f"Downtown is {marked} of {population} ranked code file(s) ({round(share * 100, 1)}%), "
+            f"not the top {round(DOWNTOWN_FRACTION * 100)}%: the {DOWNTOWN_MIN_FILES}-file floor decided it."
+        )
 
 
 # --------------------------------------------------------------------------

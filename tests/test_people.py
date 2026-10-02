@@ -25,6 +25,7 @@ from support import TempRepoCase, git_commit
 
 from analyzer import owners
 from analyzer.gitmeta import FileGit
+from analyzer.layout import ROOT_DISTRICT
 from analyzer.owners import (
     ALIGNED_SHARE,
     EXPERT_HALF_LIFE_DAYS,
@@ -74,6 +75,11 @@ class OwnershipShareTests(TempRepoCase):
     and git's numstat added-line counts are never negative, so on real history
     the two are the same number.  They are both emitted, and neither is changed
     to match the other, so this pins the relationship rather than the equality.
+
+    `author_rest_share` is the third number here and it is deliberately on the
+    *filtered* side: it says what the five-entry cap left off the bar, over the
+    same denominator the listed shares use, so a cap that fired and a bar that
+    is complete are not the same five rows.
     """
 
     def _shared(self):
@@ -144,6 +150,81 @@ class OwnershipShareTests(TempRepoCase):
         self.assertAlmostEqual(unfiltered, 1.25, places=6)
         self.assertAlmostEqual(filtered, 10 / 16, places=3)
 
+    def test_author_shares_report_the_remainder(self):
+        """A bar cut to five is not a bar of the whole file.
+
+        Nine authors, 540 lines, and a cap at five: the four the cap dropped
+        hold 140 of those 540 lines between them, and until now the bar drew
+        five slices and let the rest of the pie go unsaid.  The residual is
+        that share, over the *same* positive-lines denominator the listed
+        shares use, so `1.0 - sum(author_shares)` is exactly it here.
+        """
+        repo = self.scratch()
+        _init(repo)
+        # Line counts chosen so every share -- listed and residual -- is exact
+        # at four places: 400 of 540 listed, 140 of 540 not.
+        people = [("Dev %d" % i, "dev%d@example.com" % i, n) for i, n in
+                  enumerate((100, 90, 80, 70, 60, 50, 40, 30, 20))]
+        _write(repo, "src/nine.py", _lines(people[0][2], "d0"))
+        git_commit(repo, "dev 0 writes it", author=people[0][0], email=people[0][1],
+                   date="2024-01-01T10:00:00+00:00")
+        for i, (name, email, lines) in enumerate(people[1:], start=1):
+            _touch(repo, "src/nine.py", _lines(lines, "d%d" % i), "dev %d adds lines" % i,
+                   (name, email), "2024-01-%02dT10:00:00+00:00" % (i + 1))
+        analysis, _layout, _result = self.build_city(repo, district_depth=1)
+        record = {f.rel: f for f in analysis.files}["src/nine.py"]
+        self.assertEqual(len(record.authors), 9, "nine real authors on one file")
+        self.assertEqual(sum(record.authors.values()), 540)
+        self.assertEqual(len(record.author_shares), owners.MAX_AUTHOR_SHARES,
+                         "the cap fired, so the bar is a cut list")
+        self.assertEqual(dict(record.author_shares)["Dev 0"], round(100 / 540, 4))
+        self.assertEqual(dict(record.author_shares)["Dev 4"], round(60 / 540, 4))
+        self.assertNotIn("Dev 8", dict(record.author_shares), "the cap dropped the last four")
+        # The point of the field: the omitted share is stated, not implied.
+        self.assertAlmostEqual(
+            record.author_rest_share, 1.0 - sum(share for _, share in record.author_shares),
+            places=4,
+        )
+        self.assertAlmostEqual(record.author_rest_share, round(140 / 540, 4), places=4)
+        self.assertAlmostEqual(record.author_rest_share, 140 / 540, places=4)
+        # And it is a share of the file, not of the listed rows: it is the real
+        # 140 lines rather than the complement of five rounded ones.
+        self.assertAlmostEqual(
+            sum(round(n / 540, 4) for n in (100, 90, 80, 70, 60))
+            + record.author_rest_share, 1.0, places=4,
+        )
+
+    def test_a_file_inside_the_cap_reports_no_remainder_at_all(self):
+        """The other half of the field: 0.0 means *the cap did not fire*, not
+        "the rest of the file is nobody's".  A two-author file has no omitted
+        authors, and a residual drawn at zero beside a complete bar would be a
+        pie chart with an empty slice labelled "everyone else"."""
+        analysis, record = self._shared()
+        self.assertEqual(len(record.authors), 2)
+        self.assertLess(len(record.author_shares), owners.MAX_AUTHOR_SHARES)
+        self.assertEqual(record.author_rest_share, 0.0)
+        self.assertAlmostEqual(
+            record.author_rest_share, 1.0 - sum(s for _, s in record.author_shares), places=4
+        )
+
+    def test_the_residual_reads_the_filtered_denominator_and_leaves_the_other_alone(self):
+        """The residual belongs to the `author_shares` denominator, so adding a
+        negative entry -- the one input on which the two deliberate
+        denominators part company -- must move neither `author_shares` nor
+        `author_rest_share`, while `ownership_share` moves to 1.25.  A residual
+        computed over the unfiltered denominator would have made the two agree
+        again, which is the collapse this module is written to prevent."""
+        analysis, record = self._shared()
+        before_shares = list(record.author_shares)
+        before_rest = record.author_rest_share
+        record.authors["Departed Ghost"] = -8
+        owners.finalize_owners(analysis, analysis.git)
+        unfiltered = FileGit(authors=record.authors).ownership_share()
+        self.assertAlmostEqual(unfiltered, 1.25, places=6, msg="the unfiltered share moved")
+        self.assertEqual(record.author_shares, before_shares, "the bar is unchanged")
+        self.assertEqual(record.author_rest_share, before_rest, "the residual is unchanged")
+        self.assertNotAlmostEqual(unfiltered, dict(record.author_shares)["Ada Lovelace"], places=3)
+
 
 class OwnershipGiniTests(unittest.TestCase):
     """`ownership_gini` is a Gini coefficient, so it is a *concentration*, not
@@ -176,6 +257,136 @@ class OwnershipGiniTests(unittest.TestCase):
 
     def test_a_zero_entry_does_not_change_it(self):
         self.assertEqual(ownership_gini([9, 1, 0]), ownership_gini([9, 1]))
+
+
+def _last_commit(git, rel: str) -> float:
+    """When a file was last touched, which is the repository's head here."""
+    return git.files[rel].last_ts
+
+
+class HeadcountTests(TempRepoCase):
+    """"Many cooks" is a claim about *people*, so it needs a number of people.
+
+    Neither of the two numbers the city already ships can answer it, and the
+    two failure modes are different:
+
+    - `architecture.top_share` is one author's share of **decayed lines**, so
+      nine people at 11% each and two at 50% each are both "no leader";
+    - `owners.folder_ownership_gini` is the *shape* of the distribution, so two
+      people at 50/50 and nine at 11% are both perfectly even and both read
+      0.0 -- a gini cannot see a headcount at all.
+
+    `owners.folder_authors` is the headcount, and `folder_recent_authors` is the
+    same count over the quarter the signal names, measured from git's own
+    last-touch stamps rather than out of 30-day buckets. The threshold itself
+    and the legend row that promises it are `architecture.py`'s and
+    `emit.py`'s; this pins the measurement those two have to be written against,
+    and pins the strict `>` they already use, on real history.
+    """
+
+    def _people(self, prefix: str, count: int) -> list[tuple[str, str]]:
+        return [("%s %d" % (prefix, i), "%s%d@example.com" % (prefix.lower(), i))
+                for i in range(count)]
+
+    def _city(self):
+        repo = self.scratch()
+        _init(repo)
+        # Head is the last commit below: 2024-03-25, so "recent" is anything
+        # within RECENT_AUTHOR_DAYS of that date, measured from the repository's
+        # own newest commit and never from the wall clock.
+        head = "2024-03-25T10:00:00+00:00"
+
+        def first(rel, who, lines, date):
+            _write(repo, rel, _lines(lines, "l"))
+            git_commit(repo, "%s writes %s" % (who[0], rel), author=who[0],
+                       email=who[1], date=date)
+
+        def again(rel, who, lines, date):
+            _touch(repo, rel, _lines(lines, "l"), "%s adds to %s" % (who[0], rel), who, date)
+
+        # oven/: two people, evenly, and only one of them still turning up.
+        ada, grace = self._people("Ada", 1)[0], self._people("Grace", 1)[0]
+        first("oven/pan.py", ada, 10, "2023-12-01T10:00:00+00:00")
+        again("oven/pan.py", grace, 10, "2024-03-15T10:00:00+00:00")
+        # stove/: nine people, evenly, every one of them long gone.
+        for i, who in enumerate(self._people("Cook", 9)):
+            if i == 0:
+                first("stove/hob.py", who, 1, "2023-12-05T10:00:00+00:00")
+            else:
+                again("stove/hob.py", who, 1, "2023-12-%02dT10:00:00+00:00" % (i + 5))
+        # kitchen/: exactly five recent people and no leader -- which the rule
+        # in architecture.py:472 calls *not* many cooks, because it is `>`.
+        for i, who in enumerate(self._people("Fresh", 5)):
+            if i == 0:
+                first("kitchen/knife.py", who, 1, "2024-03-20T10:00:00+00:00")
+            else:
+                again("kitchen/knife.py", who, 1, "2024-03-%02dT10:00:00+00:00" % (20 + i))
+        # galley/: six, and the sixth is the head commit itself.
+        for i, who in enumerate(self._people("Chef", 6)):
+            if i == 0:
+                first("galley/spatula.py", who, 1, "2024-03-22T10:00:00+00:00")
+            elif i == 5:
+                again("galley/spatula.py", who, 1, head)
+            else:
+                again("galley/spatula.py", who, 1, "2024-03-%02dT10:00:00+00:00" % (22 + i))
+        return self.build_city(repo, district_depth=1)
+
+    def test_only_a_headcount_separates_two_people_from_nine(self):
+        analysis, _layout, _result = self._city()
+        headcount = owners.folder_authors(analysis)
+        gini = analysis.folder_ownership_gini
+        self.assertEqual(headcount["oven"], 2)
+        self.assertEqual(headcount["stove"], 9)
+        # Both folders are *perfectly* even, so the shape is identical: 0.0
+        # cannot tell a pair from a committee of nine. This is why "many cooks"
+        # cannot be read off the folder gini.
+        self.assertEqual(gini["oven"], 0.0)
+        self.assertEqual(gini["stove"], 0.0)
+        self.assertNotEqual(headcount["oven"], headcount["stove"])
+        # And the top share -- a share of decayed lines, architecture's number --
+        # reads as "no leader" in both, which is the other half of the point.
+        deps = analysis.architecture.districts
+        self.assertLess(deps["oven"].top_share, 0.6)
+        self.assertLess(deps["stove"].top_share, 0.4)
+        self.assertFalse(deps["oven"].many_cooks and deps["stove"].many_cooks)
+
+    def test_the_recent_headcount_is_measured_over_the_quarter_it_names(self):
+        analysis, _layout, _result = self._city()
+        recent = owners.folder_recent_authors(analysis)
+        self.assertEqual(owners.RECENT_AUTHOR_DAYS, 90.0, "three months, stated once")
+        self.assertEqual(analysis.git.last_ts, _last_commit(analysis.git, "galley/spatula.py"),
+                         "the head is the newest commit, as the decay assumes")
+        # Only Grace touched the oven inside the window; all nine of the stove's
+        # writers are a quarter of an hour... a season away.
+        self.assertEqual(recent["oven"], 1, "grace is the only one still turning up")
+        self.assertEqual(recent["stove"], 0, "nine people, none of them recent")
+
+        self.assertEqual(recent["kitchen"], 5)
+        self.assertEqual(recent["galley"], 6)
+        # The all-time headcount is a different question and says so.
+        self.assertEqual(owners.folder_authors(analysis)["stove"], 9)
+        # The window is the same one architecture.py:458 counts out of 30-day
+        # buckets, so the two agree on dates that are not near a bucket edge.
+        deps = analysis.architecture.districts
+        for key in ("oven", "stove", "kitchen", "galley"):
+            self.assertEqual(recent[key], deps[key].recent_authors, key)
+
+    def test_five_people_this_quarter_is_not_many_cooks(self):
+        """The threshold is a strict `>`, so the kitchen's five recent authors
+        with no leader is the case the name gets wrong in the reader's head:
+        `architecture.py:472` is `recent_authors > MANY_COOKS_AUTHORS`, and the
+        sixth author in the galley is what turns the same folder into a finding.
+        Pinned here because the rule is not mine to change and a future `>=`
+        would quietly re-label every five-person team in the city."""
+        analysis, _layout, _result = self._city()
+        deps = analysis.architecture.districts
+        self.assertEqual(owners.folder_authors(analysis)["kitchen"], 5)
+        self.assertEqual(deps["kitchen"].recent_authors, 5)
+        self.assertLess(deps["kitchen"].top_share, 0.4, "no leader either")
+        self.assertFalse(deps["kitchen"].many_cooks, "five is not more than five")
+        self.assertEqual(owners.folder_authors(analysis)["galley"], 6)
+        self.assertEqual(deps["galley"].recent_authors, 6)
+        self.assertTrue(deps["galley"].many_cooks, "six is")
 
 
 class OwnershipGiniRepoTests(TempRepoCase):
@@ -226,6 +437,89 @@ class OwnershipGiniRepoTests(TempRepoCase):
         self.assertEqual(by["one/committed.py"].ownership_gini, 1.0)
         self.assertEqual(by["two/untracked.py"].ownership_gini, 0.0)
         self.assertEqual(by["two/untracked.py"].authors, {})
+
+    def _deep_repo(self) -> str:
+        """A repository whose districts are named one level *above* any file.
+
+        Every file sits in a subfolder, so a roll-up keyed by a file's immediate
+        parent has no entry at all for the district the layout names -- and the
+        root file is the other half: the roll-up called it "", the layout calls
+        it "(root)", and a lookup under the name the city draws would miss.
+        """
+        repo = self.scratch()
+        _init(repo)
+        _write(repo, "zion.py", _lines(10, "ada"))
+        git_commit(repo, "ada writes the entry point", author=ADA[0], email=ADA[1],
+                   date="2024-01-01T10:00:00+00:00")
+        _write(repo, "deep/nest/one.py", _lines(10, "ada"))
+        git_commit(repo, "ada writes one", author=ADA[0], email=ADA[1],
+                   date="2024-02-01T10:00:00+00:00")
+        _touch(repo, "deep/nest/two.py", _lines(10, "grace"), "grace writes two",
+               GRACE, "2024-03-01T10:00:00+00:00")
+        return repo
+
+    def test_folder_gini_reaches_every_district_key(self):
+        """The shape of a folder's authorship is computed on every build and
+        read by nothing, because the roll-up could not be read by the district
+        record even if something tried: it was keyed by a file's *immediate*
+        parent, so it had no entry for a district named one level up, and none
+        for the root district, which this called "" and the layout calls
+        "(root)". This is the property the emitter needs and the one
+        `analyzer/emit.py` does not yet read: for every district the city
+        actually draws, the roll-up holds that district's own shape over that
+        district's own members' added lines, so filling `districts[]` is a
+        lookup rather than a second pass over the history.
+        """
+        analysis, layout, result = self.build_city(self._deep_repo(), district_depth=1)
+        roll_up = analysis.folder_ownership_gini
+        members_by_key: dict[str, list] = {}
+        for record in analysis.files:
+            members_by_key.setdefault(record.district, []).append(record)
+        drawn = {d.key for d in layout.districts}
+        self.assertIn("deep", drawn, "the city draws the folder, not the subfolder")
+        self.assertIn(ROOT_DISTRICT, drawn, "and it draws the repository root")
+        checked = 0
+        for key in sorted(drawn):
+            members = members_by_key.get(key, [])
+            if not any(record.authors for record in members):
+                continue  # a district nothing was committed to has no shape
+            self.assertIn(key, roll_up, f"district {key!r} has authorship and no roll-up entry")
+            self.assertEqual(
+                roll_up[key],
+                ownership_gini([lines for record in members
+                                for lines in record.authors.values() if lines > 0]),
+                f"district {key!r}",
+            )
+            checked += 1
+        self.assertEqual(checked, 2, "the root district and the deep one, both read")
+        # The two numbers themselves, spelled out.
+        self.assertEqual(roll_up[ROOT_DISTRICT], 1.0, "one file, one author")
+        self.assertEqual(roll_up["deep"], 0.0, "two files, two authors, ten lines each")
+        # The root is named the way the city names it, so a lookup under the
+        # district key is the one that hits.
+        self.assertNotIn("", roll_up, 'the old "" root key is gone, not duplicated')
+
+    def test_the_roll_up_holds_every_key_a_district_can_be_drawn_under(self):
+        """`layout.district_key` truncates a file's directory to at most
+        `depth` segments, and the depth is chosen per repository *after* this
+        module has run -- so the roll-up cannot know which one it will be
+        asked for, and must carry all of them. Same history, depth 1 and depth
+        2, one roll-up, both sets of keys present."""
+        repo = self._deep_repo()
+        for depth, expected in ((1, {"deep", ROOT_DISTRICT}), (2, {"deep/nest", ROOT_DISTRICT})):
+            analysis, layout, _result = self.build_city(repo, district_depth=depth)
+            drawn = {d.key for d in layout.districts}
+            self.assertTrue(expected <= drawn, f"depth {depth}: {sorted(drawn)}")
+            for key in expected:
+                self.assertIn(key, analysis.folder_ownership_gini, f"depth {depth}: {key!r}")
+            # Every key a district could be drawn under is present, not just
+            # the one this depth happened to choose.
+            for rel in ("deep/nest/one.py", "zion.py"):
+                for key in owners.folder_keys(rel):
+                    self.assertIn(key, analysis.folder_ownership_gini, key)
+            self.assertEqual(analysis.folder_ownership_gini["deep/nest"], 0.0)
+        self.assertEqual(owners.folder_keys("zion.py"), [ROOT_DISTRICT])
+        self.assertEqual(owners.folder_keys("a/b/c/d.py"), ["a", "a/b", "a/b/c"])
 
 
 class SoleTenantTests(TempRepoCase):

@@ -161,8 +161,16 @@ function fileLinks(ids, pathForId, limit = 8) {
 /**
  * The badges for every prop standing on or around a building, each with why
  * it is there -- the legend, answered for this one building.
+ *
+ * Every badge also carries the CLAIM it states, as a fourth field: a key
+ * shared with any later section that would say the same thing. The signs are
+ * rendered first and are the canonical statement for a badge-level claim, so
+ * a lower section that registers the same key prints a named pointer to the
+ * sign instead of the number a second time. That is the whole of the
+ * duplicate-proofing: a repeat has to be declared as a repeat, here, to exist
+ * -- there is no second place where a claim can be stated by accident.
  */
-function signsFor(b, flags) {
+function signsFor(b, flags, source) {
   const signs = [];
   if (flags.churn && b.topChurn) signs.push(['Crane', 'in the top 10% of recent change: under active construction', 'crane']);
   else if (flags.churn && b.heat > 0) {
@@ -172,7 +180,7 @@ function signsFor(b, flags) {
   if (flags.age && b.isNew) signs.push(['Scaffolding', 'first committed in the newest slice of the repository’s life', 'new']);
   if (flags.centrality && b.downtown) signs.push(['Antenna & glass', 'downtown: among the most central 5% of files', 'downtown']);
   if (flags.knowledge && b.knowledgeRisk) signs.push(['Red flag', 'its main author has not committed in six months', 'risk']);
-  else if (flags.authorship && b.soleTenant) signs.push(['Corner flag', 'bus factor 1: one author wrote ≥ 90% of it', 'flag']);
+  else if (flags.authorship && b.soleTenant) signs.push(['Corner flag', `bus factor 1: ${mainAuthorName(b, source)} wrote ≥ 90% of it`, 'flag', 'bus-factor-1']);
   if (flags.hotspots && b.isHotspot) signs.push(['Hazard barriers', `hotspot #${b.hotspotRank}: big and constantly changing`, 'hot']);
   if (b.oversized) signs.push(['Buttresses', 'oversized: top 5% by lines and 400+ lines', 'heavy']);
   if (flags.imports && b.orphan) signs.push(['Boarded up', 'nothing imports it and it has sat still for 6+ months', 'vacant']);
@@ -184,31 +192,405 @@ function signsFor(b, flags) {
   if (flags.defects && b.bugprone) signs.push(['Smoke', `bug-prone: ${b.fixCommits} of its ${b.commits} commits say they fix it`, 'hot']);
   if (flags.defects && b.isDefect) signs.push(['Warning lamp', `defect-prone: ${pct(b.fixRatio)} of its ${plural(b.commits, 'commit')} are fixes`, 'risk']);
   if (flags.hubs && b.isHub) signs.push(['Steel collar', 'a hub: widely imported and importing widely', 'heavy']);
-  if (flags.debt && b.debt) signs.push(['Potholes', `${plural(b.debt, 'debt marker')} (TODO / FIXME / HACK / XXX) in its comments`, 'heavy']);
+  if (flags.debt && b.debt) signs.push(['Potholes', `${plural(b.debt, 'debt marker')} (TODO / FIXME / HACK / XXX) in its comments`, 'heavy', 'debt']);
   if (flags.trend && b.risingHotspot) signs.push(['Rising hotspot', 'a hotspot that got busier this quarter', 'hot']);
-  if (flags.clones && b.cloneOf && b.cloneOf.length) signs.push(['Twin', `shares copied code with ${plural(b.cloneOf.length, 'other file')}`, 'cycle']);
-  if (flags.hiddenCoupling && b.hiddenCoupling && b.hiddenCoupling.length) signs.push(['Hidden coupling', `changes with ${plural(b.hiddenCoupling.length, 'file')} in other folders that it never imports`, 'cycle']);
-  if (flags.codes && b.codeViolations && b.codeViolations.length) signs.push(['Code notice', `breaks ${plural(b.codeViolations.length, 'declared building code')}`, 'risk']);
+  if (flags.clones && b.cloneOf && b.cloneOf.length) signs.push(['Twin', `shares copied code with ${plural(b.cloneOf.length, 'other file')}`, 'cycle', 'clones']);
+  if (flags.hiddenCoupling && b.hiddenCoupling && b.hiddenCoupling.length) signs.push(['Hidden coupling', `changes with ${plural(b.hiddenCoupling.length, 'file')} in other folders that it never imports`, 'cycle', 'hidden-coupling']);
+  if (flags.codes && b.codeViolations && b.codeViolations.length) signs.push(['Code notice', `breaks ${plural(b.codeViolations.length, 'declared building code')}`, 'risk', 'codes']);
   if (flags.delta && b.delta) signs.push(['Survey stake', `${b.delta} since the baseline${b.locDelta ? ` (${b.locDelta > 0 ? '+' : ''}${b.locDelta} lines)` : ''}`, 'new']);
   // The three signals the analyzer computes last. Each one is phrased as a
   // count off this building's own record rather than as a pass/fail against a
   // threshold the browser does not carry, so a building just under the
   // analyzer's cut still reads as what it is.
   if (flags.age && flags.imports && flags.tests && b.zombie) {
-    signs.push(['Zombie', 'old, nothing imports it, no test covers it and nothing starts there: kept out of habit', 'vacant']);
+    signs.push(['Zombie', 'old, nothing imports it, no test covers it and nothing starts there: kept out of habit', 'vacant', 'zombie']);
   }
+  // One claim, one sign. `Reverse gear` counts the commits and `Hoarding` rates
+  // them, so when both fire they were the same fact with two sentences; the
+  // counted one wins and the ratio-only threshold still stands on its own for
+  // the buildings with no reverted commit at all.
   if (flags.defects && b.revertCommits) {
-    signs.push(['Reverse gear', `${plural(b.revertCommits, 'commit')} took the change back: ${pct(b.revertRatio || 0)} of its ${plural(b.commits, 'commit')}`, 'risk']);
+    signs.push(['Reverse gear', `${plural(b.revertCommits, 'commit')} took the change back: ${pct(b.revertRatio || 0)} of its ${plural(b.commits, 'commit')}`, 'risk', 'reverts']);
+  } else if (flags.defects && b.revertRatio >= 0.33) {
+    signs.push(['Hoarding', `${pct(b.revertRatio)} of its ${plural(b.commits, 'commit')} took the change back`, 'risk', 'reverts']);
   }
   if (flags.authorship && b.authorCount > 1 && b.ownershipGini >= 0.6) {
-    signs.push(['One name on the deed', `ownership is concentrated: Gini ${(b.ownershipGini || 0).toFixed(2)} across ${plural(b.authorCount, 'author')} (0 would be an even split)`, 'flag']);
+    // The holder's name moves up here from the Structure row this sign
+    // replaces. The share does not: "Main owner" in People already states it,
+    // and a number stated in two places is the defect this sign exists to fix.
+    signs.push(['One name on the deed', `ownership is concentrated: Gini ${(b.ownershipGini || 0).toFixed(2)} across ${plural(b.authorCount, 'author')} (0 would be an even split); ${mainAuthorName(b, source)} holds the deed`, 'flag', 'ownership-spread']);
   }
   return signs;
+}
+
+/** A building's main author by name, or the neutral form while the city is locked. */
+function mainAuthorName(b, source) {
+  const name = b.author >= 0 && source ? source.s(b.author) : '';
+  return name || 'one author';
+}
+
+/**
+ * How many debt markers a building's report will name. Each one costs a
+ * `source.s()` string-table lookup, and a file with four hundred of them
+ * resolved every one of them and pushed the rest of the panel out of sight, so
+ * the list is capped and the surplus is counted in a line the reader sees.
+ * Exported so the self-test can assert the cap rather than a literal.
+ */
+export const DEBT_MARKER_CAP = 12;
+
+/**
+ * Z-301: a row that keeps its topic but names the sign already holding its
+ * number, instead of printing the same number a second time. `claim` is what
+ * the row was going to measure and `rest` what only this row still knows (which
+ * files, which rules, what to do about it), so a pointer never costs the reader
+ * something the row had. The two are joined with a semicolon rather than a full
+ * stop because `rest` is a clause, not a new sentence.
+ */
+function pointsAt(label, sign, claim, rest) {
+  return fact(
+    label,
+    'see above',
+    `the “${sign}” sign above already states this ${claim}, so it is not printed twice here; ${rest}`
+  );
 }
 
 // Every signal name `analyzer/history.py::SIGNALS` can put in a grade's "why"
 // list. It is append-only, and a name missing here is printed raw in the grade
 // breakdown, so this table has to stay a superset of it.
+
+// ---------------------------------------------------------------------------
+// Z-311: the text digest -- the city's own claims, as a document.
+//
+// A canvas is a picture of numbers. Anyone who cannot see it, or who is reading
+// this page with a screen reader and no visual sense of a skyline, is left with
+// whatever the panel happens to have open. This builds the same claims as a
+// linear document: what the repository is, where to start in it, what is worst,
+// which folders it stands on, and what every legend entry means and how many
+// files it counted.
+//
+// It is built entirely from what is already in `source`: the manifest, the
+// string table, and the index main.js has already fetched. Nothing here awaits
+// a load that has not happened, so mounting the digest cannot add a request, and
+// it adds no dependency: plain elements, a real table with a caption, and
+// headings in the order a reader would meet them.
+// ---------------------------------------------------------------------------
+
+/**
+ * Which key `manifest.review.totals` counts a legend entry under. Ids that are
+ * absent are not counted here and say so, rather than showing a zero the
+ * analyzer never measured -- a fabricated 0 is a one-entry scale drawn from
+ * nothing.
+ */
+const LEGEND_COUNT_KEY = {
+  hotspots: 'hotspots', oversized: 'oversized', orphans: 'orphans', cycles: 'cycles',
+  knowledge: 'knowledge', untested: 'untested', complexity: 'complexity',
+  violations: 'violations', codeowners: 'drift', impact: 'impact', bugprone: 'bugprone',
+  debt: 'debt', codes: 'codes', defects: 'defects', hubs: 'hubs',
+  hidden_coupling: 'hiddenCoupling', clones: 'clones', rising: 'rising',
+};
+
+/** The shortlist in `manifest.review`, worst first, with a human name each. */
+const REVIEW_SIGNALS = [
+  ['hotspots', 'hotspots', 'large and constantly changing'],
+  ['oversized', 'oversized', 'in the top 5% by lines'],
+  ['untested', 'untested', 'risky, with no linked test'],
+  ['violations', 'violations', 'importing against the layering'],
+  ['bugprone', 'bugprone', 'most of whose commits are fixes'],
+  ['hiddenCoupling', 'hiddenCoupling', 'changing with another folder, no import either way'],
+  ['debt', 'debt', 'with TODO / FIXME / HACK comments'],
+  ['complexity', 'complexity', 'with a definition of 15+ decision points'],
+  ['impact', 'impact', 'reached by many other files'],
+  ['hubs', 'hubs', 'widely imported and importing widely'],
+  ['knowledge', 'knowledge', 'whose main author has left'],
+  ['orphans', 'orphans', 'not imported and long untouched'],
+  ['codes', 'codes', 'over a limit in .zion/rules.json'],
+  ['clones', 'clones', 'sharing a long copied block'],
+  ['drift', 'drift', 'whose CODEOWNERS names people who do not write it'],
+  ['defects', 'defects', 'unusually often fixed'],
+  ['cycles', 'cycles', 'inside an import cycle'],
+];
+
+/** One blind line the analyzer printed, verbatim, with no id to match it by. */
+function blindLines(source) {
+  const blind = (source.manifest.orientation && source.manifest.orientation.blind) || [];
+  return blind.map((idx) => source.s(idx) || (source.locked ? '(locked)' : '')).filter(Boolean);
+}
+
+/**
+ * Counts for the legend entries the analyzer's own shortlist does not publish,
+ * read off the building records the main window already holds. `null` means
+ * there is no honest count to give from what is in memory, and the entry says so
+ * instead of showing a zero nobody measured. Passed in rather than fetched: see
+ * `buildTextDigest`.
+ */
+const LEGEND_BUILDING_TEST = {
+  zombie: (b) => b.zombie,
+  reverts: (b) => (b.revertCommits || 0) > 0,
+  sole_tenant: (b) => Boolean(b.soleTenant),
+  author_tint: (b) => b.author >= 0,
+  new_construction: (b) => Boolean(b.isNew),
+  weathering: (b) => (b.recencyDays || 0) > 0,
+  timeline: (b) => b.firstAuthor >= 0,
+  delta: (b) => Boolean(b.delta),
+  untested: (b) => Boolean(b.untestedRisk),
+  orphans: (b) => Boolean(b.orphan),
+  cycles: (b) => Boolean(b.cycle),
+  complexity: (b) => Boolean(b.braced),
+  violations: (b) => (b.violations || 0) > 0,
+  codeowners: (b) => Boolean(b.ownerDrift),
+  impact: (b) => (b.impact || 0) > 0,
+  bugprone: (b) => Boolean(b.bugprone),
+  defects: (b) => Boolean(b.isDefect),
+  debt: (b) => (b.debt || 0) > 0,
+  codes: (b) => (b.codeViolations || []).length > 0,
+  clones: (b) => (b.cloneOf || []).length > 0,
+  hidden_coupling: (b) => (b.hiddenCoupling || []).length > 0,
+  hubs: (b) => Boolean(b.isHub),
+  externals: (b) => (b.packages || []).length > 0,
+  imports: (b) => (b.importsOut || 0) > 0,
+  instability: (b) => b.instability >= 0,
+  downtown: (b) => Boolean(b.downtown),
+  churn: (b) => Boolean(b.topChurn),
+  heat: (b) => (b.heat || 0) > 0,
+  trend: (b) => Boolean(b.trend),
+  grades: () => null,
+  teams: () => null,
+  plan_flows: () => null,
+  district_coupling: () => null,
+  district_area: () => null,
+  cohesion: () => null,
+  abstractness: () => null,
+  main_sequence: () => null,
+  height: () => null,
+  footprint: () => null,
+  floors: () => null,
+  lit_windows: () => null,
+  roads: () => null,
+  regions: () => null,
+  town_hall: () => null,
+  parks: () => null,
+  silos: () => null,
+  monuments: () => null,
+  skybridges: () => null,
+  experts: (b) => (b.experts || []).length > 0,
+};
+
+const int = (value) => (value || 0).toLocaleString();
+
+/**
+ * The whole digest, as a detached element ready to be appended. Synchronous and
+ * dependency-free: every field it needs is in the manifest and the string table,
+ * and file names come from the index main.js has already loaded -- read through
+ * the cache on purpose, because awaiting `source.index()` here would be a second
+ * request for a file that is already in memory, and a digest that costs a fetch
+ * is not a text equivalent of anything.
+ *
+ * Mount it anywhere in the document. The canvas should point at it: an
+ * `aria-describedby` naming this element's id, or a link to it, so the digest is
+ * reachable from the thing it describes.
+ */
+export function buildTextDigest(source, options) {
+  const manifest = source.manifest || {};
+  const stats = manifest.stats || {};
+  const docPct = Math.round(((manifest.orientation && manifest.orientation.docCoverage) || stats.docCoverage || 0) * 100);
+  const root = el('section', { id: 'city-digest', className: 'city-digest', tabIndex: -1 });
+  root.setAttribute('aria-labelledby', 'city-digest-title');
+  root.append(el('h2', { id: 'city-digest-title', textContent: 'This repository as text' }));
+
+  // The one paragraph that says what the city is, so the document is not a bare
+  // list of tables. The repository's own words come first, in their own
+  // paragraph: what the README claims and what the measurement says are two
+  // different kinds of statement and running them together would blur them.
+  const purpose = source.s((manifest.orientation && manifest.orientation.purpose) ?? -1);
+  const cities = `${int(stats.fileCount)} files, ${int(stats.logicalLoc)} logical lines, ` +
+    `${int(stats.districtCount)} folders`;
+  if (purpose) root.append(el('p', { className: 'insp-lede', textContent: purpose }));
+  root.append(el('p', { textContent:
+    `This city holds ${cities}, and ${docPct}% of its files carry documentation. ` +
+    'Everything below is the same number the three-dimensional view draws, read out of the same manifest as text.' }));
+
+  // The index as it is already cached, for naming files. Absent is fine: the
+  // counts are the claim, and the names are a convenience.
+  const index = source._index || null;
+  const cols = manifest.indexColumns || [];
+  const at = (name) => (Array.isArray(cols) ? cols.indexOf(name) : (cols[name] ?? -1));
+  const colId = at('id');
+  const colPath = at('path') >= 0 ? at('path') : at('name');
+  const byId = new Map();
+  if (index && colId >= 0) for (const row of index) byId.set(row[colId], row);
+  const nameOf = (id) => {
+    const row = byId.get(id);
+    if (!row || colPath < 0) return source.locked ? `building ${id}` : `building ${id}`;
+    return source.locked ? `building ${id}` : (source.s(row[colPath]) || `building ${id}`);
+  };
+
+  // -- Where to start -------------------------------------------------------
+  const brief = manifest.orientation || {};
+  const start = el('h3', { textContent: 'Where to start' });
+  root.append(start);
+  const entryPoints = brief.entryPoints || [];
+  const heaviest = brief.heaviest || [];
+  if (entryPoints.length || heaviest.length) {
+    const list = el('ol');
+    const seen = new Set();
+    for (const id of entryPoints.slice(0, 6)) { seen.add(id); list.append(el('li', { textContent: `${nameOf(id)} — reached by the most files` })); }
+    for (const id of heaviest.slice(0, 4)) {
+      if (seen.has(id)) continue;
+      list.append(el('li', { textContent: `${nameOf(id)} — one of the largest files here` }));
+    }
+    root.append(list);
+    root.append(el('p', { className: 'insp-gloss', textContent:
+      `${plural(entryPoints.length, 'entry point')} and ${plural(heaviest.length, 'largest file')} are named here; ` +
+      'the go-to palette (Control and K) has the rest.' }));
+  } else {
+    root.append(el('p', { className: 'insp-gloss', textContent: 'The analyzer found no entry point and no largest-file list to name.' }));
+  }
+
+  // -- The risks, worst first ------------------------------------------------
+  root.append(el('h3', { textContent: 'The risks, worst first' }));
+  const risks = brief.topRisks || [];
+  if (risks.length) {
+    const list = el('ol');
+    for (const [file, reason] of risks) {
+      const why = source.s(reason) || (source.locked ? '(locked)' : 'flagged');
+      list.append(el('li', { textContent: `${nameOf(file)} — ${why}` }));
+    }
+    root.append(list);
+  } else {
+    root.append(el('p', { className: 'insp-gloss', textContent: 'Nothing is ranked as a risk in this build.' }));
+  }
+  const who = brief.whoToAsk || [];
+  if (who.length) {
+    root.append(el('h3', { textContent: 'Who to ask' }));
+    const list = el('ul');
+    for (const [person, share] of who) {
+      list.append(el('li', { textContent: `${source.s(person) || (source.locked ? '(locked)' : 'unknown')} — ${pct(share)} of the authorship` }));
+    }
+    root.append(list);
+  }
+
+  // -- The health shortlist --------------------------------------------------
+  const review = manifest.review || {};
+  const totals = review.totals || {};
+  root.append(el('h3', { textContent: 'The health shortlist' }));
+  const shortlist = el('dl', { className: 'detail-metrics' });
+  let anySignal = false;
+  for (const [key, label, why] of REVIEW_SIGNALS) {
+    const listed = review[key];
+    if (!Array.isArray(listed) || !listed.length) continue;
+    anySignal = true;
+    const total = totals[key];
+    const count = typeof total === 'number' ? plural(total, 'file') : plural(listed.length, 'file');
+    const names = listed.slice(0, 5).map((id) => (Array.isArray(id) ? nameOf(id[0]) : nameOf(id)));
+    shortlist.append(
+      el('dt', { textContent: `${label} — ${count}` }),
+      el('dd', { textContent: `${why}. ${names.join('; ')}${listed.length > names.length ? `; and ${listed.length - names.length} more` : ''}.` })
+    );
+  }
+  root.append(anySignal ? shortlist : el('p', { className: 'insp-gloss', textContent: 'No file in this build is on any health shortlist.' }));
+  const blind = (manifest.orientation && manifest.orientation.blind) || [];
+  if (blind.length) {
+    root.append(el('p', { className: 'insp-gloss', textContent:
+      `${plural(blind.length, 'measurement')} ${blind.length === 1 ? 'is' : 'are'} switched off for this repository` +
+      (source.locked ? '; unlock to read which, and why.' : ':') }));
+  }
+
+  // -- The districts, as a table ---------------------------------------------
+  const districts = (manifest.districts || []).slice();
+  districts.sort((a, b) => (b.logicalLoc || 0) - (a.logicalLoc || 0));
+  root.append(el('h3', { textContent: 'Folders' }));
+  const table = el('table', { className: 'detail-table' });
+  table.append(el('caption', { textContent:
+    `${plural(districts.length, 'folder')}, largest first. Logical lines are code, not blank lines or comments.` }));
+  const head = el('tr');
+  for (const heading of ['Folder', 'Files', 'Logical lines', 'Documented', 'Grade', 'Imports in', 'Imports out', 'Cohesion', 'Tests', 'Debt markers']) {
+    head.append(el('th', { scope: 'col', textContent: heading }));
+  }
+  table.append(el('thead', {}, [head]));
+  const body = el('tbody');
+  for (const d of districts) {
+    const row = el('tr');
+    // The depth is part of the name a reader is looking up, so it goes in the
+    // name cell rather than in a column of its own: a row header that reads
+    // "viewer/js/parts (level 2)" is one thing to hear.
+    row.append(el('th', { scope: 'row', textContent: `${source.districtLabel(d)} (level ${d.level || 0})` }));
+    row.append(el('td', { textContent: int(d.buildings) }));
+    row.append(el('td', { textContent: int(d.logicalLoc) }));
+    row.append(el('td', { textContent: d.documented === undefined ? '—' : `${int(d.documented)} of ${int(d.buildings)}` }));
+    row.append(el('td', { textContent: d.grade || '—' }));
+    row.append(el('td', { textContent: d.ca === undefined ? '—' : String(d.ca) }));
+    row.append(el('td', { textContent: d.ce === undefined ? '—' : String(d.ce) }));
+    row.append(el('td', { textContent: d.cohesion === -1 ? 'island' : d.cohesion === undefined ? '—' : pct(d.cohesion) }));
+    row.append(el('td', { textContent: d.sourceFiles ? `${int(d.testedFiles)} of ${int(d.sourceFiles)}` : '—' }));
+    row.append(el('td', { textContent: d.debt === undefined ? '—' : String(d.debt) }));
+    body.append(row);
+  }
+  table.append(body);
+  root.append(table);
+
+  // -- The legend, with its counts -------------------------------------------
+  root.append(el('h3', { textContent: 'Legend' }));
+  const off = blindLines(source);
+  root.append(el('p', { className: 'insp-gloss', textContent:
+    'Every shape and colour the city draws, what it measures, and how many files it counted here. ' +
+    (off.length
+      ? 'An entry marked off is off with the analyzer’s own reason, listed at the end.'
+      : 'Every entry is switched on for this repository.') }));
+  // Counts the analyzer's shortlist does not publish, counted here off the
+  // building records the main window already holds -- no fetch, and a real
+  // number rather than a zero the analyzer never measured.
+  const buildings = (options && options.buildings) || null;
+  const legend = el('dl', { className: 'detail-metrics' });
+  let group = null;
+  for (const entry of manifest.legend || []) {
+    const name = entry.group || 'Other';
+    if (name !== group) {
+      group = name;
+      legend.append(el('dt', { className: 'insp-signgroup', textContent: group }));
+      legend.append(el('dd', { textContent: '' }));
+    }
+    let said;
+    if (entry.enabled === false) {
+      said = 'off — the reason is at the end of this list';
+    } else {
+      const key = LEGEND_COUNT_KEY[entry.id];
+      const total = key ? totals[key] : undefined;
+      const test = buildings ? LEGEND_BUILDING_TEST[entry.id] : null;
+      if (typeof total === 'number') {
+        said = plural(total, 'file');
+      } else if (test) {
+        // A test that answers `null` for any building has no honest count to
+        // give -- a "0 files" line here would be a number nobody measured, so
+        // the entry says it is not counted instead.
+        let n = 0;
+        let honest = true;
+        for (const b of buildings) {
+          const v = test(b);
+          if (v === null) { honest = false; break; }
+          if (v) n++;
+        }
+        said = honest ? plural(n, 'file') : 'not counted in this build';
+      } else {
+        said = 'not counted in this build';
+      }
+    }
+    legend.append(
+      el('dt', { textContent: entry.label || entry.id }),
+      el('dd', { textContent: `${said}. ${entry.description || ''}`.trim() })
+    );
+  }
+  root.append(legend);
+  if (off.length) {
+    root.append(el('h3', { textContent: 'What this repository cannot measure' }));
+    root.append(el('p', { className: 'insp-gloss', textContent:
+      `${plural(off.length, 'measurement')} ${off.length === 1 ? 'is' : 'are'} switched off for this repository, so the city draws nothing for ${off.length === 1 ? 'it' : 'them'}. Each line below is the analyzer's own reason.` }));
+    const list = el('ul');
+    for (const line of off) list.append(el('li', { textContent: line }));
+    root.append(list);
+  }
+  return root;
+}
+
 const SIGNAL_NAMES = {
   hotspot: 'hotspots', defect: 'defect-prone', cycle: 'import cycles', violation: 'layering violations',
   untested: 'untested risk', knowledge: 'owner gone', rising: 'rising hotspots', oversized: 'oversized',
@@ -260,8 +642,16 @@ export class Inspector {
     this.openDetail = document.getElementById('inspector-open-detail');
     this.selected = null;
     // Set by main.js: building id -> repository path (for cycle members and
-    // co-changed files), and a way to fly to a building by id.
+    // co-changed files), building id -> the id of the district it stands in,
+    // and a way to fly to a building by id. Both resolvers are declared here
+    // rather than read opportunistically further down: an undeclared property
+    // read three sections later is a wire nothing can see, and a wire nothing
+    // can see is a feature that is off with no error and no reason on screen.
+    // main.js holds the only index that can answer either question, so the
+    // resolvers are set, not recomputed here -- a second copy of
+    // `columnIndex(...)` + `indexRowById()` would be a second place to drift.
     this.pathForId = null;
+    this.districtForId = null;
     this.onFly = null;
     // Also set by main.js: import edges (facets.js::edgeMaps), the reader's
     // notes (notes.js), a way to open another district, and a hook that hears
@@ -284,6 +674,26 @@ export class Inspector {
     window.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') this.hide();
     });
+  }
+
+  /**
+   * Has a sign higher up this panel already stated `claim`? The signs list is
+   * the legend answered for one subject, so it is the canonical statement for
+   * anything it badges; a lower section that would repeat it asks here first.
+   * An unregistered claim is stated, which keeps the guard from ever costing the
+   * reader a measurement -- a duplicate has to be declared to be prevented.
+   */
+  _saidBy(claim) {
+    if (!claim) return false;
+    const stated = this._stated || (this._stated = new Set());
+    if (stated.has(claim)) return true;
+    stated.add(claim);
+    return false;
+  }
+
+  /** Has `claim` been stated on this panel already? Asks without claiming it. */
+  _alreadyStated(claim) {
+    return Boolean(claim && this._stated && this._stated.has(claim));
   }
 
   hide() {
@@ -334,12 +744,18 @@ export class Inspector {
     if (this.openDetail) this.openDetail.hidden = false;
     this.metrics.innerHTML = '';
     this.floorsEl.innerHTML = '';
+    // A fresh panel owns the document now. Anything still awaiting data from a
+    // previous render compares this token before it writes, which is the only
+    // thing that stops a late row landing in a container the next render has
+    // already detached. Re-selecting the same building object is a new panel,
+    // so the token changes there too -- the building is the same, the DOM is not.
+    this._panelToken = {};
 
     const isData = b.rows !== null && b.rows !== undefined;
     const language = source.s(b.language);
 
     // -- What you're looking at ------------------------------------------------
-    const signs = signsFor(b, flags);
+    const signs = signsFor(b, flags, source);
     const overview = [
       el('p', {
         className: 'insp-lede',
@@ -359,6 +775,11 @@ export class Inspector {
       overview.push(el('p', { className: 'insp-gloss', textContent: 'No construction or health markers: a quiet, ordinary building.' }));
     }
     this.metrics.append(section('What you’re looking at', overview));
+
+    // The signs are rendered first, so they own every claim they state: the
+    // registry below is the set of claims already on screen, and the rest of the
+    // panel asks it before printing a number. See `pointsAt`.
+    this._stated = new Set(signs.map((sign) => sign[3]).filter(Boolean));
 
     // -- Reading the structure ----------------------------------------------
     const w = b.width || 0;
@@ -463,7 +884,10 @@ export class Inspector {
     if (flags.age) {
       activity.push(fact('Age', humanDays(b.ageDays), `${b.era === 'old' ? 'old town' : b.era === 'new' ? 'new build' : 'middle era'} — ${b.isNew ? 'still under scaffolding' : 'finished'}`));
     }
-    if (b.importInDegree) activity.push(fact('Imported by', plural(b.importInDegree, 'file'), 'resolved imports pointing here (best-effort)'));
+    // "Imported by" used to be here as well as in Structure, and the two rows
+    // carried different numbers -- the whole-repo count against the count
+    // Structure could name files for -- so the same label described two
+    // quantities. Structure owns the import graph; this section is about time.
     if (b.commits && (b.fixCommits || flags.defects)) {
       const item = fact(
         'Fix commits',
@@ -509,7 +933,12 @@ export class Inspector {
 
     // -- Written-down debt ------------------------------------------------------------
     if (b.debtMarkers && b.debtMarkers.length) {
-      const rows = b.debtMarkers.map(([line, marker, text]) => {
+      // Capped, and the cap is stated. One file with four hundred markers would
+      // resolve four hundred string-table entries and push every other section
+      // of the report off the panel; the "+N more" line is what makes the cap
+      // honest rather than a silent truncation.
+      const shown = b.debtMarkers.slice(0, DEBT_MARKER_CAP);
+      const rows = shown.map(([line, marker, text]) => {
         const said = source.locked || text < 0 ? '' : source.s(text);
         return el('li', {}, [
           el('code', { textContent: `${marker}` }),
@@ -517,7 +946,20 @@ export class Inspector {
           said ? el('span', { className: 'insp-gloss', textContent: ` — ${said}` }) : null,
         ]);
       });
-      this.metrics.append(section(`Debt markers (${b.debtMarkers.length})`, [el('ul', { className: 'insp-notes' }, rows)], false));
+      if (b.debtMarkers.length > shown.length) {
+        rows.push(el('li', {}, [
+          el('span', { className: 'insp-gloss', textContent:
+            `+ ${(b.debtMarkers.length - shown.length).toLocaleString()} more, in line order from line ${shown[shown.length - 1][0]}. ` +
+            'Open the file (E outside, in walk mode) to read them all.' }),
+        ]));
+      }
+      this.metrics.append(section(
+        b.debtMarkers.length > shown.length
+          ? `Debt markers (${shown.length} of ${b.debtMarkers.length})`
+          : `Debt markers (${b.debtMarkers.length})`,
+        [el('ul', { className: 'insp-notes' }, rows)],
+        false
+      ));
     }
 
     // -- Since the baseline ---------------------------------------------------------
@@ -541,8 +983,14 @@ export class Inspector {
       : [el('p', { className: 'insp-gloss', textContent: 'Nothing flagged. Its size, change rate, ownership and imports are unremarkable for this repository.' })]);
     notesSection.classList.add('insp-architect');
     this.metrics.append(notesSection);
-    if (flags.coupling) this._loadCoupling(b, notesSection);
-    this._noteEditor(b);
+    // The note editor is appended before the coupling load starts, so the panel
+    // is fully settled by the time anything asynchronous can look for a
+    // container to write into. The load below appends to `notesSection`, which
+    // is already in the document; the reverse order left a window in which a
+    // save on the new panel could race the row into a container that the next
+    // render was about to detach.
+    this._noteEditor({ path: b.path, kind: 'file' });
+    if (flags.coupling) this._loadCoupling(b, notesSection, this._panelToken);
 
     this.hint.textContent = b.source
       ? 'Press E (in walk mode, standing outside) to read its source on the walls.'
@@ -651,14 +1099,18 @@ export class Inspector {
       standing.push(el('span', {}, [
         el('strong', { textContent: 'It has lost its owner' }),
         `: CODEOWNERS names ${(b.declaredOwners || []).map((i) => this._name(i)).join(' ')}, `,
-        `and ${this._name(b.author)} wrote ${pct(b.ownership)} of it. The review still goes to the names in the file.`,
+        'and the review still goes to the names in the file rather than to whoever wrote it.',
       ]));
     }
     if (flags.defects && b.fixCommits) {
+      // "It has been repaired" was the third place the reverts were counted:
+      // the reverse-gear sign and the Structure row. The clause goes when the
+      // sign is up; this line keeps the part about the record's limits, which
+      // neither of the other two says.
       standing.push(el('span', {}, [
         el('strong', { textContent: 'It has been repaired' }),
         `: ${plural(b.fixCommits, 'commit')} of its ${b.commits} say they fix something`,
-        b.revertCommits ? `, and ${plural(b.revertCommits, 'commit')} took a change back again` : '',
+        b.revertCommits && !this._alreadyStated('reverts') ? `, and ${plural(b.revertCommits, 'commit')} took a change back again` : '',
         '. The record counts them; it does not date them.',
       ]));
     }
@@ -739,21 +1191,39 @@ export class Inspector {
       items.push(fact('Hub', 'yes', 'top tenth both for importers and for imports: split it along its callers'));
     }
     if (b.hiddenCoupling && b.hiddenCoupling.length) {
-      const item = fact(
-        'Hidden coupling',
-        plural(b.hiddenCoupling.length, 'file'),
-        'changes in the same commits, in another folder, with no import either way: dashed violet arcs'
-      );
+      // The sign above already counted these; this row keeps what only it can
+      // show -- which files, and the reason they are not joined by an import.
+      const item = this._saidBy('hidden-coupling')
+        ? pointsAt(
+            'Hidden coupling',
+            'Hidden coupling',
+            'coupling count',
+            'the links below are the files, joined in the sky by dashed violet arcs even though no import explains why they change together'
+          )
+        : fact(
+            'Hidden coupling',
+            plural(b.hiddenCoupling.length, 'file'),
+            'changes in the same commits, in another folder, with no import either way: dashed violet arcs'
+          );
       const links = fileLinks(b.hiddenCoupling.map(([id]) => id), this.pathForId, 6);
       if (links) item.append(links);
       items.push(item);
     }
     if (b.cloneOf && b.cloneOf.length) {
-      const item = fact(
-        'Copied code',
-        b.cloneOf.map(([, ratio]) => pct(ratio)).join(', ') + ' shared',
-        'files with a long near-identical block: a fix in one is easily missed in the other'
-      );
+      // The twin sign counted the twins; the row keeps the overlap ratios and
+      // the links, which is the part of the claim the sign cannot carry.
+      const item = this._saidBy('clones')
+        ? pointsAt(
+            'Copied code',
+            'Twin',
+            'clone count',
+            `the overlap the sign does not carry: ${b.cloneOf.map(([, ratio]) => pct(ratio)).join(', ')}, and a fix in one twin is easily missed in the other`
+          )
+        : fact(
+            'Copied code',
+            b.cloneOf.map(([, ratio]) => pct(ratio)).join(', ') + ' shared',
+            'files with a long near-identical block: a fix in one is easily missed in the other'
+          );
       const links = fileLinks(b.cloneOf.map(([id]) => id), this.pathForId, 6);
       if (links) item.append(links);
       items.push(item);
@@ -773,11 +1243,10 @@ export class Inspector {
       ));
     }
     if (b.codeViolations && b.codeViolations.length) {
-      items.push(fact(
-        'Building codes',
-        plural(b.codeViolations.length, 'breach', 'breaches'),
-        b.codeViolations.map((v) => this.source.s(v)).join('; ')
-      ));
+      const rules = b.codeViolations.map((v) => this.source.s(v)).join('; ');
+      items.push(this._saidBy('codes')
+        ? pointsAt('Building codes', 'Code notice', 'breach count', `the limits it breaks, by name: ${rules}`)
+        : fact('Building codes', plural(b.codeViolations.length, 'breach', 'breaches'), rules));
     }
     if (b.braceComplexity) {
       items.push(fact('Most branches', `${b.braceComplexity} decision points`, b.braced ? 'in one function: braced, 15 or more' : 'in its busiest function'));
@@ -787,65 +1256,118 @@ export class Inspector {
     // worse than nothing, so the gloss carries the claim and the value carries
     // only the measurement.
     if (flags.age && flags.imports && flags.tests && b.zombie) {
-      items.push(fact(
-        'Zombie',
-        'dead weight',
-        'all four halves of the rule are true at once: it is in the oldest quarter of this repository’s life, ' +
-        'nothing imports it, no test covers it, and nothing starts there. Any one alone is ordinary; all four ' +
-        'together is a file the project is keeping out of habit. Deleting it breaks nothing the analyzer can see'
-      ));
+      // The zombie sign is on the same condition, so this row is the sign's
+      // long form or it is nothing: it keeps the consequence, which the sign
+      // has no room for, and points at the sign for the count.
+      items.push(this._saidBy('zombie')
+        ? pointsAt(
+            'Zombie',
+            'Zombie',
+            'zombie condition',
+            'all four halves of the rule are true at once -- oldest quarter of the repository’s life, nothing imports it, no test covers it, nothing starts there -- and any one alone is ordinary. Deleting it breaks nothing the analyzer can see'
+          )
+        : fact(
+            'Zombie',
+            'dead weight',
+            'all four halves of the rule are true at once: it is in the oldest quarter of this repository’s life, ' +
+            'nothing imports it, no test covers it, and nothing starts there. Any one alone is ordinary; all four ' +
+            'together is a file the project is keeping out of habit. Deleting it breaks nothing the analyzer can see'
+          ));
     }
     // More than one commit, or the ratio is structurally zero rather than measured.
     if (flags.defects && b.commits > 1) {
       const ratio = b.revertRatio || 0;
-      items.push(fact(
-        'Reverted',
-        `${pct(ratio)} · ${plural(b.revertCommits || 0, 'commit')} of ${b.commits}`,
-        ratio >= 0.4
-          ? `${pct(ratio)} of its commits were taken back — a habit rather than a correction. The changes that get reverted are the ones nobody agreed on, so the cost lands on whoever is holding the branch next`
-          : ratio > 0
-            ? 'commits whose subject says they took a change back. Watch it climb: a rising share means the work is being agreed on badly'
-            : 'no commit of its own was taken back, so its history is a record of changes that stuck'
-      ));
+      const reading = ratio >= 0.4
+        ? `${pct(ratio)} of its commits were taken back — a habit rather than a correction. The changes that get reverted are the ones nobody agreed on, so the cost lands on whoever is holding the branch next`
+        : ratio > 0
+          ? 'commits whose subject says they took a change back. Watch it climb: a rising share means the work is being agreed on badly'
+          : 'no commit of its own was taken back, so its history is a record of changes that stuck';
+      // A building with reverted commits also carries the reverse-gear sign,
+      // which states the same share; the hoarding sign covers the ratio-only
+      // case. Either way the reading below is the part only this row has.
+      items.push(this._saidBy('reverts')
+        ? pointsAt('Reverted', ratio > 0 ? 'Reverse gear' : 'Hoarding', 'reverted share', `what that share means: ${reading}`)
+        : fact('Reverted', `${pct(ratio)} · ${plural(b.revertCommits || 0, 'commit')} of ${b.commits}`, reading));
     }
     if (flags.authorship && b.authorCount > 1) {
       const gini = b.ownershipGini;
       if (gini !== undefined && gini !== null) {
-        items.push(fact(
-          'Ownership spread',
-          `Gini ${gini.toFixed(2)}`,
-          gini >= 0.8
-            ? `effectively ${this._name(b.author)}’s file: ${plural(b.authorCount, 'author')} touched it, but one of them wrote ${pct(b.ownership)} of the lines. 0.00 would be an even split`
-            : gini >= 0.5
-              ? `one person leads and ${plural(b.authorCount - 1, 'other')} contributed around ${this._name(b.author)}, who wrote ${pct(b.ownership)} of the lines. 0.00 would be an even split`
-              : `${plural(b.authorCount, 'author')} wrote it roughly between them: the largest share is ${pct(b.ownership)}`
-        ));
+        // The deed sign fires at Gini 0.6 and names the holder; below that there
+        // is no sign, so this row is the only statement of the spread and keeps
+        // the number. One threshold, one owner for each side of it.
+        items.push(this._saidBy('ownership-spread')
+          ? pointsAt(
+              'Ownership spread',
+              'One name on the deed',
+              'Gini',
+              '“Main owner” in People says how much of the file that author holds'
+            )
+          : fact(
+              'Ownership spread',
+              `Gini ${gini.toFixed(2)}`,
+              gini >= 0.5
+                ? `one person leads and ${plural(b.authorCount - 1, 'other')} contributed around ${this._name(b.author)}, who wrote ${pct(b.ownership)} of the lines. 0.00 would be an even split`
+                : `${plural(b.authorCount, 'author')} wrote it roughly between them: the largest share is ${pct(b.ownership)}`
+            ));
       }
     }
     return items;
   }
 
-  /** The reader's own note on this building (localStorage; see notes.js). */
-  _noteEditor(b) {
+  /**
+   * The reader's own note, on a building or on a folder (localStorage; see
+   * notes.js). `target` is `{path, kind}`: a file note is keyed by the file's
+   * path, a folder note by the folder's, and the two never share a key -- a
+   * note about `viewer/js` is not a note about the first building inside it,
+   * and it must survive the next file landing in that folder.
+   */
+  _noteEditor(target) {
     const notes = this.notes;
-    const path = this.source.locked ? '' : this.source.s(b.path);
     if (!notes) return;
+    const folder = target.kind === 'folder';
+    const path = folder ? target.path : (this.source.locked ? '' : this.source.s(target.path));
+    const read = folder ? (p) => notes.getFolder(p) : (p) => notes.get(p);
+    const write = folder ? (p, v) => notes.setFolder(p, v) : (p, v) => notes.set(p, v);
+    if (folder && this.source.locked) {
+      this.metrics.append(section('Your folder note', [
+        el('p', { className: 'insp-gloss', textContent: 'Unlock the city to read and write notes.' }),
+      ]));
+      return;
+    }
     const body = [];
+    const what = folder ? 'folder' : 'file';
     if (!notes.available) {
       body.push(el('p', { className: 'insp-gloss', textContent: 'Notes need browser storage, which is unavailable here.' }));
     } else if (!path) {
       body.push(el('p', { className: 'insp-gloss', textContent: 'Unlock the city to read and write notes.' }));
     } else {
-      const area = el('textarea', { className: 'insp-note', rows: 3, placeholder: 'A note for yourself: kept in this browser, pinned on the map.', value: notes.get(path) });
+      const area = el('textarea', { className: 'insp-note', rows: 3, placeholder: `A note for yourself about this ${what}: kept in this browser.`, value: read(path) });
       const save = el('button', { type: 'button', className: 'chip-btn', textContent: 'Save note' });
       const status = el('span', { className: 'insp-gloss' });
       save.addEventListener('click', () => {
-        const ok = notes.set(path, area.value);
-        status.textContent = ok ? (area.value.trim() ? 'saved' : 'removed') : 'could not save';
+        // The note is written whatever happens next -- the reader asked for it
+        // and losing it because the panel moved would be worse than a stale
+        // button. What cannot be trusted is the node to report into: if this
+        // panel was replaced while the button was on screen, `status` is
+        // detached and writing to it says nothing to anyone. The hint line is
+        // the one container in this panel that every render leaves attached.
+        const ok = write(path, area.value);
+        const said = ok ? (area.value.trim() ? 'saved' : 'removed') : 'could not save';
+        if (status.isConnected) status.textContent = said;
+        else this.hint.textContent = `Note ${said}. The panel was replaced while the button was on screen, so the confirmation could not go where it was typed.`;
       });
       body.push(area, el('div', { className: 'insp-note-actions' }, [save, status]));
+      // Say which folder this file will be read under, so a reader who wants
+      // the folder to carry the note knows it is a different key.
+      if (!folder) {
+        const parent = notes.folderOf ? notes.folderOf(path) : '';
+        if (parent) {
+          body.push(el('p', { className: 'insp-gloss', textContent:
+            `Filed under the file, not the folder. Select “${this.source.s(parent) || parent}” to note the folder itself.` }));
+        }
+      }
     }
-    this.metrics.append(section('Your note', body, Boolean(path && notes.get(path))));
+    this.metrics.append(section(folder ? 'Your folder note' : 'Your note', body, Boolean(path && read(path))));
   }
 
   /** Rule-based, self-explaining suggestions: each says what fired and why. */
@@ -897,11 +1419,18 @@ export class Inspector {
       notes.push(item);
     }
     if (flags.knowledge && b.knowledgeRisk) {
+      // "Main owner" in People already states the share, so this note is about
+      // the absence and the advice rather than a third copy of the percentage.
       note('high', 'Knowledge risk.',
-        `${this._name(b.author)} wrote ${pct(b.ownership)} of it and has been away ${humanDays(b.ownerAwayDays)}. ` +
+        `${this._name(b.author)} is its main author and has been away ${humanDays(b.ownerAwayDays)}. ` +
         'Whoever changes it next is on their own. Document it or pair on the next change.');
     } else if (flags.authorship && b.soleTenant) {
-      note('mid', 'Bus factor 1.', `${this._name(b.author)} wrote ${pct(b.ownership)} of it. Have someone else review the next change so the knowledge spreads.`);
+      // The corner-flag sign above already said "bus factor 1", and "Main
+      // owner" in People already said the share, so this note carries the one
+      // thing neither of them does: what to do about it.
+      note('mid', 'Bus factor 1.',
+        'The “Corner flag” sign above states the condition and “Main owner” says how much of the file that one author holds. ' +
+        'Have someone else review the next change so the knowledge spreads.');
     }
     if (flags.imports && b.orphan) {
       note('mid', 'Possibly dead code.',
@@ -924,15 +1453,18 @@ export class Inspector {
       note('high', 'Untested and risky.', `It is ${why}, and no test imports it or is named after it. A characterisation test before the next change is cheap insurance.`);
     }
     if (flags.codeowners && b.ownerDrift) {
-      note('mid', 'CODEOWNERS has drifted.', `Reviews go to ${(b.declaredOwners || []).map((i) => this._name(i)).join(' ')}, but ${this._name(b.author)} wrote ${pct(b.ownership)} of it. Update CODEOWNERS or pair the two.`);
+      note('mid', 'CODEOWNERS has drifted.', `Reviews go to ${(b.declaredOwners || []).map((i) => this._name(i)).join(' ')}, but the main author wrote almost none of it. Update CODEOWNERS or pair the two.`);
     }
     if (flags.delta && b.became && b.became.length) {
       note('mid', 'New since the baseline.', `It became ${b.became.join(', ')} since ${this._baselineLabel(this.source.manifest.delta || {})}.`);
     }
     if (flags.defects && b.bugprone) {
+      // The smoke sign already states the fix count, and the reverse-gear sign
+      // the reverts, so this note only adds the one clause they cannot: what
+      // keeps happening to the file.
       note('high', 'Bug-prone.',
-        `${b.fixCommits} of its ${b.commits} commits say they fix something` +
-        (b.revertCommits ? `, and ${plural(b.revertCommits, 'commit')} reverted a change to it` : '') +
+        'The “Smoke” sign above counts its repair commits' +
+        (b.revertCommits && !this._alreadyStated('reverts') ? `, and ${plural(b.revertCommits, 'commit')} reverted a change to it` : '') +
         '. It keeps breaking, not just changing: look for a missing invariant or an interface that is easy to misuse, and pin it with a test.');
     }
     if (b.impact >= 10 && ((b.instability !== undefined && b.instability >= 0 && b.instability > 0.5) || b.isHotspot)) {
@@ -944,10 +1476,18 @@ export class Inspector {
       note('mid', 'Foundation.', `${plural(b.impact, 'file')} depend on it, directly or not. Change its interface rarely and behind tests.`);
     }
     if (flags.debt && b.debt >= 5) {
-      note('low', 'Written-down debt.', `${plural(b.debt, 'TODO / FIXME / HACK marker')} in its comments. The authors already listed what is wrong; a clean-up pass is cheap to scope.`);
+      // The potholes sign counts the markers and the Debt markers section
+      // lists them; repeating the count here was the third telling.
+      note('low', 'Written-down debt.',
+        'The “Potholes” sign above counts the TODO / FIXME / HACK markers and the “Debt markers” section lists where they are. ' +
+        'The authors already said what is wrong; a clean-up pass is cheap to scope.');
     }
     if (b.codeViolations && b.codeViolations.length) {
-      note('mid', 'Breaks a building code.', `${b.codeViolations.map((v) => this.source.s(v)).join('; ')}. The limits are declared in .zion/rules.json.`);
+      // The Structure row already names the rules when the code-notice sign is
+      // up; here the note is the consequence, which no other line carries.
+      note('mid', 'Breaks a building code.', this._alreadyStated('codes')
+        ? 'The “Code notice” sign above counts the breaches and Structure names the rules they break. The limits are declared in .zion/rules.json.'
+        : `${b.codeViolations.map((v) => this.source.s(v)).join('; ')}. The limits are declared in .zion/rules.json.`);
     }
     if (flags.centrality && b.downtown && (b.loc || 0) > 300) {
       note('low', 'Central and large.', 'Many files depend on or change with this one. Keep its interface small and stable.');
@@ -962,12 +1502,22 @@ export class Inspector {
     return cycle || [];
   }
 
-  async _loadCoupling(b, container) {
+  async _loadCoupling(b, container, token) {
     try {
       const bridges = await this.source.bridges();
       if (this.selected === null || this.selected.building !== b) return;
+      if (token && this._panelToken !== token) return;
+      // A container that is no longer in the document cannot be written into
+      // safely: the reader would see nothing and the row would vanish on the
+      // next paint. Bail rather than append into a detached subtree.
+      if (!container.isConnected) return;
       const related = bridges.filter(([x, y]) => x === b.id || y === b.id).slice(0, 4);
       if (!related.length) return;
+      // Without the resolver main.js installs, the folder boundary these links
+      // cross cannot be named. The claim is then dropped rather than drawn as a
+      // one-entry scale that says "all in its own district" and means nothing:
+      // the row says which of the two it is.
+      const resolved = typeof this.districtForId === 'function';
       const list = el('div', { className: 'insp-links' });
       let crossing = 0;
       for (const [x, y, count] of related) {
@@ -975,7 +1525,7 @@ export class Inspector {
         const path = (this.pathForId && this.pathForId(other)) || `building ${other}`;
         const link = el('button', { type: 'button', className: 'insp-link', textContent: `${path} · ${count}×`, title: 'fly there' });
         link.dataset.fly = String(other);
-        const otherDistrict = this.districtForId && this.districtForId(other);
+        const otherDistrict = resolved ? this.districtForId(other) : undefined;
         if (otherDistrict !== undefined && otherDistrict !== null && otherDistrict !== b.district) {
           link.classList.add('crossing');
           crossing++;
@@ -984,9 +1534,11 @@ export class Inspector {
       }
       const item = el('li', { className: crossing ? 'note-mid' : 'note-low' }, [
         el('strong', { textContent: 'Changes together with' }),
-        crossing
-          ? ` these files, ${crossing} of them in another district: hidden coupling across a folder boundary.`
-          : ' these files, all in its own district.',
+        !resolved
+          ? ' these files. Whether they cross a folder boundary is not shown: this panel has no district index to compare them against.'
+          : crossing
+            ? ` these files, ${crossing} of them in another district: hidden coupling across a folder boundary.`
+            : ' these files, all in its own district.',
         list,
       ]);
       let ul = container.querySelector('.insp-notes');
@@ -1100,17 +1652,28 @@ export class Inspector {
     }
   }
 
-  /** Folder health, summed over whichever districts are passed in. */
-  _healthFacts(districts, flags) {
+  /**
+   * Folder health, summed over whichever districts are passed in.
+   *
+   * With one district this is that district's own Health section and the glosses
+   * stay as they are. With several -- a region -- every number here is a total
+   * over folders that each publish their own, so `summed` is passed the list and
+   * every row says which rows it was added from. A total with no pointer back is
+   * a second number for a folder that already has one.
+   */
+  _healthFacts(districts, flags, summed) {
     const sum = (key) => districts.reduce((total, d) => total + (d[key] || 0), 0);
     const facts = [];
-    if (flags.hotspots) facts.push(fact('Hotspots', String(sum('hotspots')), 'files that are both large and constantly changing'));
-    facts.push(fact('Oversized', String(sum('oversized')), 'files in the top 5% by lines'));
+    // `row` is the same label the district's own Health section uses, so the
+    // pointer names a row that exists rather than a place to go looking.
+    const row = (label) => (summed ? `. ${this._summedFrom(summed, 'each of which states its own count', label)}` : '');
+    if (flags.hotspots) facts.push(fact('Hotspots', String(sum('hotspots')), 'files that are both large and constantly changing' + row('Hotspots')));
+    facts.push(fact('Oversized', String(sum('oversized')), 'files in the top 5% by lines' + row('Oversized')));
     if (flags.imports) {
-      facts.push(fact('In import cycles', String(sum('cycles')), 'distinct cycles with a member here'));
-      facts.push(fact('Possible dead code', String(sum('orphans')), 'not imported, untouched 6+ months'));
+      facts.push(fact('In import cycles', String(sum('cycles')), 'distinct cycles with a member here' + row('In import cycles')));
+      facts.push(fact('Possible dead code', String(sum('orphans')), 'not imported, untouched 6+ months' + row('Possible dead code')));
     }
-    if (flags.knowledge) facts.push(fact('Owner gone', String(sum('knowledgeRisks')), 'files whose main author left 6+ months ago'));
+    if (flags.knowledge) facts.push(fact('Owner gone', String(sum('knowledgeRisks')), 'files whose main author left 6+ months ago' + row('Owner gone')));
     return facts;
   }
 
@@ -1128,6 +1691,10 @@ export class Inspector {
     if (this.openDetail) this.openDetail.hidden = false;
     this.metrics.innerHTML = '';
     this.floorsEl.innerHTML = '';
+    // A folder report signs nothing, so nothing is claimed on it yet: the
+    // registry starts empty rather than carrying the last building's claims.
+    this._stated = new Set();
+    this._panelToken = {}; // invalidates any coupling load still in flight
 
     const level = district.level || 0;
     const overview = [
@@ -1193,8 +1760,29 @@ export class Inspector {
     if (flags.delta && source.manifest.delta) {
       this.metrics.append(section('Since the baseline', [fact('Changed files', String(district.changed || 0), `added, grown or shrunk since ${this._baselineLabel(source.manifest.delta)}`)], false));
     }
+    // A folder is a thing the reader has an opinion about, not just a bag of
+    // the buildings inside it, so it gets its own note. The key is the folder's
+    // path, so the note survives the next file landing in it -- which is exactly
+    // what a note keyed on a file inside it could not do.
+    if (this.notes && !source.locked) {
+      const folderPath = this._districtPath(district);
+      if (folderPath) this._noteEditor({ path: folderPath, kind: 'folder' });
+    }
     this.hint.textContent = 'Click a building to inspect it individually. Arcs show which folders this one depends on and changes with.';
     this._announce();
+  }
+
+  /**
+   * A district's path, the same string the breadcrumb above its title is built
+   * from and therefore the same string a file inside it is keyed by in the note
+   * store. A district deeper than one level is named by its trailing segments,
+   * which is what `pathSegments` carries.
+   */
+  _districtPath(district) {
+    const segments = (district.pathSegments || []).map((i) => this.source.s(i)).filter(Boolean);
+    if (segments.length) return segments.join('/');
+    if (district.level) return '';
+    return this.source.s(district.key) || '';
   }
 
   /** A folder's afferent/efferent coupling and the folders on either side of it. */
@@ -1313,9 +1901,11 @@ export class Inspector {
    * dependency matrix over a *set* of districts. A region holds whole
    * districts, so it needs the same rows as one of them, taken over all of them
    * at once; the counting is done by the caller so the numbers stay the
-   * analyzer's.
+   * analyzer's. The rows themselves are the districts' own -- a district's
+   * Structure section states the same three -- so `districts` lets the gloss
+   * say which ones were added together.
    */
-  _neighbourFolders(inside, rows, label, gloss) {
+  _neighbourFolders(inside, rows, label, gloss, districts) {
     const neighbours = new Map();
     for (const [from, to, count] of rows) {
       if (inside.has(from) && !inside.has(to)) neighbours.set(to, (neighbours.get(to) || 0) + count);
@@ -1324,7 +1914,11 @@ export class Inspector {
     const sorted = [...neighbours.entries()].sort((a, b) => b[1] - a[1]);
     if (!sorted.length) return null;
     const manifest = this.source.manifest;
-    const item = fact(label, plural(sorted.length, 'folder'), gloss);
+    const item = fact(
+      label,
+      plural(sorted.length, 'folder'),
+      districts ? `${gloss}. ${this._summedFrom(districts, 'each of which lists its own', label)}` : gloss
+    );
     const list = el('div', { className: 'insp-links' });
     for (const [id, count] of sorted.slice(0, 8)) {
       const other = manifest.districts[id];
@@ -1355,6 +1949,8 @@ export class Inspector {
     if (this.openDetail) this.openDetail.hidden = true;
     this.metrics.innerHTML = '';
     this.floorsEl.innerHTML = '';
+    this._stated = new Set();
+    this._panelToken = {}; // invalidates any coupling load still in flight
 
     // Districts under this region: walk each district's region chain upward.
     const byKey = new Map(regions.map((r) => [r.key, r]));
@@ -1384,7 +1980,7 @@ export class Inspector {
       overview.push(fact('Sub-folders', children.map((c) => source.regionLabel(c)).join(', '), 'each on its own, higher plinth'));
     }
     this.metrics.append(section('What you’re looking at', overview));
-    this.metrics.append(section('Health', [gradeFact(region), ...this._healthFacts(districts, flags)]));
+    this.metrics.append(section('Health', [gradeFact(region), ...this._healthFacts(districts, flags, districts)]));
 
     // A region is a raised plinth holding whole districts, so everything past
     // "what is it" is summed over the districts standing on it. The region record
@@ -1489,6 +2085,24 @@ export class Inspector {
    * Districts with no import traffic carry -1 and are counted as no traffic
    * rather than as zero cohesion, which is a different claim.
    */
+  /**
+   * Z-301/Z-302: name the district rows a plinth figure was summed from.
+   *
+   * A region answers the same questions a district's own report answers, so
+   * every row in a region's Structure is a second telling for folders that also
+   * have a report of their own. Without this the same folder can carry two
+   * numbers on two screens and the reader has no way back to the one the folder
+   * itself published. `rows` is the fact each district states under that name,
+   * so the pointer is to a row that exists.
+   */
+  _summedFrom(districts, tail, rows) {
+    if (!districts.length) return '';
+    const names = districts.slice(0, 3).map((d) => this.source.districtLabel(d));
+    const more = districts.length - names.length;
+    const list = `${names.join(', ')}${more > 0 ? ` and ${plural(more, 'other folder')}` : ''}`;
+    return `Summed from the ${rows} row of ${list}, ${tail}. Open a folder for its own figure.`;
+  }
+
   _regionStructure(region, districts, flags) {
     const manifest = this.source.manifest;
     const deps = manifest.dependencies;
@@ -1502,7 +2116,8 @@ export class Inspector {
     items.push(fact(
       'Documented',
       `${documented} of ${buildings}`,
-      'files with at least 10% documentation, summed over the districts on this plinth: the rest have dark facades'
+      'files with at least 10% documentation, summed over the districts on this plinth: the rest have dark facades. ' +
+        this._summedFrom(districts, 'each of which states its own share', 'Documented')
     ));
     const islands = districts.filter((d) => d.cohesion === -1);
     if (!deps || !flags.imports) return items;
@@ -1519,16 +2134,19 @@ export class Inspector {
       items.push(fact(
         'Cohesion',
         islands.length === districts.length ? 'an island' : 'no import traffic',
-        'no import crosses or stays inside these folders, so there is nothing to be cohesive about'
+        'no import crosses or stays inside these folders, so there is nothing to be cohesive about. ' +
+          this._summedFrom(districts, 'each of which states its own share', 'Cohesion')
       ));
     } else {
       const cohesion = Math.min(1, inner / traffic);
       items.push(fact(
         'Cohesion',
         pct(cohesion),
-        cohesion < 0.3
+        (cohesion < 0.3
           ? `a split candidate: only ${pct(cohesion)} of the imports touching these folders stay inside them, so the plinth is a shelf rather than a neighbourhood`
-          : `about ${pct(cohesion)} of the imports touching these folders stay inside them${islands.length ? `, with ${plural(islands.length, 'folder')} wired to nothing at all` : ''}`
+          : `about ${pct(cohesion)} of the imports touching these folders stay inside them${islands.length ? `, with ${plural(islands.length, 'folder')} wired to nothing at all` : ''}`) +
+          '. Recovered from the districts’ own edge counts rather than averaged, because a mean of ratios is not a ratio. ' +
+          this._summedFrom(districts, 'each of which states its own share', 'Cohesion')
       ));
     }
     // Which of the plinth's own districts are inside a folder-level cycle: a
@@ -1541,7 +2159,8 @@ export class Inspector {
       const item = fact(
         'Folder cycles',
         `${plural(inCycle.length, 'district')} in ${plural(components.size, 'cycle')}`,
-        'folders that import each other in a loop, counted once each. Nothing in a cycle can be understood, tested or released on its own, whatever its size'
+        'folders that import each other in a loop, counted once each. Nothing in a cycle can be understood, tested or released on its own, whatever its size. ' +
+          this._summedFrom(inCycle, 'each of which names the same cycle in its own Folder cycle row', 'Folder cycle')
       );
       const list = el('div', { className: 'insp-links' });
       for (const d of inCycle.slice(0, 8)) {
@@ -1552,15 +2171,23 @@ export class Inspector {
       item.append(list);
       items.push(item);
     }
-    const into = this._neighbourFolders(ids, deps.matrix || [], 'Depends on', 'folders outside this plinth that these districts import from (blue arcs)');
+    const into = this._neighbourFolders(ids, deps.matrix || [], 'Depends on', 'folders outside this plinth that these districts import from (blue arcs)', districts);
     if (into) items.push(into);
-    const outOf = this._neighbourFolders(ids, deps.matrix || [], 'Depended on by', 'folders outside this plinth that import from these districts (amber arcs)');
+    const outOf = this._neighbourFolders(ids, deps.matrix || [], 'Depended on by', 'folders outside this plinth that import from these districts (amber arcs)', districts);
     if (outOf) items.push(outOf);
-    const coupled = this._neighbourFolders(ids, deps.coupling || [], 'Changes with', 'folders outside this plinth that change in the same commits, with no import to explain it (teal arcs)');
+    const coupled = this._neighbourFolders(ids, deps.coupling || [], 'Changes with', 'folders outside this plinth that change in the same commits, with no import to explain it (teal arcs)', districts);
     if (coupled) items.push(coupled);
     const heavy = districts.filter((d) => d.ce + d.ca > 0).sort((a, b) => (b.ca + b.ce) - (a.ca + a.ce)).slice(0, 8);
     if (heavy.length) {
-      const item = fact('Most coupled', heavy.map((d) => this.source.districtLabel(d)).join(', '), 'the districts here with the most imports in or out, which is where a boundary change would cost the most');
+      // Each link carries the district's own Ca and Ce, which is the same pair
+      // its Structure section states, so this row ranks and points rather than
+      // publishes a second set of them.
+      const item = fact(
+        'Most coupled',
+        heavy.map((d) => this.source.districtLabel(d)).join(', '),
+        'the districts here with the most imports in or out, which is where a boundary change would cost the most; the Ca and Ce below are each folder’s own, as its Coupling row states them. ' +
+          this._summedFrom(heavy, 'each of which states its own coupling', 'Coupling')
+      );
       const list = el('div', { className: 'insp-links' });
       for (const d of heavy) {
         const link = el('button', { type: 'button', className: 'insp-link', textContent: `${this.source.districtLabel(d)} · Ca ${d.ca} Ce ${d.ce}`, title: 'inspect that folder' });

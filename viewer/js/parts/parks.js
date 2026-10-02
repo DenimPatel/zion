@@ -145,7 +145,8 @@ function lamp(THREE, x, z, ground) {
   ];
 }
 
-export function parkGeometry(THREE) {
+export function parkGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   // The lawn's top plane, and the level things are actually planted at -- a
   // hair below it, so no prop sits exactly on the surface and z-fights the
   // grass it stands in.
@@ -167,10 +168,57 @@ export function parkGeometry(THREE) {
     }), PAVILION);
   });
 
+  const lawn = paint(THREE, box(THREE, { w: 1, d: 1, y0: 0, y1: LAWN, part: PART_FIXED }), LAWN_GREEN);
+
+  // ---- The mid tier's park (Z-291).
+  //
+  // A park is mostly a flat green plate with planting on it, and its planting is
+  // the whole of it. So the mid form keeps the lawn, the cross of paving, the
+  // walled kerb, the knoll, four trees (two broad, two conical), the band's
+  // drum and conical cap and the fountain's basin -- and drops the benches, the
+  // three lamps, the shrubs, the hedge garden, the flower bed, the band's six
+  // posts and its finial, and the fountain's jet and spray.
+  //
+  // The trees are what make this a park rather than a green roof, so they are
+  // the reason the mid tier is worth having for this archetype at all: from the
+  // plan view a demoted park was a flat rectangle the same colour as every other
+  // plate on screen.
+  if (mid) {
+    return mergeColouredParts(THREE, [
+      lawn,
+      paint(THREE, box(THREE, { w: 0.42, d: 0.04, x: -0.29, z: -0.48, y0: LAND, y1: 0.2, part: PART_FIXED }), WALL),
+      paint(THREE, box(THREE, { w: 0.42, d: 0.04, x: 0.29, z: -0.48, y0: LAND, y1: 0.2, part: PART_FIXED }), WALL),
+      paint(THREE, box(THREE, { w: 0.42, d: 0.04, x: -0.29, z: 0.48, y0: LAND, y1: 0.2, part: PART_FIXED }), WALL),
+      paint(THREE, box(THREE, { w: 0.42, d: 0.04, x: 0.29, z: 0.48, y0: LAND, y1: 0.2, part: PART_FIXED }), WALL),
+      paint(THREE, box(THREE, { w: 0.08, d: 1, y0: LAND, y1: 0.155, part: PART_FIXED }), PAVING),
+      paint(THREE, box(THREE, { w: 1, d: 0.08, y0: LAND, y1: 0.155, part: PART_FIXED }), PAVING),
+      paint(THREE, box(THREE, { w: 0.2, d: 0.2, y0: LAND, y1: 0.16, part: PART_FIXED }), PLAZA),
+      paint(THREE, cylinder(THREE, {
+        rTop: 0.135, rBottom: 0.155, x: 0.285, z: -0.285, y0: LAND, y1: KNOLL, segments: 8,
+        part: PART_FIXED,
+      }), KNOLL_GREEN),
+      ...broadTree(THREE, 0.19, -0.19, ON_KNOLL),
+      ...broadTree(THREE, 0.38, -0.38, ON_KNOLL),
+      ...conicalTree(THREE, 0.38, -0.19, ON_KNOLL),
+      ...conicalTree(THREE, 0.19, -0.38, ON_KNOLL),
+      paint(THREE, cylinder(THREE, {
+        rTop: 0.155, rBottom: 0.165, x: 0.29, z: 0.29, y0: LAND, y1: 0.17, segments: 8,
+        part: PART_FIXED,
+      }), WALL),
+      paint(THREE, cylinder(THREE, {
+        rTop: 0.006, rBottom: 0.2, x: 0.29, z: 0.29, y0: 0.22, y1: 0.4, segments: 8, part: PART_FIXED,
+      }), PAVILION_ROOF),
+      paint(THREE, cylinder(THREE, {
+        rTop: 0.115, rBottom: 0.105, x: -0.24, z: -0.24, y0: LAND, y1: 0.175, segments: 8,
+        part: PART_FIXED,
+      }), WALL),
+    ]);
+  }
+
   return mergeColouredParts(THREE, [
     // The lawn. A flat plate rather than a dome, because the paved cross has to
     // lie on it and a dome would leave the paths hovering at their edges.
-    paint(THREE, box(THREE, { w: 1, d: 1, y0: 0, y1: LAWN, part: PART_FIXED }), LAWN_GREEN),
+    lawn,
 
     // A kerb with a gate on each axis: the wall says "this ground is kept", and
     // the gates say "walk in" -- a park nobody can enter is just a lawn.

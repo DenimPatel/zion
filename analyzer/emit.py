@@ -16,14 +16,17 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from dataclasses import dataclass, field
 
+from . import architecture as architecture_mod
 from . import clones as clones_mod
+from . import history
 from . import parse as parse_pkg
 from .health import _is_code as is_code_file
 from .health import review as health_review
 from .layout import ROAD_NAMES, ROOT_DISTRICT, CityLayout, DistrictLayout, build_layout
-from .metrics import FileMetrics, RepoAnalysis
+from .metrics import FileMetrics, RepoAnalysis, district_rollup
 
 FORMAT = "zion-city"
 VERSION = 1
@@ -84,10 +87,15 @@ LEGEND_SPEC = [
      "Clean is fresh; grimy has not been touched in two years or more."),
     ("author_tint", "Dominant author -> building tint and Mayor", "authors", "People",
      "The building takes the colour of the author who added most of its lines. The author with the most lines "
-     "in a district is its Mayor."),
+     "in a district is its Mayor. The list of authors in a report is cut at five, and the last line of it is "
+     "the share of those five's own shares -- the remainder belongs to everyone who did not fit, so a bar of "
+     "five on a forty-author file never presents five people as the whole."),
     ("sole_tenant", "One author owns ≥ 90% of a file's lines -> a corner flag", "bool", "People",
-     "A corner flag means bus factor 1: a single author wrote at least 90% of the file across 3+ commits. The "
-     "flag turns red when that author has not committed anywhere in six months."),
+     "A yellow corner flag means bus factor 1: a single author wrote at least 90% of the file "
+     "across 3+ commits, and nothing else about that author is being claimed. The red flag on "
+     "the same corner is a different signal -- `knowledge`, the owner has not committed "
+     "anywhere in six months -- and it replaces this one rather than recolouring it, so a "
+     "building whose owner has left carries no yellow at all."),
     ("town_hall", "README in folder -> Town Hall", "bool", "Civic",
      "A folder with its own README gets a Town Hall. A neighbourhood without one has no public notice board."),
     ("parks", "Test files -> parks", "bool", "Civic",
@@ -107,11 +115,14 @@ LEGEND_SPEC = [
      "building and the files it changes with are ringed in teal on the ground; the pairs are also listed in its "
      "report, with pairs that cross district lines called out as hidden coupling."),
     ("hotspots", "Change frequency x size -> hazard barriers", "rank", "Health",
-     "Striped barriers ring a hotspot: a file in the top 5% by commit frequency times size. Large and "
-     "constantly changing is where refactoring pays back first."),
+     "Striped barriers ring a hotspot: a file near the top of the repository by commit frequency times size. "
+     "The cut is a share of this repository's code files, with a floor of one, so on a small repository the "
+     "share is coarse and the list can be longer than it. Large and constantly changing is where refactoring "
+     "pays back first."),
     ("oversized", "Top 5% by lines and 400+ lines -> steel buttresses", "loc", "Health",
-     "Buttresses brace a building too heavy for its frame: in the top 5% of the repository by logical lines "
-     "and at least 400 of them. Its report names the longest definition, the first thing to split out."),
+     "Buttresses brace a building too heavy for its frame: near the top of the repository by logical lines "
+     "and at least 400 of them. The cut is a share of this repository's code files, with a floor of one. Its "
+     "report names the longest definition, the first thing to split out."),
     ("orphans", "No importers + untouched 6 months -> boarded up", "bool", "Health",
      "Boarded windows and a vacancy sign: nothing in the repository imports this file, it is not an entry "
      "point, and it has not changed in six months. Import resolution is best-effort (Python, relative JS/TS), "
@@ -181,8 +192,12 @@ LEGEND_SPEC = [
     ("main_sequence", "Abstractness vs instability -> zone of pain / uselessness", "distance", "Structure",
      "A folder is placed on Robert C. Martin's main sequence: abstractness (the share of its classes that are "
      "ABCs, Protocols, interfaces or traits) plus instability should be about 1. Concrete code that everything "
-     "depends on sits in the zone of pain -- a listed building nobody may renovate; abstract code nothing uses "
-     "sits in the zone of uselessness -- an empty show home. Shown in the folder's inspector and City Hall."),
+"depends on sits in the zone of pain -- a listed building nobody may renovate; abstract code nothing uses "
+      "sits in the zone of uselessness -- an empty show home. Shown in the folder's inspector and City Hall. "
+      "Ca/Ce count design dependencies only — tests, vendored blobs and package re-exports are not "
+      "dependencies of the design. A folder whose only dependants are tests, documents or vendored code is "
+      "placed over every non-vendored importer instead, and a folder with no import in either direction has "
+      "no distance at all and is listed as unmeasured rather than healthy."),
     ("externals", "Third-party packages -> the harbour manifest", "packages", "Structure",
      "Imports that leave the repository are trade with the outside world. Each file's report lists the packages it "
      "leans on; City Hall's harbour lists every package by how many files import it, and flags one imported but not "
@@ -194,8 +209,10 @@ LEGEND_SPEC = [
      "front door, and it goes away together."),
     ("bugprone", "Commits that fix it -> smoke from the roof", "commits", "Health",
      "Smoke rises off the roof of a file whose commits keep saying they fix something (fix, bug, hotfix, "
-     "regression in the subject): the top 5% by fix commits, with at least two and a quarter of all its commits. "
-     "Churn says a file changes; smoke says it keeps catching fire."),
+     "regression in the subject): near the top by fix commits, with at least two and a quarter of all its "
+     "commits. The cut is a share of this repository's code files, with a floor of one, so a short list means "
+     "few files qualified rather than that the list was cut. Churn says a file changes; smoke says it keeps "
+     "catching fire."),
     ("debt", "TODO / FIXME / HACK in comments -> potholes", "markers", "Health",
      "Potholes in front of the building, one per few markers: debt the authors wrote down themselves as TODO, "
      "FIXME, HACK or XXX in a comment. Cheap to find, and the author already said what is wrong."),
@@ -205,8 +222,9 @@ LEGEND_SPEC = [
       "budgets are yours; the city enforces them."),
     ("defects", "High share of fix commits -> red warning lamp", "ratio", "Health",
      "A red warning lamp on the roof: an unusually large share of this file's commits read as fixes (\"fix\", "
-     "\"bug\", \"hotfix\", \"revert\", \"closes #12\"). Top decile of the repository, at least five commits and two "
-     "fixes. Bugs cluster; this is where the next one is most likely."),
+     "\"bug\", \"hotfix\", \"revert\", \"closes #12\"). The top decile of the repository's code files, at least "
+     "five commits and two fixes, so a short list means few qualified rather than that the list was cut. Bugs "
+     "cluster; this is where the next one is most likely."),
     ("reverts", "Share of commits that took the change back -> reverts", "ratio", "Health",
      "A heavy revert ratio looks like the fire record's other half because the share is measured "
      "over commits whose subject says the change was undone -- \"revert\", \"back out\" -- against "
@@ -218,9 +236,20 @@ LEGEND_SPEC = [
      "without the history to judge it turns the row off rather than reporting a ratio out of one "
      "commit."),
     ("hubs", "Top 10% of both importers and imports -> steel collar", "edges", "Structure",
-     "A steel collar rings a hub: a file in the top tenth of the repository both for how many files import it and "
-     "for how many it imports. A change there ripples up and down the import graph at once. Split it along its "
-     "callers."),
+     "A steel collar rings a hub: a file near the top of the repository both for how many files import it and "
+     "for how many it imports. The cut is over this repository's importable, non-test, non-vendored files, and "
+     "it needs eight of them before a tenth means anything; under that the collar is decided by an absolute cut "
+     "of three in and three out, and the report says which of the two answered. A change at a hub ripples up "
+     "and down the import graph at once. Split it along its callers."),
+    ("import_depth", "Colour: import depth and hubs", "hops", "Structure",
+     "A building is painted by how deep its own import chain goes: 0 is a foundation "
+     "nothing imports, and 5 is a module five imports from a way in. Depth is the "
+     "longest chain of resolved imports ending at this file, counted over the same "
+     "resolved graph as the utility lines (Python, relative JS/TS), so a repository "
+     "that resolves no imports reports every building as 0 rather than as deep, and "
+     "the lens is turned off instead. The steel collar in the same lens is a file in "
+     "the top tenth of the repository for both how many files import it and how many "
+     "it imports."),
     ("trend", "Last quarter's commits vs the quarter before -> trend lens", "commits", "Construction & time",
      "Rising, steady or cooling: the commits in the last three months against the three before. A hotspot that "
      "is rising is the refactor that gets more expensive every week. Filter tab: colour by trend, or is:rising."),
@@ -231,16 +260,23 @@ LEGEND_SPEC = [
      "so. Select a building to see its partners as dashed violet arcs."),
     ("clones", "Copied code -> twin links from the selected building", "pairs", "Structure",
      "Two files that share a long run of near-identical code, found by fingerprinting the normalised source "
-     "(renamed variables and reformatting still match). A fix made in one is easily missed in the other. "
-     "Select a building to see its twins linked in cyan."),
+     "(renamed variables and reformatting still match). A pair is twins at 50% of the smaller file's "
+     "fingerprints, at least two of them, or at twelve shared fingerprints outright. A fix made in one is "
+     "easily missed in the other. Select a building to see its twins linked in cyan."),
     ("abstractness", "Abstract share vs instability -> the main sequence", "ratio", "Structure",
      "For each folder, A is the share of its type definitions that are abstract (interfaces, ABCs, protocols) and "
      "D = |A + I - 1| its distance from the main sequence. Stable and concrete is the zone of pain: everything "
-     "leans on it and nothing in it bends. City Hall plots every folder; the Filter tab colours by it."),
+     "leans on it and nothing in it bends. City Hall plots every folder; the Filter tab colours by it. "
+     "Ca/Ce count design dependencies only — tests, vendored blobs and package re-exports are not "
+     "dependencies of the design. A folder whose only dependants are tests, documents or vendored code is "
+     "placed over every non-vendored importer instead, and a folder with no import in either direction has "
+     "no distance at all and is listed as unmeasured rather than healthy."),
     ("teams", "Recent authors per folder -> coordination cost", "authors", "People",
-     "How many people worked in a folder in the last three months, how much of its work also had to touch "
-     "another folder in the same commit, and whether anyone leads it. Many recent authors and nobody above 40% "
-     "is \"many cooks\". Shown in the folder's inspector."),
+     "How many people worked in a folder in the last three 30-day buckets, how much of its work also had to "
+     "touch another folder in the same commit, and whether anyone leads it. Many cooks means strictly more "
+     "than five people with a commit inside the last three 30-day buckets from the repository's newest commit, "
+     "and nobody above 40% of the folder's recency-weighted lines — a share of lines, not of people, measured "
+     "inside the same window. Shown in the folder's inspector."),
     ("grades", "Weighted share of flagged code -> folder grade A-F", "grade", "Health",
      "Every folder, region and the city itself gets a letter: 100 minus the share of its code that carries a "
      "health signal, weighted by how serious the signal is (a hotspot or defect-prone file counts fully, hidden "
@@ -276,6 +312,7 @@ class StringTable:
     def __init__(self) -> None:
         self._strings: list[str] = []
         self._index: dict[str, int] = {}
+        self._bytes: bytes | None = None
 
     def add(self, value: str | None) -> int:
         if value is None:
@@ -286,12 +323,26 @@ class StringTable:
         position = len(self._strings)
         self._index[value] = position
         self._strings.append(value)
+        self._bytes = None
         return position
 
     def __len__(self) -> int:
         return len(self._strings)
 
+    def byte_size(self) -> int:
+        """Size of the encoded table.
+
+        The manifest reports this number (`stringTable.bytes`), so the function
+        that builds the manifest has to be able to state it without the caller
+        handing it in. Re-encoding the table a second time per build just to
+        learn its length is a whole extra pass over every name in the
+        repository, so `to_bytes` memoises and this reads the cache.
+        """
+        return len(self.to_bytes())
+
     def to_bytes(self) -> bytes:
+        if self._bytes is not None:
+            return self._bytes
         out = bytearray()
         out += STRING_MAGIC
         out += len(self._strings).to_bytes(4, "little")
@@ -299,7 +350,8 @@ class StringTable:
             raw = value.encode("utf-8")
             out += len(raw).to_bytes(4, "little")
             out += raw
-        return bytes(out)
+        self._bytes = bytes(out)
+        return self._bytes
 
 
 @dataclass
@@ -325,6 +377,7 @@ class EmitResult:
     source_bytes: int = 0
     single_file_path: str | None = None
     single_file_note: str = ""
+    stages: dict = field(default_factory=dict)
 
 
 def _write(path: str, data: bytes) -> int:
@@ -354,14 +407,49 @@ def _camera(bounds_w: float, bounds_h: float, max_height: float) -> dict:
     }
 
 
+def _district_ids(analysis: RepoAnalysis, layout: CityLayout) -> dict[str, int]:
+    """District key -> district id, total over every file in the analysis.
+
+    The single id authority, and deliberately a hard edge rather than a
+    default.  It used to be read with `district_order.get(key, 0)` in three
+    places, which made an unknown key answer `0` -- the *first* district's id.
+    Two keys the layout never laid out therefore both claimed district 0, both
+    wrote `d/0000.json`, and the second silently overwrote the first: a whole
+    district deleted from the city with no error, no `caps` row to say a list
+    had been cut, and an `index.json` claiming 0 for buildings that were in
+    `d/0001.json`.  One unknown key was already enough to overwrite a real
+    district.
+
+    `layout.build_layout` assigns `record.district` from the very `grouped`
+    keys it then lays out, so on the real pipeline this is total by
+    construction.  A miss is therefore the analyzer and the layout disagreeing
+    about what a district is, which is a contract break, and it raises naming
+    the offending folder rather than inventing an id for it.
+    """
+    ids = {d.key: i for i, d in enumerate(layout.districts)}
+    keys = {record.district for record in analysis.files}
+    unlaid = sorted(keys - set(ids))
+    if unlaid:
+        raise KeyError(
+            "no district in the layout holds "
+            + ", ".join(repr(key) for key in unlaid)
+            + f" -- {len(unlaid)} of this city's {len(keys)} district keys have no id. "
+            "layout.build_layout assigns record.district from the keys it lays out, so a "
+            "file in one of these folders is not in a district the layout knows about. "
+            "Answering 0 for it is what used to write two districts into the same "
+            "d/0000.json and lose one of them with no error, so this raises instead."
+        )
+    return ids
+
+
 def _building_order(analysis: RepoAnalysis, layout: CityLayout) -> dict[str, int]:
     """Building id for every path: districts in layout order, files by path."""
-    district_order = {d.key: i for i, d in enumerate(layout.districts)}
+    district_order = _district_ids(analysis, layout)
     by_district: dict[str, list[str]] = {}
     for record in analysis.files:
         by_district.setdefault(record.district, []).append(record.rel)
     order: dict[str, int] = {}
-    for key in sorted(by_district, key=lambda k: district_order.get(k, 0)):
+    for key in sorted(by_district, key=district_order.__getitem__):
         for rel in sorted(by_district[key]):
             order[rel] = len(order)
     return order
@@ -611,18 +699,55 @@ def _district_sccs(arch) -> tuple[list[list[str]], dict[str, int]]:
     return named, {key: i for i, component in enumerate(named) for key in component}
 
 
+def _folder_rollup(analysis, key: str, members: list[FileMetrics]) -> dict[str, float]:
+    """A folder's two roll-ups, as the analyzer measured them.
+
+    `metrics.folder_rollup` is keyed by every ancestor of a file's directory
+    (owners.folder_keys), and a district key is exactly such an ancestor
+    (layout.district_key), so this is a lookup and not a second measurement.
+
+    Read through `_required`, not `getattr(analysis, "folder_rollup", {})`. An
+    absent `RepoAnalysis.folder_rollup` is the analyzer and the emitter
+    disagreeing about what an analysis is; defaulting it would put a
+    `revertRatio: 0.0` on every district in the city for a folder nobody
+    measured, which is the same defect this wave exists to remove -- and it is
+    worse here than for a cap, because 0.0 is a *plausible* ratio: a reader
+    would take it as "nothing here was reverted".
+
+    A district the analyzer bucketed no file under has no row at all. That is
+    not a missing measurement to default: `district_rollup` is the analyzer's
+    own emit-side entry point over the members this call was handed, and over
+    an empty member list it answers 0.0 by its documented rule.
+    """
+    rollups = _required(analysis, "folder_rollup", "metrics.folder_rollup", "emit._folder_rollup")
+    row = rollups.get(key)
+    if row is None:
+        row = district_rollup(members)
+    missing = {"revertRatio", "ownershipGini"} - set(row)
+    if missing:
+        raise ValueError(
+            f"analysis.folder_rollup[{key!r}] has no {sorted(missing)}: metrics.folder_rollup "
+            "fills every row from district_rollup, which always returns both. A partial row "
+            "is a broken contract between metrics.py and this emitter, and defaulting it "
+            "would put a number on the district that nobody measured."
+        )
+    return {"revertRatio": row["revertRatio"], "ownershipGini": row["ownershipGini"]}
+
+
 def _district_extras(
     key: str,
     members: list[FileMetrics],
     arch,
     strings: StringTable,
     flags,
+    analysis: RepoAnalysis | None = None,
     internal: dict[str, int] | None = None,
     scc: dict[str, int] | None = None,
 ) -> dict:
     deps = arch.districts.get(key) if arch is not None else None
     commits, active = _district_trend(members)
     code = [f for f in members if f.is_tested or f.is_untested]
+    rollup = _folder_rollup(analysis, key, members)
     # Cohesion: the share of this folder's whole import traffic that never
     # crosses its own boundary. -1, not 0.0, when it has no traffic at all --
     # an unwired folder is not a district of strangers, it is an island.
@@ -663,6 +788,9 @@ def _district_extras(
         "bugprone": sum(1 for f in members if f.is_bugprone),
         "fixCommits": sum(f.fix_commits for f in members if is_code_file(f)),
         "debt": sum(f.debt_markers for f in members if is_code_file(f)),
+        # The two folder roll-ups, spelled as the per-file record spells them so
+        # the two levels of the city read as one measurement at two scales.
+        **rollup,
         "codeViolations": sum(1 for f in members if f.code_violations),
         "packages": [[strings.add(name), n] for name, n in _district_packages(members)],
         # The deeper signals, per folder.
@@ -687,15 +815,34 @@ def _district_packages(members: list[FileMetrics], limit: int = 8) -> list[tuple
 
 
 def _externals(analysis: RepoAnalysis, strings: StringTable) -> dict | None:
-    """City Hall's harbour: third-party packages, and what the manifests miss."""
+    """City Hall's harbour: third-party packages, and what the manifests miss.
+
+    `packagesTruncated` is what the analyzer's own `MAX_PACKAGES` cap cut off the
+    crate list, read from `analysis.externals` (deps.py) rather than recomputed
+    here: `total` minus the length of the table would be the same arithmetic,
+    but it would be *this file* claiming to know a limit that belongs to another
+    module, and a cap that moved would then be disclosed under a number the
+    disclosure was never derived from.
+
+    Read with `getattr`-style `.get`, not `_required`, and that is deliberate.
+    `_required` guards a field on `RepoAnalysis` the analyzer declares on every
+    analysis; this is a key inside a plain dict, so a missing one is a builder
+    that has not published it yet rather than a broken dataclass contract, and
+    the honest response is `null` -- "this build does not report the cut" --
+    not `0`, which would claim the table is the whole population. The key is
+    always present in the manifest either way: a consumer must be able to ask
+    the question without first checking which schema it is looking at.
+    """
     ext = analysis.externals
     if not ext or not analysis.flags.externals:
         return None
+    cut = ext.get("packagesTruncated")
     return {
         "packages": [
             [strings.add(p["name"]), p["ecosystem"], p["files"], p["folders"], p["declared"]] for p in ext["packages"]
         ],
         "total": ext["total"],
+        "packagesTruncated": cut if isinstance(cut, int) else None,
         "undeclared": [strings.add(n) for n in ext["undeclared"]],
         "unused": [strings.add(n) for n in ext["unused"]],
         "manifests": [strings.add(m) for m in ext["manifests"]],
@@ -781,8 +928,90 @@ def _dependencies(
 # and it must say which items the cap keeps -- a cap applied after a sort is a
 # biased sample, and saying only the number would hide the bias.
 #
+# ## The surface a reader has, and the one the HUD has to draw
+#
+# `manifest.caps` is the whole contract, and it is complete as it stands: the key
+# is always present (an empty list is the positive claim that nothing was cut),
+# every row carries exactly the five fields above, and the rows arrive in
+# `CAP_ORDER` so the list is stable between builds. Nothing else is needed to
+# render it, and in particular no analyzer knowledge: a consumer can draw
+# "2,000 of 40,000 -- <label>" with `kept`, `dropped` and `label`, and the whole
+# sentence with `note`.
+#
+# The HUD half lives in `viewer/`, which this emitter does not own, so it is
+# stated here instead of done here: the row group belongs in the existing
+# `#blind-card` (`viewer/index.html`, rendered by `viewer/js/main.js::
+# renderBlindCard`), the *field* is `manifest.caps` off the already-loaded
+# manifest (`state.source.manifest.caps`), and `dropped === null` is the one
+# value a renderer must not print as a number -- it means the analyzer records the
+# cap but not the size of the tail, and that row's own `note` says so.
+#
 # Nothing here changes a cap, a sort order, or a single emitted byte.
-CAP_ORDER = ("bridges", "imports", "removed", "pairs", "oversized")
+#
+# `CAP_ORDER` is a *closed* set: it is the vocabulary of `manifest.caps` ids, and
+# a row outside it has no place in the list. It used to be enforced by nothing
+# but the fact that `sorted(rows, key=lambda row: order[row["id"]])` raised a bare
+# `KeyError` on the first unrecognised id -- a build crash naming a dictionary,
+# with no indication of which cap had the typo or what the set was. Both entry
+# points into a row are now guarded by `_require_cap_id`, which names the id,
+# names the set, and says what to do about it.
+# The closed vocabulary of `manifest.caps` ids, in the order the HUD draws them.
+# Each id is the module-level constant that does the cutting, in `snake_case`
+# with the `MAX_` prefix dropped, so an id and its cap are the same word.
+#
+# `oversized` here means SOURCES TOO LARGE TO FINGERPRINT, and it collides with
+# `report.py::CAPS["oversized"]`, which is a report LIST LIMIT. Two surfaces,
+# two vocabularies, one word. Renaming either side is a contract change and is
+# left alone deliberately; the note on the row says which one this is.
+CAP_ORDER = (
+    "bridges", "imports", "removed", "pairs", "oversized",
+    "coupling", "district_coupling", "hidden_pairs", "hidden_per_file",
+    "partners", "packages",
+)
+
+
+def _cap_order_index() -> dict[str, int]:
+    """`CAP_ORDER` as an id -> position map, with the tuple itself checked.
+
+    A duplicate here would silently merge two caps into one position and make the
+    list order depend on the sort's stability, so it is a loud error rather than
+    a sort that quietly does the wrong thing.
+    """
+    order: dict[str, int] = {}
+    for position, cap_id in enumerate(CAP_ORDER):
+        if cap_id in order:
+            raise ValueError(
+                f"CAP_ORDER lists {cap_id!r} twice (positions {order[cap_id]} and "
+                f"{position}). Every cap needs its own place in `manifest.caps`; two rows "
+                f"sharing one id would be indistinguishable to a consumer. The set is "
+                f"{list(CAP_ORDER)}."
+            )
+        order[cap_id] = position
+    return order
+
+
+def _require_cap_id(cap_id: str, producer: str) -> int:
+    """Where `cap_id` sits in `CAP_ORDER`, or a `ValueError` that names it.
+
+    Not a `KeyError`: the failure is not a missing dictionary key but a cap id
+    the emitter's own closed vocabulary does not contain, and the reader of a
+    `KeyError` learns neither which cap was wrong nor the set it had to be in.
+    The message carries all three -- the id, the set, and the fix -- because a
+    build that stops with "bridges" in the traceback and no list is a build
+    somebody has to go and read the source to continue.
+    """
+    order = _cap_order_index()
+    if cap_id not in order:
+        raise ValueError(
+            f"{producer} produced a manifest.caps row with id {cap_id!r}, which is not "
+            f"one of CAP_ORDER {list(CAP_ORDER)}. Every cap the emitter discloses has to be "
+            f"named in CAP_ORDER, because that tuple is what orders the list a consumer "
+            f"reads: an unlisted id has no position, so the row could only be dropped or "
+            f"sorted into the wrong place -- and dropping it would hide a truncation the "
+            f"city has already applied. Add {cap_id!r} to CAP_ORDER in analyzer/emit.py, or "
+            f"correct the spelling at the call site."
+        )
+    return order[cap_id]
 
 
 def _required(analysis, name: str, producer: str, reader: str):
@@ -809,7 +1038,12 @@ def _cap(cap_id: str, label: str, kept, dropped, note: str) -> dict:
     `dropped` is `None` only where the analyzer records the cap but not the size
     of the tail it cut; the note then says so rather than the number being
     invented here.
+
+    The id is checked against `CAP_ORDER` here, at the point the row is built,
+    so a typo in a call site is reported against the cap that has it rather than
+    as a bare `KeyError` from the sort ten lines later in `_caps`.
     """
+    _require_cap_id(cap_id, "emit._cap")
     return {"id": cap_id, "label": label, "kept": kept, "dropped": dropped, "note": note}
 
 
@@ -834,6 +1068,28 @@ def _caps(analysis: RepoAnalysis, measured: list[dict] | None = None) -> list[di
                 "removed.",
             ))
 
+    # The folder-coupling cap is the one that bites on an ordinary repository:
+    # every pair of folders that ever changed together is ranked, and the list
+    # is cut. The analyzer records the whole ranked population, so `dropped` is
+    # a measured number here and not an estimate.
+    # A soft read, not `_required`, and the difference is the point: these two
+    # numbers are produced by `architecture.finalize_architecture`, which runs
+    # inside `build_layout`. An analysis that never reached that stage has no
+    # folder coupling to cap, so it gets no row -- "nothing was cut" -- whereas
+    # `_required` would raise and take the whole build down over a stage that
+    # legitimately did not run. A stage that ran and cut says so with numbers; a
+    # stage that did not run says nothing.
+    qualifying = getattr(analysis, "district_coupling_qualifying", 0)
+    dropped = getattr(analysis, "district_coupling_dropped", 0)
+    if dropped:
+        rows.append(_cap(
+            "district_coupling", "Folder pairs that changed together", qualifying - dropped, dropped,
+            f"Ranked by how often a pair of folders changed in the same commits, cut to the "
+            f"strongest {architecture_mod.MAX_DISTRICT_COUPLING:,}. {qualifying:,} qualified and "
+            f"{dropped:,} are not listed, so a folder pair absent from this list is one that "
+            f"never changed together often enough to be ranked -- not a pair that did.",
+        ))
+
     if analysis.flags.clones:
         kept = len(analysis.clones)
         dropped = _required(analysis, "clone_pairs_truncated", "clones.finalize_clones", "emit._caps")
@@ -856,7 +1112,24 @@ def _caps(analysis: RepoAnalysis, measured: list[dict] | None = None) -> list[di
                 "may be more, not that there are exactly this many.",
             ))
 
-    order = {cap_id: i for i, cap_id in enumerate(CAP_ORDER)}
+    # The sort is where an unlisted id used to die, as a bare `KeyError` out of
+    # the `order` dict with nothing in the message. Every row is validated here
+    # first, so the disclosure is total whichever way a row was built -- by
+    # `_cap` above, by the two measured rows `emit_city` hands in, or by a future
+    # producer -- and a repeated id is refused rather than merged by the sort's
+    # stability.
+    order = _cap_order_index()
+    seen: set[str] = set()
+    for row in rows:
+        _require_cap_id(row["id"], "emit._caps")
+        if row["id"] in seen:
+            raise ValueError(
+                f"manifest.caps reports {row['id']!r} twice. One cap, one row: a consumer "
+                f"that renders each row as a disclosure would show the same truncation twice "
+                f"and, if the two rows disagreed on kept/dropped, show it as two different "
+                f"truncations."
+            )
+        seen.add(row["id"])
     return sorted(rows, key=lambda row: order[row["id"]])
 
 
@@ -914,7 +1187,7 @@ ENABLE_MAP_FLAGS: dict[str, tuple[str, ...]] = {
     "hotspots": ("hotspots",),
     "knowledge": ("knowledge",),
     "imports": ("orphans", "cycles", "imports", "instability", "impact", "cohesion",
-                "main_sequence", "plan_flows"),
+                "main_sequence", "plan_flows", "import_depth"),
     "layering": ("violations",),
     "codeowners": ("codeowners",),
     "tests": ("untested", "zombie"),
@@ -997,6 +1270,7 @@ def _enable_map(analysis: RepoAnalysis, arch) -> dict[str, bool]:
         "zombie": flags.age and flags.imports and flags.tests,
         "cohesion": flags.imports,
         "hubs": flags.hubs,
+        "import_depth": flags.imports,
         "trend": flags.trend,
         "hidden_coupling": flags.hidden_coupling,
         "clones": flags.clones,
@@ -1111,51 +1385,219 @@ def _risk_reasons(record: FileMetrics) -> list[str]:
     return reasons
 
 
-# metrics.RepoFlags.notes carries why the degeneration rules fired, but as free
-# sentences rather than keyed per flag. This is the substring each note has to
-# mention for it to explain that legend entry; an entry with no matching note
-# says only that it is off, which is the honest answer when the analyzer had
-# nothing to add.
-BLIND_REASON_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "author_tint": ("single author",),
-    "sole_tenant": ("single author",),
-    "experts": ("single author",),
-    "weathering": ("active commit dates",),
-    "churn": ("churn history",),
-    "heat": ("churn history",),
-    "new_construction": ("birth date",),
-    "timeline": ("birth date",),
-    "skybridges": ("coupling disabled", "no git history"),
-    "district_coupling": ("coupling disabled", "no git history"),
-    "downtown": ("downtown disabled",),
-    "orphans": ("imports resolved", "no git history"),
-    "cycles": ("imports resolved",),
-    "imports": ("imports resolved",),
-    "instability": ("imports resolved",),
-    "impact": ("imports resolved",),
-    "cohesion": ("imports resolved",),
-    "main_sequence": ("imports resolved",),
-    "plan_flows": ("imports resolved",),
-    "violations": ("layering", "imports resolved"),
-    "hotspots": ("hotspot",),
+# --------------------------------------------------------------------------
+# `manifest.orientation.blind`: which rows are off, and whose fault it is
+# --------------------------------------------------------------------------
+#
+# `metrics.RepoFlags.notes` carries why the degeneration rules fired, but as free
+# sentences rather than keyed per flag. This used to be resolved by sweeping
+# those sentences for a substring, per legend row, first match wins -- and that
+# has two failure modes, one of them a plain false positive:
+#
+#   * A substring is not a word. The `hubs` row's anchor was the bare string
+#     `"hub"`, which matches inside any word containing those three letters, so
+#     the row could be handed a note about something else entirely. The anchors
+#     are now matched with `\\b` boundaries, so an anchor is a word or a phrase
+#     and never the start of a neighbouring one.
+#
+#   * The same note could be offered as the reason for many different rows. The
+#     sweep was per-row and independent, so on the note "No imports resolved -
+#     orphan, import-cycle and import-depth checks disabled." *nine* rows -- orphans, cycles,
+#     imports, instability, impact, cohesion, main_sequence, plan_flows and
+#     violations -- each claimed it as their own, and on "No test files found -
+#     test coverage links disabled." both `untested` and `zombie` did. One cause
+#     repeated nine times reads as nine findings.
+#
+# So the reason is a keyed lookup, resolved once: `BLIND_NOTE_ANCHORS` says which
+# note each `RepoFlags` field produced, `_blind_reasons` turns the note list into
+# `{flag: reason}` with every note owned by at most one flag, and
+# `BLIND_REASON_FLAGS` says which flag governs which legend row. A row can
+# therefore only ever be given the note its OWN gating flag produced, and no two
+# rows are given the same note.
+#
+# The anchors are whole-word *phrases*, which makes them a contract with the
+# prose in metrics.py / health.py / testmap.py / deps.py / owners.py. Rewording a
+# note loses that row's reason -- it then reads as a bare id, the honest answer
+# when the analyzer had nothing to add -- rather than gaining a wrong one. That
+# is the right direction for a failure: this table can lose a reason, never
+# invent one.
+#
+# If `RepoFlags` ever grows a `reasons` mapping (the keyed form this wants in the
+# end), `_blind_reasons` reads it and these anchors stop mattering.
+BLIND_NOTE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "authorship": ("single author", "no git history available"),
+    "recency": ("fewer than three active commit dates", "weathering is uniform"),
+    "churn": ("cranes disabled",),
+    "coupling": ("co-change coupling disabled",),
+    "age": ("birth date",),
+    "centrality": ("downtown disabled",),
+    "hotspots": ("churn history for hotspots",),
     "knowledge": ("knowledge-risk",),
-    "untested": ("test",),
-    "zombie": ("test", "imports resolved", "birth date"),
-    "bugprone": ("fix history",),
-    "defects": ("fix history",),
-    "reverts": ("fix history",),
-    "debt": ("debt markers", "debt potholes"),
-    "codes": ("building codes",),
-    "codeowners": ("ownership drift",),
-    "externals": ("harbour",),
-    "complexity": ("cross-bracing",),
-    "hubs": ("hub",),
-    "trend": ("trend lens",),
-    "hidden_coupling": ("hidden",),
-    "clones": ("clone",),
-    "abstractness": ("abstract",),
-    "teams": ("coordination",),
+    "imports": ("no imports resolved",),
+    "debt": ("debt potholes disabled",),
+    "defects": ("fix history to judge",),
+    "trend": ("trend lens off",),
+    "tests": ("no test files found", "no test could be linked"),
+    "codeowners": ("ownership drift disabled",),
+    "externals": ("harbour is empty",),
+    "codes": ("no building codes declared",),
+    "hubs": ("hub collars disabled",),
+    "clones": ("no twin pairs",),
+    # Present, and deliberately empty: these flags have no note producer, so the
+    # rows below them read as bare ids. Declared rather than omitted, so a flag
+    # that acquires a note has somewhere to say so.
+    "complexity": (),
+    "layering": (),
+    "delta": (),
+    "abstractness": (),
+    "hidden_coupling": (),
+    "teams": (),
 }
+
+# Legend id -> the `RepoFlags` fields that can explain it, in priority order.
+# Every non-always-on legend row appears here: a row missing from this table has
+# no gating flag to look up, and `tests/test_emit.py::EnableMapTests` plus
+# `ManifestExtensionTests` check that it cannot quietly get that way.
+#
+# `zombie` is the one row with no flag at all, on purpose: it is gated on a
+# conjunction of three (`flags.age and flags.imports and flags.tests`), so there
+# is no single reason to attribute -- whichever one of the three fired is already
+# on the row that flag governs, and repeating it here would be the third copy of
+# a note two rows further up the card.
+BLIND_REASON_FLAGS: dict[str, tuple[str, ...]] = {
+    "new_construction": ("age",),
+    "timeline": ("age",),
+    "churn": ("churn",),
+    "heat": ("churn",),
+    "weathering": ("recency",),
+    "author_tint": ("authorship",),
+    "sole_tenant": ("authorship",),
+    "experts": ("authorship",),
+    "downtown": ("centrality",),
+    "skybridges": ("coupling",),
+    "district_coupling": ("coupling",),
+    "hotspots": ("hotspots",),
+    "orphans": ("imports",),
+    "cycles": ("imports",),
+    "imports": ("imports",),
+    # The depth lens reads the same flag, so it can name no note of its own: a
+    # note belongs to exactly one flag, and this one is already owned. Two rows
+    # sharing a flag is fine -- `_blind_reasons` is keyed by flag, so they
+    # resolve to the same sentence without the note being owned twice -- and the
+    # sentence itself names every consumer, including this row, so neither shows
+    # a reason that describes only the other.
+    "import_depth": ("imports",),
+    "instability": ("imports",),
+    "impact": ("imports",),
+    "cohesion": ("imports",),
+    "main_sequence": ("imports",),
+    "plan_flows": ("imports",),
+    "violations": ("layering", "imports"),
+    "knowledge": ("knowledge",),
+    "untested": ("tests",),
+    "zombie": (),
+    "complexity": ("complexity",),
+    "bugprone": ("defects",),
+    "defects": ("defects",),
+    "reverts": ("defects",),
+    "debt": ("debt",),
+    "codes": ("codes",),
+    "codeowners": ("codeowners",),
+    "externals": ("externals",),
+    "hubs": ("hubs",),
+    "trend": ("trend",),
+    "hidden_coupling": ("hidden_coupling",),
+    "clones": ("clones",),
+    "abstractness": ("abstractness",),
+    "teams": ("teams",),
+    "delta": ("delta",),
+}
+
+# Anchor -> compiled whole-word matcher. Built once, lazily, so importing this
+# module does not pay for twenty regexes nobody builds a city with.
+_ANCHOR_PATTERNS: dict[str, "re.Pattern[str]"] = {}
+
+
+def _anchor_matches(note_lowered: str, anchor: str) -> bool:
+    """Whole-word `anchor` in `note_lowered` -- a phrase, never a fragment.
+
+    `\\b` on both ends is the whole point: `"hub"` must not match inside
+    `"harbour"`, and `"test"` must not match inside `"latest"`. A bare `in`
+    check does both, which is how a row ends up explaining itself with a
+    neighbour's sentence.
+
+    Case is normalised here rather than trusted from the caller, so the function
+    is total: a note reaches it exactly as the analyzer wrote it.
+    """
+    import re
+
+    key = anchor.lower()
+    pattern = _ANCHOR_PATTERNS.get(key)
+    if pattern is None:
+        pattern = re.compile(r"\b" + re.escape(key) + r"\b")
+        _ANCHOR_PATTERNS[key] = pattern
+    return pattern.search(note_lowered.lower()) is not None
+
+
+def _blind_reasons(flags) -> dict[str, str]:
+    """`RepoFlags` field name -> the one note that explains why it is off.
+
+    Total over the flags that have a note, injective over the notes: a note is
+    owned by at most one flag, so the same sentence can never become the reason
+    on two rows. Ownership goes to the first flag in `BLIND_NOTE_ANCHORS` whose
+    anchors match, which makes the answer a function of the note list alone
+    rather than of the order the rows happen to be laid out in.
+
+    `RepoFlags.reasons`, if the analyzer ever grows it, is authoritative and this
+    sweep is not consulted at all.
+    """
+    declared = getattr(flags, "reasons", None)
+    if isinstance(declared, dict):
+        reasons: dict[str, str] = {}
+        for flag, note in declared.items():
+            if isinstance(note, str) and note.strip():
+                reasons[flag] = note
+        return reasons
+
+    notes = [note for note in getattr(flags, "notes", ()) if isinstance(note, str)]
+    lowered = [note.lower() for note in notes]
+    reasons = {}
+    claimed: set[int] = set()
+    for flag, anchors in BLIND_NOTE_ANCHORS.items():
+        for anchor in anchors:
+            for position, note_lowered in enumerate(lowered):
+                if position not in claimed and _anchor_matches(note_lowered, anchor):
+                    reasons[flag] = notes[position]
+                    claimed.add(position)
+                    break
+            if flag in reasons:
+                break
+    return reasons
+
+
+def _blind_notes(enable_map: dict[str, bool], reasons: dict[str, str]) -> list[str]:
+    """One `"<legend id>: <reason>"` string per legend row this repo cannot support.
+
+    In LEGEND_SPEC order, and a note goes to at most one row: the first row whose
+    own flag owns it. A row whose flag's note has already been stated further up
+    the card reads as a bare id, which is the honest answer for a row that is off
+    for a cause the card has already named.
+    """
+    rows = []
+    spent: set[str] = set()
+    for entry_id, _label, _unit, _group, _description in LEGEND_SPEC:
+        if enable_map.get(entry_id, True):
+            continue
+        note = ""
+        for flag in BLIND_REASON_FLAGS.get(entry_id, ()):
+            reason = reasons.get(flag)
+            if reason and reason not in spent:
+                note = reason
+                spent.add(reason)
+                break
+        rows.append(f"{entry_id}: {note}" if note else entry_id)
+    return rows
+
 
 ORIENTATION_ENTRY_POINTS = 40
 ORIENTATION_RISKS = 8
@@ -1193,16 +1635,7 @@ def _orientation(analysis: RepoAnalysis, layout: CityLayout, strings: StringTabl
     ][:ORIENTATION_RISKS]
 
     enable_map = _enable_map(analysis, analysis.architecture)
-    blind = []
-    for entry_id, label, unit, group, description in LEGEND_SPEC:
-        if enable_map.get(entry_id, True):
-            continue
-        note = ""
-        for keyword in BLIND_REASON_KEYWORDS.get(entry_id, ()):  # the first match wins
-            note = next((n for n in flags.notes if keyword in n.lower()), "")
-            if note:
-                break
-        blind.append(strings.add(f"{entry_id}: {note}" if note else entry_id))
+    blind = [strings.add(line) for line in _blind_notes(enable_map, _blind_reasons(flags))]
 
     heaviest = sorted(
         (f for f in analysis.files if f.rel in order), key=lambda f: (-f.logical_loc, f.rel)
@@ -1215,7 +1648,59 @@ def _orientation(analysis: RepoAnalysis, layout: CityLayout, strings: StringTabl
         "docCoverage": round(analysis.documented_files / max(1, len(analysis.files)), 4),
         "heaviest": [building_id(f) for f in heaviest],
         "blind": blind,
+        # Paths a README names that are not in the tree. Both halves are
+        # interned: this is a manifest key, and `city.json` is plaintext in an
+        # encrypted city too, so a bare string here would leak a filename out of
+        # a locked city. `-1` for the document's own name when it is unreadable.
+        "docDrift": [
+            [strings.add(doc) if doc else -1, strings.add(path)]
+            for doc, path in _doc_drift(analysis)
+        ],
     }
+
+
+def _blob_rows(analysis: RepoAnalysis, strings: StringTable) -> list[dict]:
+    """The heaviest files by BYTES, which is the only ranking that can hold a
+    screenshot or a font.
+
+    `stats.largestFiles` is ranked by logical lines, so every asset in the
+    repository is invisible to it by construction -- and an asset is exactly the
+    thing that makes a repository large. The cap, if it bites, is the analyzer's
+    (`architecture.MAX_BLOBS`), not one invented here.
+    """
+    arch = analysis.architecture
+    blobs = getattr(arch, "blobs", None) if arch is not None else None
+    return [
+        {"path": strings.add(rel), "bytes": size, "share": share}
+        for rel, size, share in (blobs or ())
+    ]
+
+
+def _blob_share(analysis: RepoAnalysis) -> float | None:
+    """The share of all bytes held by files with no logical lines and no rows.
+
+    `None` when the architecture pass did not run, which is different from
+    `0.0`: a real measurement of nothing and no measurement at all.
+    """
+    arch = analysis.architecture
+    if arch is None:
+        return None
+    share = getattr(arch, "blob_share", None)
+    return None if share is None else round(float(share), 4)
+
+
+def _doc_drift(analysis: RepoAnalysis) -> list[tuple[str, str]]:
+    """The README paths that are not there, as ``(document, path)``.
+
+    `architecture` resolves every repository-relative path a README names
+    against the tree and keeps the ones that do not exist. It cannot intern
+    them: it has no string table, and a note naming a path would leak one out
+    of a locked city. So the finding lives on the data and is interned here,
+    where the table is.
+    """
+    arch = analysis.architecture
+    drift = getattr(arch, "doc_drift", None) if arch is not None else None
+    return [(doc, path) for doc, path in (drift or ())]
 
 
 # The waterfront runs along the south edge of the plan. The analyzer owns this
@@ -1402,7 +1887,7 @@ def build_manifest(
                 # average -- "this neighbourhood is under active development"
                 # relative to the district's own population.
                 "heat": round(sum(f.heat for f in members) / len(members), 4) if members and flags.churn else 0.0,
-                **_district_extras(district.key, members, arch, strings, flags, internal_edges, scc_of),
+                **_district_extras(district.key, members, arch, strings, flags, analysis, internal_edges, scc_of),
                 **_grade_fields(members, analysis),
                 "newFiles": sum(1 for f in members if f.is_new) if flags.age else 0,
                 "isCbd": (
@@ -1494,6 +1979,13 @@ def build_manifest(
         "languages": language_rows,
         "authors": author_rows,
         "largestFiles": largest_rows,
+        # `largestFiles` is ranked by logical lines, so it structurally cannot
+        # hold a screenshot, an icon or a font -- and a repository that is mostly
+        # assets has almost nothing to show there. This ranks by BYTES, which is
+        # the only ranking that can. `path` is interned for the same reason the
+        # rest of the manifest's paths are.
+        "blobs": _blob_rows(analysis, strings),
+        "blobShare": _blob_share(analysis),
         "folders": folder_rows,
         "notes": notes,
     }
@@ -1506,6 +1998,32 @@ def build_manifest(
             "walker": analysis.walk_source,
             "noiseExcluded": analysis.noise_excluded,
             "truncated": analysis.truncated,
+            # The rule, not just the fact that it bit. `truncated: true` above
+            # says a list was cut and nothing about which half survived, and the
+            # cut is alphabetical: `--max-buildings` keeps the first N by
+            # repository-relative path (analyzer/walk.py sorts every entry by
+            # `e.rel` and then takes `entries[:max_buildings]`). So a city built
+            # with `--max-buildings 200` can be missing a whole initial of the
+            # alphabet -- every file under `analyzer/`, say -- while still
+            # answering to its own name, and no reader of `meta.truncated` could
+            # tell. `cap` is the number the promise was made at, `kept` the number
+            # actually delivered, `dropped` is `None` because the walker discards
+            # the tail without counting it (the honest null, same convention as
+            # a `caps` row whose tail size the analyzer never recorded), and
+            # `rule` is the rule in words.
+            "truncation": {
+                "cap": buildings_total if analysis.truncated else None,
+                "kept": buildings_total,
+                "dropped": None,
+                "rule": (
+                    "The walk is capped at --max-buildings and the cap keeps the first N "
+                    "files by repository-relative path, compared as plain strings, so the "
+                    "files that survive are the alphabetically first ones -- not the largest, "
+                    "the hottest, the most coupled or the most recently changed. The rest are "
+                    "discarded before anything is measured, so this city cannot describe them "
+                    "at all and no number derived from it should be read as covering them."
+                ),
+            },
             "districtDepth": layout.depth,
             "buildingCount": buildings_total,
             "sourceMode": "full" if options.include_source else "none",
@@ -1519,6 +2037,11 @@ def build_manifest(
             "headTs": git_last,
         },
         "crypto": crypto_meta,
+        # Only the stages that actually ran. A stage that is not wired is
+        # ABSENT, never 0.0, because a manifest claiming "emit took 0 seconds"
+        # is a claim the build cannot support. `emit` is absent from here by
+        # construction: the manifest is written before emit finishes.
+        "stages": history.stage_seconds(),
         "flags": flags.to_dict(),
         "legend": legend,
         "bounds": [
@@ -1573,6 +2096,26 @@ def build_manifest(
         "index": "index.json",
         "indexColumns": INDEX_COLUMNS,
         "extTable": "ext.bin",
+        # The size of the string table these indices point into, and whether it
+        # is a locked one. It lives here, in the function that builds the
+        # manifest, rather than being bolted on by `emit_city` after the fact:
+        # `build_manifest` is a public entry point, and a caller that used it
+        # instead of `emit_city` used to get a manifest with one key fewer than
+        # the file on disk -- a shape difference nobody would notice until a
+        # viewer read a key that was not there.
+        #
+        # The two numbers are read off the table that was handed in, so they are
+        # the same numbers `emit_city` writes for the table it has finished
+        # building. The discarded first call inside `emit_city` interns the
+        # district and orientation names this manifest depends on, and it
+        # therefore computes these from a table that is not complete yet; its
+        # result is thrown away, so the only manifest anyone sees is the second
+        # one, and that one is the one on disk.
+        "stringTable": {
+            "count": len(strings),
+            "bytes": strings.byte_size(),
+            "encrypted": bool(options.encrypt),
+        },
     }
     return manifest
 
@@ -1709,6 +2252,10 @@ INDEX_COLUMNS = [
     # what makes a symbol searchable. `flags2` is a second bitmask; see above.
     "doc", "own", "gini", "bus", "commits", "churn", "revert", "instab", "cyc", "zombie", "testfloors",
     "flags2",
+    # Appended for the age-and-centrality conjunction: old AND reached is a
+    # different finding from either alone. `-1` is "not measured" (the age lens
+    # was off), never `0.0` ("born today and reached by nobody").
+    "ageImpact",
 ]
 
 # How many of a file's top-level floor names the index carries.  Enough to name
@@ -1831,6 +2378,10 @@ def _building_record(
         "violations": len(record.import_violations),
         # Ownership (owners.py): shares of lines added, and who to ask.
         "authorShares": [[strings.add(a), share] for a, share in record.author_shares],
+        # What the five-author cap left off the end (owners.MAX_AUTHOR_SHARES),
+        # over the same filtered denominator the listed shares use. Without it a
+        # bar of five on a forty-author file read as the whole file.
+        "authorRestShare": round(record.author_rest_share, 4),
         "experts": [[strings.add(a), share] for a, share in record.experts],
         "declaredOwners": [strings.add(o) for o in record.declared_owners],
         "ownerDrift": record.owner_drift,
@@ -1987,7 +2538,7 @@ def _build_index(
         rows.append(
             [
                 index,
-                district_order.get(record.district, 0),
+                district_order[record.district],
                 record.archetype,
                 strings.add(record.language),
                 ext_strings.add(_ext_for(record.rel)),
@@ -2023,6 +2574,10 @@ def _build_index(
                 # a symbol query reads one cell rather than a second index.
                 strings.add("|".join(fl.name for fl in record.floors[:INDEX_FLOOR_LIMIT] if fl.name)),
                 flags2,
+                # Old AND reached. `-1` is "not measured" (the age lens was
+                # off), which is a different fact from `0.0` — "born today and
+                # reached by nobody" — and a query must be able to tell them.
+                record.age_impact if getattr(record, "age_impact", -1.0) >= 0 else -1.0,
             ]
         )
     rows.sort(key=lambda row: row[0])
@@ -2086,16 +2641,28 @@ def _floor_payload(record: FileMetrics, strings: StringTable) -> tuple[dict, byt
 
     # Offsets are computed over the encoded blob so multi-byte characters in
     # docstrings do not shift a floor's slice.  ``offsets[0]`` is the start of
-    # line 1, so line N starts at ``offsets[N - 1]``; floor spans are half-open
-    # ``[line, end_line)`` to match every parser.
+    # line 1, so line N starts at ``offsets[N - 1]``.  A floor's span is
+    # INCLUSIVE ``[line, end_line]`` (see ``Floor``), so the slice ends at the
+    # start of the line AFTER ``end_line`` -- which is ``offsets[end_line]``.
     offsets = _line_offsets(blob)
     last = len(offsets) - 1
     floors = []
+    # `health.floor_risks` is hottest-first, not source order, and is keyed by
+    # the floor's own name. The name is raw repository text, so it is matched
+    # here and never written: the reader gets `strings.add`, which is what keeps
+    # a definition name out of a locked city's `city.json`.
+    risks: dict[str, dict] = {}
+    for risk in getattr(record, "floor_risks", ()) or ():
+        risks.setdefault(risk.get("name") or "", risk)
     for floor in record.floors:
         start_line = max(1, min(floor.line or 1, last + 1))
-        end_line = max(start_line + 1, floor.end_line or (start_line + 1))
+        # Inclusive means a one-line floor is a legal span, so the floor here is
+        # ``start_line`` and not ``start_line + 1``: clamping to two lines would
+        # read one line past every single-line definition.
+        end_line = max(start_line, floor.end_line or start_line)
         start = offsets[start_line - 1]
-        end = offsets[min(end_line - 1, last)]
+        end = offsets[min(end_line, last)]
+        risk = risks.get(floor.name or "", {})
         floors.append(
             {
                 "name": strings.add(floor.name),
@@ -2107,6 +2674,10 @@ def _floor_payload(record: FileMetrics, strings: StringTable) -> tuple[dict, byt
                 "depth": floor.depth,
                 "complexity": floor.complexity,
                 "isEntrypoint": floor.is_entrypoint,
+                # Which floor is on fire, as opposed to which file is.
+                "debtMarkers": int(risk.get("debtMarkers") or 0),
+                # `-1` is "not measured", never "never changed".
+                "churn": int(risk.get("churn", -1)),
                 "srcOffset": start,
                 "srcLength": max(0, end - start),
             }
@@ -2120,6 +2691,10 @@ def _floor_payload(record: FileMetrics, strings: StringTable) -> tuple[dict, byt
         "binary": False,
         "srcBytes": len(blob),
         "floors": floors,
+        # How many definitions `FLOOR_RISK_LIMIT` dropped, so a list of five
+        # floors cannot read as a complete account of a forty-floor file.
+        "floorRisksTruncated": int(getattr(record, "floor_risks_truncated", 0) or 0),
+        "ageImpact": record.age_impact if getattr(record, "age_impact", -1.0) >= 0 else -1.0,
     }
     return payload, blob
 
@@ -2210,6 +2785,7 @@ def emit_city(
     layout: CityLayout | None = None,
     progress=None,
 ) -> EmitResult:
+    _emit_started = time.perf_counter()
     options = options or EmitOptions()
     layout = layout or build_layout(analysis)
     strings = StringTable()
@@ -2240,6 +2816,10 @@ def emit_city(
     analysis.flags.delta = bool(analysis.delta)
     # Totals across builds (counts only, never a path): City Hall's census.
     census = history.census(out_dir, current_summary) if options.track_history else []
+    # `apply_delta` drained the faults before the census ran, so a corrupt
+    # census.json would otherwise be reported in the NEXT build. This is the
+    # same-build report.
+    history.drain_faults(analysis)
     analysis.census = census
     # Kept for the per-folder grades, which are recomputed at the baseline.
     analysis.baseline_summary = baseline
@@ -2252,7 +2832,7 @@ def emit_city(
     for record in analysis.files:
         by_district.setdefault(record.district, []).append(record)
 
-    district_order = {d.key: i for i, d in enumerate(layout.districts)}
+    district_order = _district_ids(analysis, layout)
     # Placement is computed by layout, so carry it into the chunk records: the
     # viewer positions instances from the chunk, not from the manifest.
     placement = {
@@ -2266,7 +2846,12 @@ def emit_city(
     top_churn = _top_decile_churn(analysis.files) if analysis.flags.churn else frozenset()
 
     for key, members in by_district.items():
-        district_id = district_order.get(key, 0)
+        # Total, and loud: an unlaid folder is a layout/analysis disagreement,
+        # and a default of 0 here overwrote a whole district's chunk file with
+        # another's. `_district_ids` raised at build_manifest above; this is the
+        # same edge read as a plain lookup so a direct caller cannot slip past
+        # it either.
+        district_id = district_order[key]
         records = [
             _building_record(
                 building_index[m.rel], m, strings, district_id, placement.get(m.rel), top_churn, building_index
@@ -2414,12 +2999,14 @@ def emit_city(
     # are the two it applies while writing, and the manifest that records them
     # is built after those writes. The first, discarded call above runs with
     # none, so the geometry it produces is unaffected by the disclosure.
+    #
+    # It is not entirely discarded, though, and that is why the shape of what it
+    # returns matters: it interns every district, region, orientation and stats
+    # name the chunks and `index.json` written below point at. Only its dict is
+    # thrown away. So `build_manifest` now returns the same key set either way
+    # -- `stringTable` included -- and this second call is the one that reaches
+    # disk, with the finished table's numbers in it.
     manifest = build_manifest(analysis, layout, strings, options, crypto_meta, measured_caps)
-    manifest["stringTable"] = {
-        "count": len(strings),
-        "bytes": len(strings_plain),
-        "encrypted": bool(encryptor is not None),
-    }
     bytes_written += _write(os.path.join(out_dir, "city.json"), _json(manifest))
     if options.track_history:
         bytes_written += history.write_summaries(out_dir, current_summary)
@@ -2436,6 +3023,13 @@ def emit_city(
     result.bytes_written = bytes_written
     result.source_bytes = source_bytes
     result.encryption_seconds = crypto_seconds
+    # The whole build, including emit. This is NOT written back into the shared
+    # stage clock on purpose: the clock holds stages that finish before the
+    # manifest is written, so `manifest["stages"]` can never carry an `emit`
+    # figure that is really "elapsed into emit". `result.stages` is the one
+    # place the whole build is accounted for.
+    result.stages = history.stage_seconds()
+    result.stages["emit"] = round(time.perf_counter() - _emit_started, 4)
     return result
 
 

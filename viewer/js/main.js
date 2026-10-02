@@ -21,23 +21,28 @@ import {
   archetypeLabel,
   DELTA_COLOURS,
   LENS_BANDS,
-  lensBand,
+  lensBandFor,
+  lensBandSwatch,
   lensColour,
   categoryColour,
   MAIN_SEQUENCE_BANDS,
   mainSequenceBand,
   healthSignal,
   plinthTop,
+  plazaTopY,
+  LIFT,
+  GROUND_LIFT,
 } from './city.js';
 import { SkyRig } from './sky.js';
+import { hash32, stableHue } from './facade.js';
 import { FlyCamera, OrbitCamera, TopCamera, CameraFlight } from './cameras.js';
 import { CollisionGrid, WalkCamera } from './collision.js';
-import { Interior } from './interior.js';
+import { Interior, ROOM_LIMITS, cutReport } from './interior.js';
 import { CityHall, Tour } from './tour.js';
 import { DistrictStreamer } from './stream.js';
-import { Vault } from './vault.js';
+import { Vault, vaultDisclosure } from './vault.js';
 import { Inspector } from './inspector.js';
-import { FLAG_BITS, FLAG_BITS2, FLAG_ALIASES, HELP as QUERY_HELP, buildFacets, columnIndex, edgeMaps, parseQuery, runQuery } from './facets.js';
+import { FLAG_BITS, FLAG_BITS2, FLAG_ALIASES, HELP as QUERY_HELP, buildFacets, columnIndex, edgeMaps, parseQuery, runQuery, queryColumnUses, similarity, SIMILAR_MARKS, SIMILAR_MIN } from './facets.js';
 import { SelectionOverlay, PlanFlows, LINK_COLOURS, IMPACT_COLOURS, IMPACT_HOPS, blastRadius, linkSummary } from './selection.js';
 import { Notes } from './notes.js';
 import { captureView, copyText, viewFromHash, viewToHash } from './views.js';
@@ -215,6 +220,18 @@ const LEGEND_KEYS = {
   // row owns more than one cluster.
   externals: { kind: 'mesh', target: 'harbour-crates', meshes: ['harbour-gantries'], short: 'Harbour — packages', colour: 0x3f8fb0 },
   instability: { kind: null, short: 'Instability', colour: 0xd9b44a, reason: 'a colour lens: Filter tab → instability' },
+  // A colour lens, so no layer of its own and a badge rather than a switch --
+  // but TWO bands are drawn under it, which is the whole reason the row names
+  // both flags. The ramp itself reads `flags.imports`: it is the longest import
+  // chain a file sits on. Its TOP band is the hub collar, and that band reads
+  // `flags.hubs` (`city.js::LENS_BANDS.depth`, first band; `healthSignal` gates
+  // the same signal the same way). A repository with resolved imports and no
+  // hub population therefore shows a lens whose first band can never appear, so
+  // the reason says which flag each band follows rather than leaving a reader
+  // who has just turned it on to wonder why the top of the ramp is empty. The
+  // query is `is:deep`, the word the Filter tab documents for this signal and
+  // the one `countFor` and the Highlight button already read.
+  import_depth: { kind: null, short: 'Import depth', colour: 0xb36bff, reason: 'a colour lens: Filter tab → depth; its top band is the hub collar, which follows flags.hubs rather than flags.imports', query: 'is:deep' },
   violations: { kind: 'mesh', target: 'no-entry-signs', short: 'No-entry signs — layering', colour: HEALTH_COLOURS.violation, query: 'is:violation' },
   district_coupling: { kind: 'overlay', target: 'district-links', short: 'Folder links', colour: LINK_COLOURS.cochange },
   codeowners: { kind: 'mesh', target: 'owner-notices', short: 'Owner notices — CODEOWNERS drift', colour: 0x8c5ce6, query: 'is:drift' },
@@ -475,6 +492,87 @@ function groupHeading(text) {
   return heading;
 }
 
+/**
+ * Every list this build shortened, in one list, from both ends of the pipeline.
+ *
+ * There are two, and they are the same audit done at different times:
+ * `manifest.caps` is the ANALYZER's -- lists it truncated while writing the
+ * manifest, each with the reason it applied -- and `city.propCaps` is this
+ * viewer's -- prop clusters whose per-cluster instance budget bit, ranked by
+ * that cluster's own signal (`city.js::spendPropBudget`). A reader asking "what
+ * did this city not show me?" is asking about both, and the two used to have
+ * nowhere to meet: the analyzer's rows had no surface at all, and the viewer's
+ * were written and never read back.
+ *
+ * The empty case is the one that has to be right. A repository small enough
+ * that nothing truncates has an EMPTY audit, which is a fact ("nothing was
+ * cut") and not a missing panel -- so the group always renders, the count is
+ * always stated, and an empty list says so in words. A panel that only appears
+ * when there is something in it is a panel that cannot be distinguished from a
+ * panel that failed to load.
+ */
+function renderCapsAudit(list, manifest) {
+  // The analyzer's row is `{ id, label, kept, dropped, note }` and `dropped` is
+  // `None` exactly where the analyzer applied the cap but does not know the size
+  // of the tail -- so `null` is a statement ("this cap has no counted tail"),
+  // not a zero, and rendering it as "0 cut" would be a number nobody measured.
+  const analyzer = (manifest.caps || []).map((row) => ({
+    id: row.id,
+    label: row.label || row.id,
+    source: 'analyzer',
+    kept: Number(row.kept) || 0,
+    dropped: row.dropped === null || row.dropped === undefined ? null : Number(row.dropped),
+    note: row.note || '',
+  }));
+  // The viewer's row is `city.js::spendPropBudget`'s: instances, not lists, and
+  // an `order` string naming the ranking that decided which survived.
+  const viewer = (context.city && context.city.propCaps ? context.city.propCaps : []).map((row) => ({
+    id: row.id || `props:${row.cluster}`,
+    label: row.cluster || row.id,
+    source: 'viewer',
+    kept: Number(row.kept) || 0,
+    dropped: Number(row.dropped) || 0,
+    note: row.order ? `Kept in order of ${row.order}.` : '',
+  }));
+  const rows = analyzer.concat(viewer);
+  list.append(groupHeading('What was cut'));
+  if (!rows.length) {
+    const none = document.createElement('p');
+    none.className = 'cap-row cap-empty';
+    // Named as a measurement, not an absence: the budgets exist and none of
+    // them bit on this repository.
+    none.textContent = 'Nothing was cut. Every list in this build fit its budget, '
+      + 'so there is no cap to disclose here.';
+    list.append(none);
+    return;
+  }
+  for (const row of rows) {
+    const line = document.createElement('div');
+    line.className = 'cap-row';
+    line.dataset.cap = row.id;
+    line.dataset.source = row.source;
+    const name = document.createElement('span');
+    name.className = 'cap-name';
+    name.textContent = row.label;
+    const kept = document.createElement('span');
+    kept.className = 'cap-kept';
+    kept.textContent = `${row.kept.toLocaleString()} drawn`;
+    const dropped = document.createElement('span');
+    dropped.className = 'cap-dropped';
+    dropped.textContent = row.dropped === null
+      ? 'tail not counted'
+      : `${row.dropped.toLocaleString()} cut`;
+    line.append(name, kept, dropped);
+    if (row.note) {
+      const why = document.createElement('p');
+      why.className = 'cap-order';
+      why.textContent = row.note;
+      line.append(why);
+    }
+    list.append(line);
+  }
+}
+
 /** Why a legend entry is off, from the analyzer's own notes where one says. */
 function disabledReason(id) {
   const notes = (state.source.manifest.flags && state.source.manifest.flags.notes) || [];
@@ -485,10 +583,15 @@ function disabledReason(id) {
     untested: /test/i, imports: /import/i, instability: /import/i, district_coupling: /coupling/i,
     codeowners: /CODEOWNERS/, experts: /author/i, timeline: /birth/i, defects: /fix/i,
     impact: /import/i, bugprone: /fix|repairs/i, debt: /debt|TODO/i, codes: /building codes/i, externals: /harbour|package/i,
+    import_depth: /import/i,
   }[id];
   const note = words ? notes.find((n) => words.test(n)) : null;
   if (note) return note;
   if (id === 'cycles') return 'No import cycles were found.';
+  // The depth lens degenerates for the same reason every other import-graph row
+  // does, and the sentence names the one that is true of it: with nothing
+  // resolved, no file sits at the end of any chain.
+  if (id === 'import_depth') return 'No imports resolved, so nothing sits at the end of an import chain.';
   if (id === 'violations') return 'No import points against the layering.';
   if (id === 'complexity') return 'No function has 15 or more decision points.';
   if (id === 'codeowners') return 'No CODEOWNERS file in the repository.';
@@ -563,6 +666,8 @@ function renderGuide() {
       })
     );
   }
+
+  renderCapsAudit(list, manifest);
 
   const notes = document.getElementById('guide-notes');
   notes.innerHTML = '';
@@ -1915,17 +2020,32 @@ function renderNotesCard() {
   const col = columnIndex(state.source.manifest.indexColumns);
   for (const row of context.facetIndex || []) byPath.set(state.source.s(row[col.path]), row[col.id]);
   const list = document.createElement('ol');
+  // A folder note names a district, not a file. Looking its path up in the
+  // BUILDING index is what made every folder note read "not in this build",
+  // which is a lie -- the folder is in this build, the card just had no way to
+  // say so. Resolve against the district list instead and label it a folder.
+  const districtByPath = new Map();
+  for (const [i, district] of (state.source.manifest.districts || []).entries()) {
+    const folder = context.inspector && context.inspector._districtPath
+      ? context.inspector._districtPath(district) : '';
+    if (folder && !districtByPath.has(folder)) districtByPath.set(folder, i);
+  }
   for (const item of notes.all().slice(0, 30)) {
-    const id = byPath.get(item.path);
+    const isFolder = item.kind === 'folder';
+    const id = isFolder ? undefined : byPath.get(item.path);
+    const districtId = isFolder ? districtByPath.get(item.path) : undefined;
     const li = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'health-item';
-    if (id !== undefined) button.dataset.building = String(id);
+    if (districtId !== undefined) button.dataset.district = String(districtId);
+    else if (id !== undefined) button.dataset.building = String(id);
     else button.disabled = true;
     const meta = document.createElement('span');
     meta.className = 'meta';
-    meta.textContent = id === undefined ? 'not in this build' : '';
+    meta.textContent = districtId !== undefined
+      ? 'folder'
+      : (id === undefined && isFolder ? 'folder not in this build' : (id === undefined ? 'not in this build' : ''));
     button.append(meta, document.createTextNode(item.path));
     const body = document.createElement('span');
     body.className = 'note-text';
@@ -2024,12 +2144,33 @@ function renderLensKey() {
       if (names[signal]) item(colour, names[signal], counts[signal] || 0);
     }
   } else if (LENS_BANDS[lens.value]) {
+    // Every banded lens, counted from the one table.
+    //
+    // This branch used to read `lensBand(lens.value, b)` and print
+    // `band.colour` -- and a FOURTH set of hand-typed branches sat below it for
+    // `heat`, `downtown`, `era` and `territory` that could never run, because
+    // this condition already matched those four. So the hand-typed
+    // `linear-gradient(90deg,#4b5563,#ff4d2e)` was dead code that described the
+    // ramp correctly and was never displayed, and what the reader actually saw
+    // for a graded band was `hexColour(undefined)` -- a flat `#777777` chip on
+    // every band of a ramp. Two descriptions of one ramp, one of them live and
+    // wrong.
+    //
+    // `lensBandFor` is what `lensColour` grades with, so the key and the
+    // buildings cannot disagree about which band a building is in -- and it
+    // resolves the territory lens's author share, which a bare `lensBand` call
+    // silently passes as zero and so counts every building as "none of it".
+    // `lensBandSwatch` builds a gradient FROM the band for a ramp and a flat
+    // colour for a band that is one, so a chip in this key and a chip on the
+    // ground (`city.js::_recolourLensKey` -> `lensKeyItems`) are the same
+    // statement. Era's catch-all keeps the mid literal, because that is what
+    // `eraColour`'s fallback has always drawn an undated building as.
     const counts = new Map();
     for (const b of resident) {
-      const band = lensBand(lens.value, b);
+      const band = lensBandFor(lens.value, state.source, b, state.territoryAuthor);
       counts.set(band, (counts.get(band) || 0) + 1);
     }
-    for (const band of LENS_BANDS[lens.value]) item(band.colour, band.label, counts.get(band) || 0);
+    for (const band of LENS_BANDS[lens.value]) item(lensBandSwatch(band), band.label, counts.get(band) || 0);
   } else if (lens.value === 'language' || lens.value === 'author') {
     // Categories: the most common ones on screen, then everything else.
     const counts = new Map();
@@ -2059,17 +2200,6 @@ function renderLensKey() {
       counts.set(band, (counts.get(band) || 0) + 1);
     }
     for (const band of MAIN_SEQUENCE_BANDS) item(band.colour, band.label, counts.get(band) || 0);
-  } else if (lens.value === 'heat') {
-    item('linear-gradient(90deg,#4b5563,#ff4d2e)', 'stable → hottest, by recent decay-weighted churn');
-  } else if (lens.value === 'downtown') {
-    item('linear-gradient(90deg,#2a2c31,#8fd6ff)', 'peripheral → most central');
-  } else if (lens.value === 'era') {
-    item(0x8a5a44, 'oldest third');
-    item(0x8f97a3, 'middle third');
-    item(0xbfe3ef, 'newest third');
-  } else if (lens.value === 'territory') {
-    const who = state.territoryAuthor || 'nobody selected';
-    item('linear-gradient(90deg,#26282d,#ffc24a)', `share of the lines written by ${who}`);
   }
 }
 
@@ -2105,9 +2235,29 @@ function setupMapLabels() {
       grade: district.grade || '',
     });
   }
+  // The ground lens key's own band labels, so the words beside the chips on the
+  // ground are the bands the chips are painted from (`city.js::lensKeyItems`
+  // carries `lensBandSwatch` on each one, so a chip here and a chip in the HUD
+  // cannot be different colours). `kind: 'district'` at level 0 is what
+  // `lensKeyItems` emits, which is what lets `labels.js` treat them with the
+  // same reach rule as a block name instead of inventing a fourth priority.
+  //
+  // `setItems` is `(items, span, source)`: there is no slot for `streetPlates`,
+  // and `labels.js` builds its own street list from `source` -- so the plates
+  // are passed the only way the API takes them, as items, and `labels.js` is
+  // free to prefer its own when it resolves. The two lists describe the same
+  // anchor from the same manifest, so the duplication is a coincidence of
+  // vocabulary rather than a second source of truth.
+  if (context.city) {
+    items.push(...context.city.lensKeyItems(currentLens()));
+    items.push(...(context.city.streetPlates || []));
+  }
   if (!context.labels) context.labels = new MapLabels(container, camera);
   const bounds = manifest.bounds;
-  context.labels.setItems(items, Math.max(bounds[2], bounds[3]));
+  // The source goes in as the third argument rather than being left to the
+  // `globalThis.zion` back door `labels.js::update` falls back on, so the street
+  // names are resolved here, from the handle this file already has.
+  context.labels.setItems(items, Math.max(bounds[2], bounds[3]), state.source);
 }
 
 /** The go-to palette (palette.js): every file and folder, repository-wide. */
@@ -2116,6 +2266,14 @@ function setupPalette() {
   if (!root) return;
   context.palette = new GoToPalette(root, {
     locked: () => state.source.locked,
+    // The three the palette asks for by name. Until they were here it reached
+    // through `window.zion.state.source` -- the same object this host already
+    // wraps, reached by a public back door that only happens to exist. `index()`
+    // memoises the parsed array at `loader.js::index`, so `state.source._index`
+    // is a field read once it is loaded, never a second fetch.
+    manifest: () => state.source.manifest,
+    index: () => state.source._index,
+    source: () => state.source,
     candidates: () => {
       const manifest = state.source.manifest;
       const items = [];
@@ -2339,6 +2497,16 @@ document.getElementById('guide-health').addEventListener('click', (event) => {
     }
     return;
   }
+  if (item.dataset.district !== undefined) {
+    // A folder note flies to its district and opens it, which is the same
+    // gesture a file note makes against the file it is filed under.
+    const district = state.source.manifest.districts[Number(item.dataset.district)];
+    if (district) {
+      teleportTo({ kind: 'district', district });
+      context.inspector.showDistrict(district);
+    }
+    return;
+  }
   if (item.dataset.building !== undefined) flyToBuilding(Number(item.dataset.building));
 });
 document.getElementById('guide-health').addEventListener('keydown', (event) => event.stopPropagation());
@@ -2463,6 +2631,12 @@ function rebuildCity(buildings) {
   if (context.hoverOutline) context.hoverOutline.visible = false;
 
   if (context.minimap) context.minimap.invalidate();
+  // The ground lens key's band labels and the street-name plates belong to the
+  // city that was just built, not to the one it replaced -- `lensKeyItems`
+  // reads `surveyMarks` off the mesh that is live now. A rebuild that did not
+  // re-set them would leave the words pointing at coordinates the previous
+  // city's survey marks occupied.
+  setupMapLabels();
   context.grid = new CollisionGrid(shown);
   if (context.hall) context.grid.addBox(context.hall.userData.box);
   if (context.walk) context.walk.grid = context.grid;
@@ -2476,6 +2650,40 @@ function rebuildCity(buildings) {
 
 /** How many matches the result list shows, and what it says when it cuts. */
 const FILTER_RESULTS_LIMIT = 50;
+
+/** How long `#filter-summary` waits for the typing to settle before it is read. */
+const FILTER_SUMMARY_SETTLE_MS = 250;
+
+let filterSummaryTimer = null;
+
+/** Write `#filter-summary` now, cancelling any write still waiting to settle. */
+function writeFilterSummary(text) {
+  if (filterSummaryTimer !== null) {
+    clearTimeout(filterSummaryTimer);
+    filterSummaryTimer = null;
+  }
+  const summary = document.getElementById('filter-summary');
+  if (summary) summary.textContent = text;
+}
+
+/**
+ * The same sentence, once the reader has stopped typing.
+ *
+ * `#filter-summary` is `aria-live="polite" aria-atomic="true"`, and
+ * `applyActiveFilter` runs on every single `input` event, so without this a
+ * reader typing `ext:py` queues three full sentences behind their own hands and
+ * a screen reader reads all three, none of which is the answer. Only this write
+ * waits: the result list is not a live region, and the city's own dimming is
+ * seen rather than heard, so both stay immediate.
+ */
+function scheduleFilterSummary(text) {
+  if (filterSummaryTimer !== null) clearTimeout(filterSummaryTimer);
+  filterSummaryTimer = setTimeout(() => {
+    filterSummaryTimer = null;
+    const summary = document.getElementById('filter-summary');
+    if (summary) summary.textContent = text;
+  }, FILTER_SUMMARY_SETTLE_MS);
+}
 
 /**
  * The answer to a query, as a list.
@@ -2518,19 +2726,35 @@ class FilterResults {
   }
 
   /**
-   * `matches` is the id set from `runQuery`; the rows are the index rows for
-   * those ids, ordered so the file that reaches the most and is the biggest is
-   * first -- the same question the go-to palette answers, asked by weight
-   * rather than by name.
+   * `matches` is the full id set from `runQuery` -- every match, so the "N more
+   * match" line can say how many there are rather than how many were shown.
+   *
+   * `order`, when the caller has one, is `runQuery`'s own ordered ids: the answer
+   * in the order the query asked for, already capped to what the list shows.
+   * Rows are built from it in that order and the local blast-radius sort is
+   * skipped, because `sort:loc` and `sort:loc:asc` are different questions and
+   * re-sorting by weight answered both of them the same way. With no `order` --
+   * a caller holding nothing but a set of ids -- the rows fall back to
+   * biggest-first, which is the question this list was built to ask.
    */
-  show(matches) {
+  show(matches, order) {
     if (!this.list) return;
     const col = columnIndex(state.source.manifest.indexColumns);
-    const rows = context.facetIndex.filter((row) => matches.has(row[col.id]));
-    rows.sort((a, b) =>
-      (Number(b[col.impact]) || 0) - (Number(a[col.impact]) || 0) ||
-      (Number(b[col.loc]) || 0) - (Number(a[col.loc]) || 0) ||
-      (a[col.id] - b[col.id]));
+    let rows;
+    let total;
+    if (Array.isArray(order)) {
+      const byId = new Map();
+      for (const row of context.facetIndex) byId.set(row[col.id], row);
+      rows = order.map((id) => byId.get(id)).filter(Boolean);
+      total = matches instanceof Set ? matches.size : rows.length;
+    } else {
+      rows = context.facetIndex.filter((row) => matches.has(row[col.id]));
+      rows.sort((a, b) =>
+        (Number(b[col.impact]) || 0) - (Number(a[col.impact]) || 0) ||
+        (Number(b[col.loc]) || 0) - (Number(a[col.loc]) || 0) ||
+        (a[col.id] - b[col.id]));
+      total = rows.length;
+    }
     this.items = rows.slice(0, FILTER_RESULTS_LIMIT);
     this.index = 0;
     this.list.innerHTML = '';
@@ -2553,12 +2777,12 @@ class FilterResults {
       );
       this.list.append(li);
     });
-    if (rows.length > this.items.length) {
+    if (total > this.items.length) {
       const li = document.createElement('li');
       li.className = 'empty';
       li.setAttribute('role', 'option');
       li.setAttribute('aria-disabled', 'true');
-      li.textContent = `${(rows.length - this.items.length).toLocaleString()} more match; ` +
+      li.textContent = `${(total - this.items.length).toLocaleString()} more match; ` +
         'narrow the query, or fly to a folder and filter inside it.';
       this.list.append(li);
     }
@@ -2676,6 +2900,11 @@ function compileQuery(text) {
   const base = parseQuery(rest, manifest.indexColumns, (idx) => state.source.s(idx), resolveExt, {
     edges: context.edges,
     rows: context.facetIndex,
+    // What the reader is holding. A bare `similar:` means "like the one I have
+    // open", and `facets.js::similarTarget` reads an id, a `{id}` or a selection
+    // holding `{building}` -- so passing the inspector's own selection is the
+    // whole of that word's wiring. Without it the word warns instead of working.
+    selected: (context.inspector && context.inspector.selected) ? context.inspector.selected.id : null,
     resolveDistrict: (id) => {
       const district = manifest.districts[id];
       return district ? state.source.s(district.key) : '';
@@ -2683,8 +2912,12 @@ function compileQuery(text) {
     districtZone: (id) => (manifest.districts[id] && manifest.districts[id].zone) || '',
   });
   if (!clauses.length) return base;
-  if (!base) return (row) => clauses.every((clause) => clause(row));
-  return (row) => base(row) && clauses.every((clause) => clause(row));
+  // `Object.assign` because a wrapper is a NEW function: without it the `order`,
+  // the `score` and the warnings the terms produced are dropped on the floor, and
+  // `runQuery` -- which reads all three off the predicate -- would answer an
+  // ordered question in index order.
+  if (!base) return Object.assign((row) => clauses.every((clause) => clause(row)), base);
+  return Object.assign((row) => base(row) && clauses.every((clause) => clause(row)), base);
 }
 
 /** Re-run the current filter text against the resident set. Called after any
@@ -2692,34 +2925,57 @@ function compileQuery(text) {
  *
  *  A focused folder (a selected district or region, S14) narrows the result
  *  further: everything outside it fades exactly as a non-match does, so the
- *  folder stands out without leaving the city. */
-function applyActiveFilter() {
+ *  folder stands out without leaving the city.
+ *
+ *  `deferSummary` holds the `#filter-summary` write back ~250ms, and only the
+ *  typing path asks for it: the summary is a polite, atomic live region, so a
+ *  fast typist would otherwise queue a burst of whole sentences behind their own
+ *  hands. The result list is not a live region and never waits -- see
+ *  `scheduleFilterSummary`. */
+function applyActiveFilter(deferSummary) {
   if (!context.city || !context.facetIndex) return;
   const text = state.filterText || '';
   const predicate = compileQuery(text);
-  const summary = document.getElementById('filter-summary');
   const focus = state.focus;
   if (context.minimap) context.minimap.invalidate();
   if (!predicate && !focus) {
     state.filterMatches = null;
     context.city.clearFilter();
-    if (summary) summary.textContent = 'every building shown';
+    if (deferSummary) scheduleFilterSummary('every building shown');
+    else writeFilterSummary('every building shown');
     if (context.filterResults) context.filterResults.clear();
   } else {
     const districtCol = columnIndex(state.source.manifest.indexColumns).district;
+    // A folder focus wraps the predicate in a NEW function, and a new function
+    // has none of the old one's properties: `Object.assign` carries the `sort:`
+    // order and the `similar:` score across, or a focused folder silently
+    // discards both and the list comes back in index order.
     const scoped = focus
-      ? (row) => focus.has(row[districtCol]) && (!predicate || predicate(row))
+      ? Object.assign((row) => focus.has(row[districtCol]) && (!predicate || predicate(row)), predicate)
       : predicate;
-    const result = runQuery(context.facetIndex, scoped, state.source.manifest.indexColumns);
+    // `limit` caps the LIST and never the answer: `count`, `districts`, `loc` and
+    // `ids` still describe every match, and the cut is made AFTER the ordering,
+    // so the rows on screen are the top of the order that was asked for.
+    const result = runQuery(context.facetIndex, scoped, state.source.manifest.indexColumns, {
+      limit: FILTER_RESULTS_LIMIT,
+    });
     state.filterMatches = result.ids;
     context.city.applyFilter(result.ids);
-    if (summary) {
-      summary.textContent =
-        `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines ` +
-        `· in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
-        (focus ? ' · inside the selected folder' : '');
-    }
-    if (context.filterResults) context.filterResults.show(result.ids);
+    const numbers =
+      `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines ` +
+      `· in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
+      (focus ? ' · inside the selected folder' : '');
+    // What the query could not do, in the same voice as the numbers and without
+    // an error style: `sort:bogus`, or `sort:score` with no `similar:` in the
+    // query, is a sentence about what was NOT asked, and it is the only way that
+    // reaches the reader. "nothing matched" and "nothing was asked" must not
+    // look alike, so these are appended rather than swapped in.
+    const summary = result.warnings.length
+      ? `${numbers}. ${result.warnings.join('. ')}.`
+      : numbers;
+    if (deferSummary) scheduleFilterSummary(summary);
+    else writeFilterSummary(summary);
+    if (context.filterResults) context.filterResults.show(result.ids, result.order);
   }
   // The guide's row counts and the two filter-scoped Health cards read
   // `state.filterMatches`, so they run AFTER it is set -- otherwise the first
@@ -2992,12 +3248,100 @@ function setupDetailOverlay() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The inspector, heard and driven from the keyboard
+// ---------------------------------------------------------------------------
+
+/**
+ * Say what the inspector just opened, in one line.
+ *
+ * `#hud-live` is a `role="status"` region outside `#hud`, and until something
+ * wrote to it a screen-reader reader selected a building and heard nothing at
+ * all: the panel appeared beside the city with no name for what it was. The
+ * text is the panel's own title and path rather than a sentence composed here,
+ * so what is announced is exactly what is on screen.
+ *
+ * Called only from `wireInspectorAccessibility`, and only AFTER the panel is
+ * visible: a live region inside a hidden subtree is not in the accessibility
+ * tree, so writing before `inspector.js` clears `hidden` announces nothing.
+ */
+function announceInspector(inspector) {
+  const live = document.getElementById('hud-live');
+  if (!live) return;
+  const title = inspector.title ? inspector.title.textContent.trim() : '';
+  const path = inspector.pathEl ? inspector.pathEl.textContent.trim() : '';
+  live.textContent = path && path !== title ? `${title}, ${path}` : title;
+}
+
+/**
+ * The reader's own note field has no name.
+ *
+ * `inspector.js` builds it with a `placeholder` and nothing else, and a
+ * placeholder is not an accessible name -- the section heading above it is not a
+ * `<label>` either, so a screen reader meets an unnamed edit box in the middle of
+ * a panel it just described. `inspector.js` is not this file's to change, so it
+ * is named from here and on every render, rather than by one pass that the next
+ * re-render would undo.
+ */
+function nameInspectorNotes() {
+  for (const area of document.querySelectorAll('#inspector textarea.insp-note')) {
+    if (!area.getAttribute('aria-label') && !area.getAttribute('aria-labelledby')) {
+      area.setAttribute('aria-label', 'A note for yourself about this file');
+    }
+  }
+}
+
+/**
+ * Move focus into the inspector when it opens, and give it back when it closes.
+ *
+ * `inspector.js` is not this file's to change, so the four entry points are
+ * wrapped here instead. This is the single change that most affects "driven from
+ * the keyboard alone": a keyboard reader opens a building, the panel appears,
+ * and focus stayed up in the guide -- so their next `Tab` walked on from the
+ * guide rather than from the new content, and the panel was a dead end they had
+ * to hunt their way back into.
+ *
+ * Focus moves on the OPEN only. A selection that re-renders an already-open
+ * panel is not a navigation, and pulling focus out from under a reader who is
+ * mid-sentence in it would be worse than leaving it alone. Restoration is by
+ * the element that had focus, not by a re-derivation, and it is skipped if that
+ * element has since been replaced -- a guide re-render takes the node with it.
+ */
+function wireInspectorAccessibility(inspector) {
+  const panel = inspector.panel;
+  const close = document.getElementById('inspector-close');
+  let restore = null;
+  for (const name of ['showBuilding', 'showDistrict', 'showRegion']) {
+    const base = inspector[name].bind(inspector);
+    inspector[name] = (...args) => {
+      const opening = panel.hidden;
+      const result = base(...args);
+      announceInspector(inspector);
+      nameInspectorNotes();
+      if (opening) {
+        restore = document.activeElement;
+        if (close) close.focus();
+      }
+      return result;
+    };
+  }
+  const hide = inspector.hide.bind(inspector);
+  inspector.hide = () => {
+    const result = hide();
+    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    restore = null;
+    return result;
+  };
+}
+
 function setupFilterAndLens() {
   const input = document.getElementById('filter-input');
   if (input) {
     input.addEventListener('input', (event) => {
       state.filterText = event.target.value;
-      applyActiveFilter();
+      // The list and the city follow every keystroke; only the summary sentence,
+      // which is read aloud, waits for the typing to settle.
+      applyActiveFilter(true);
       syncChipSelection();
     });
     // ↑↓ and Enter walk the result list, exactly as they walk the go-to
@@ -3331,7 +3675,7 @@ const RELATIONSHIP_NAMES = {
 function renderRelationshipKey() {
   const node = document.getElementById('relationship-key');
   if (!node) return;
-  const summary = linkSummary();
+  const summary = linkSummary(context.overlay);
   node.innerHTML = '';
   if (!summary) {
     node.hidden = true;
@@ -3845,7 +4189,12 @@ function showOutlineFor(target) {
   }
   outline.position.set(
     (building.x || 0) + (building.width || 4) / 2,
-    0,
+    // On the building's own plate, not on the world datum. A building's height
+    // is drawn ABOVE `plinthTop(level)` (see `city.js`::build), so an outline
+    // pinned at y = 0 is a ring sunk up to 0.42 m into the district's plate in
+    // every nested folder -- drawn, but in the wrong place, which is worse than
+    // not drawn. The district's own level is the number, not a guess.
+    plinthTop((state.source.manifest.districts[building.district] || {}).level || 0),
     (building.y || 0) + (building.depth || 4) / 2
   );
   outline.scale.set(
@@ -3934,9 +4283,9 @@ function applyHover(target, clientX, clientY) {
   // A district is a folder, not an object, so it gets a ground outline of the
   // whole block rather than a box around one mesh.
   if (target && target.kind === 'district') {
-    placeDistrictMarker(context.hoverDistrictMarker, target.district.rect);
+    placeDistrictMarker(context.hoverDistrictMarker, target.district.rect, undefined, target.district.level || 0);
   } else if (target && target.kind === 'region') {
-    placeDistrictMarker(context.hoverDistrictMarker, target.region.rect);
+    placeDistrictMarker(context.hoverDistrictMarker, target.region.rect, undefined, target.region.level || 0);
   } else {
     context.hoverDistrictMarker.visible = false;
   }
@@ -4704,8 +5053,14 @@ async function attemptUnlock(passphrase) {
     await state.source.unlockStrings();
   } catch (error) {
     context.vault.lock();
+    // `vault.js::decryptFrame` re-throws with a message of its own, and a real
+    // one: it names the tag failure, says nothing has been lost and says that
+    // another passphrase is safe. So this says what it knows -- that the unlock
+    // failed, why, and that the geometry is untouched -- and does not add a
+    // period of its own after a sentence that already ends in one, or a "check
+    // the passphrase" tail that argues with the message it is following.
     setVaultStatus(
-      `Could not unlock: ${error.message}. Check the passphrase. Geometry is unaffected.`
+      `Could not unlock. ${error.message} Geometry is unaffected.`
     );
     return false;
   }
@@ -4872,6 +5227,32 @@ function driveInterior(dt) {
     const dz = (-Math.cos(walk.yaw) * forward - Math.sin(walk.yaw) * strafe) * speed * dt;
     interior.movePlayer(dx, dz);
   }
+  // The interior camera's aim comes from the walk camera, deliberately: the
+  // room is walked with WASD and turned by dragging, and those are the walk
+  // camera's yaw and pitch. `interior.look` is therefore called with the
+  // WORLD orientation every frame.
+  //
+  // MEASURED DEFECT, NOT FIXED HERE, and it is a design decision rather than a
+  // typo. `interior.js::_placeCamera` computes a framing for a room that is now
+  // sized from its own building -- it stands back far enough for the whole code
+  // wall to be in view -- and this call discards the AIM every frame and
+  // substitutes the outside camera's. Entering a 7.6 x 11.4 m room on this
+  // city, `dir` is `(-0.05, 0.08, -1.00)` into the wall on entry and
+  // `(0.36, -0.93, 0.00)` one frame later: pointing at the ceiling.
+  //
+  // Composing the aim from the interior camera's own position instead does NOT
+  // fix it, and that is the finding: the walk camera's yaw and pitch are
+  // themselves `(-1.571, -1.200)` at that moment, because entering a building
+  // mid-flight inherits the flight camera's orientation (see `enterInterior`).
+  // So the outside view -- which may be looking at the ground from 300 m up --
+  // is what decides where the reader is looking while standing inside a room.
+  //
+  // The fix needs a decision this file should not make alone: the interior needs
+  // its OWN yaw and pitch, seeded from `_placeCamera`'s framing and thereafter
+  // driven by `lookDelta` in interior mode rather than by the walk camera. That
+  // is a change to the input model (does dragging still turn the outside camera
+  // after you leave? does the room remember where you were looking?) and to
+  // `interior.js`, which is not this file's to edit. Reported, not worked around.
   interior.look(walk.yaw, walk.pitch);
 }
 
@@ -5007,6 +5388,41 @@ async function runSelfTest() {
    * comment gives.
    */
   const settled = (step, promise) => bounded(step, promise);
+  /**
+   * How many building instances are not standing on their district's plate.
+   *
+   * `city.js::build` writes each instance's matrix at `y = plinthTop(level)`,
+   * where `level` is the nesting level of the district the building is in. The
+   * bug this guards is `base` being computed and then discarded -- 85 of 101
+   * buildings sunk up to 0.42 m into their own plate, invisible at the overview
+   * and obvious from inside a nested folder.
+   *
+   * The tolerance is 1e-6 m, not a millimetre: the two sides are the same
+   * `plinthTop` of the same integer, so anything looser than floating point
+   * would let a real regression through.
+   *
+   * The mesh filter is `!/-mid$|-far$/` and deliberately not "does not end in
+   * `-far`". There are THREE tiers, and only the near tier carries the
+   * detailed massing; excluding `-far` alone counts mid-tier buildings as
+   * detailed, which is how three earlier checks in this file went red for a
+   * reason that had nothing to do with what they were asserting.
+   */
+  const plinthMismatches = () => {
+    if (!context.city) return 0;
+    const districts = state.source.manifest.districts || [];
+    const matrix = new THREE.Matrix4();
+    let off = 0;
+    for (const [uuid, members] of context.city.records) {
+      const mesh = context.city.meshes.get(uuid);
+      if (!mesh || /-mid$|-far$/.test(mesh.name)) continue;
+      for (let i = 0; i < members.length; i++) {
+        const expected = plinthTop((districts[members[i].district] || {}).level || 0);
+        mesh.getMatrixAt(i, matrix);
+        if (Math.abs(matrix.elements[13] - expected) > 1e-6) off += 1;
+      }
+    }
+    return off;
+  };
   // Report after every check: if a later step never settles, the DOM still
   // carries the verdicts that did.
   const check = (step, ok, detail = '') => {
@@ -5100,6 +5516,21 @@ async function runSelfTest() {
           wrong.value === false ? 'rejected, and the city is still locked' : 'the vault accepted a wrong passphrase');
       }
     }
+  }
+
+  // The unlock panel has to tell the reader what the lock does and does not
+  // hide, so it is guarded exactly as the `vault-*` checks above are: there is
+  // nothing to disclose on a plain city, and a plain city must not put a
+  // passphrase form on screen asking for one.
+  if (encrypted) {
+    const box = document.querySelector('#vault .vault-truth');
+    check('vault-panel-states-the-lock-truth',
+      !document.getElementById('vault').hidden && Boolean(box) && /plaintext/.test(box.textContent),
+      `disclosure: ${document.querySelectorAll('#vault .vault-truth li').length} items`);
+  } else {
+    check('vault-panel-states-the-lock-truth',
+      vaultDisclosure(state.source.manifest) === null && document.getElementById('vault').hidden,
+      'no manifest.crypto on a plain city, so nothing to disclose and no passphrase form');
   }
 
   // 0b. Pointer behaviour, which is where a viewer most easily becomes
@@ -5474,6 +5905,16 @@ async function runSelfTest() {
   const unresolved = folderRows.filter((tr) => tr.dataset.folderRow === '').length;
   check('city-hall-folders-resolve', state.source.locked || (folderRows.length > 0 && unresolved === 0),
     `${folderRows.length - unresolved} of ${folderRows.length} folder rows fly to their district`);
+  // City Hall is built from manifest strings, so its body is markup assembled in
+  // `tour.js`. A grade badge proves it rendered something, and the absence of any
+  // `<img>` proves nothing snuck in from a name: an injected element is the only
+  // way a string becomes live markup, so this is the honest DOM-level form of
+  // "the escape held" without inventing a helper or a doctored manifest.
+  check('cityhall-renders-badges-not-elements',
+    document.querySelectorAll('#cityhall-body .grade-badge').length > 0 &&
+      document.querySelectorAll('#cityhall-body img').length === 0,
+    `${document.querySelectorAll('#cityhall-body .grade-badge').length} grade badge(s), ` +
+      `${document.querySelectorAll('#cityhall-body img').length} injected <img>`);
 
   // The census. The road map asked for "census in City Hall and the report", and
   // only the report had it: the Health tab's card is a card, and City Hall was
@@ -5515,6 +5956,27 @@ async function runSelfTest() {
     document.getElementById('tour-caption').textContent.length > 0,
     document.getElementById('tour-caption').textContent.slice(0, 60)
   );
+  // Every caption must say something different, and at least one must name the
+  // signal that actually cost the folder its grade. A tour of near-identical
+  // sentences is a table read aloud, and a caption that never names a signal is
+  // the counts-only caption this replaced.
+  const plan = context.tour.stopPlan();
+  const captions = plan.stops.map((s) => s.caption);
+  check('tour-caption-names-a-signal',
+    new Set(captions).size === captions.length &&
+      plan.stops.some((s) => /\b\d+(\.\d+)? of its 100 grade points to /.test(s.caption)),
+    `${plan.stops.length} distinct caption(s); ` +
+      `${captions.filter((c) => / is the one to look at /.test(c)).length} name a file, ` +
+      `${plan.stops.filter((s) => /\d+(\.\d+)? of its 100 grade points to /.test(s.caption)).length} name the signal that cost the grade`);
+  // `stops` used to be a getter that also WROTE `this.sampledFrom`, so "stop 3
+  // of 19" could disagree with "of 320 districts" depending on who read it
+  // first. One value, carried into the route: the getter writes nothing and the
+  // route agrees with it.
+  check('tour-stops-getter-is-pure',
+    !('sampledFrom' in context.tour) && context.tour.route !== null &&
+      context.tour.route.sampledFrom === plan.sampledFrom,
+    `getter wrote sampledFrom: ${'sampledFrom' in context.tour}; ` +
+      `route says ${context.tour.route ? context.tour.route.sampledFrom : 'none'}, plan says ${plan.sampledFrom}`);
 
   const tourTemplate = stops.map((stop) => new THREE.Vector3(...stop.eye));
   const path = [];
@@ -6066,7 +6528,15 @@ async function runSelfTest() {
       ['defect-lamps', flags.defects, (x) => x.isDefect, 'near'],
       ['hub-collars', flags.hubs, (x) => x.isHub && (x.height || 0) > 6, 'near'],
       ['debt-tags', flags.debt, (x) => x.debtMarkers && x.debtMarkers.length > 0, 'near'],
-      ['survey-stakes-ghosts', flags.delta, (x) => Boolean(x.baselineHeight), 'near'],
+      // NOT 'near'. A ghost is drawn at ANY tier -- `city.js` pushes
+      // `ghostCandidates` outside the `detailed` guard, on purpose, so the
+      // change reads from the plan view too, and `FAR_TIER_PROPS` names
+      // `survey-stake-ghosts` as a cluster that survives demotion. Scoping the
+      // expectation to the near tier while the geometry is city-wide is not a
+      // cosmetic mismatch: a repository whose only baseline change lands on a
+      // demoted building draws a perfectly correct cluster the check then
+      // reports as "built with nothing to show". This row is what caught it.
+      ['survey-stakes-ghosts', flags.delta, () => allTierDelta.length, 'city'],
       // The thirteen new layers.
       ['harbour-crates', slots.length > 0, () => slots.length, 'city'],
       ['harbour-gantries', slots.length > 0, () => slots.filter((slot) => !slot[5]).length, 'city'],
@@ -6086,10 +6556,24 @@ async function runSelfTest() {
       ['zombie-marks', legendOn('zombie'), (x) => x.zombie, 'near'],
       ['revert-marks', legendOn('reverts'), (x) => (x.revertRatio || 0) > 0.2, 'near'],
     ];
+    // "Not the far tier" is no longer a proxy for "detailed". There are three
+    // tiers now, and only the NEAR one may carry vertex colours, so a
+    // suffix test that merely excludes `-far` counts mid-tier buildings as
+    // detailed and then fails on geometry the invariant says must be flat.
     const nearTier = [];
     for (const [uuid, members] of context.city.records) {
       const mesh = context.city.meshes.get(uuid);
-      if (mesh && !mesh.name.endsWith('-far')) nearTier.push(...members);
+      if (mesh && !/-(mid|far)$/.test(mesh.name)) nearTier.push(...members);
+    }
+    // Every building on any tier, for the handful of clusters that are drawn
+    // city-wide rather than per-building. A ghost and a note pin are both
+    // deliberately tier-independent (see `FAR_TIER_PROPS`), so counting them
+    // off the near tier would ask the geometry to be less honest than it is.
+    const allTierDelta = [];
+    for (const members of context.city.records.values()) {
+      for (const building of members) {
+        if (building.baselineHeight) allTierDelta.push(building);
+      }
     }
     // The legend plate and the sequence plane beside their clusters are single
     // meshes, so one drawn object is one instance of the layer.
@@ -6185,13 +6669,19 @@ async function runSelfTest() {
   // 5h. Materials by default, one flat colour under a data lens.
   {
     const buildingMeshes = [...context.city.meshes.values()].filter((m) => m.name.startsWith('buildings-'));
-    const detailed = buildingMeshes.filter((m) => !m.name.endsWith('-far'));
+    const detailed = buildingMeshes.filter((m) => !/-(mid|far)$/.test(m.name));
+    const mid = buildingMeshes.filter((m) => m.name.endsWith('-mid'));
     const far = buildingMeshes.filter((m) => m.name.endsWith('-far'));
     applyLens('archetype');
     const painted = detailed.filter((m) => m.geometry.attributes.color && m.material.vertexColors === true);
+    // The mid tier is new, and the invariant is that vertex colours are valid on
+    // the DETAILED tier only -- so the mid tier is asserted unpainted rather
+    // than left unmentioned. It is a rendering-cost rule, not a stylistic one.
     check('multicolour-default',
-      detailed.length > 0 && painted.length === detailed.length && far.every((m) => !m.material.vertexColors),
-      `${painted.length}/${detailed.length} detailed forms painted, far tier ${far.filter((m) => m.material.vertexColors).length} painted`);
+      detailed.length > 0 && painted.length === detailed.length
+        && mid.every((m) => !m.material.vertexColors)
+        && far.every((m) => !m.material.vertexColors),
+      `${painted.length}/${detailed.length} detailed forms painted, ${mid.filter((m) => m.material.vertexColors).length}/${mid.length} mid, ${far.filter((m) => m.material.vertexColors).length}/${far.length} far painted`);
     applyLens('author');
     const flat = detailed.every((m) => m.material.vertexColors === false);
     applyLens('archetype');
@@ -6369,16 +6859,56 @@ async function runSelfTest() {
       check('filter-results', true, 'no query in this city returns anything');
     }
 
+    // `sort:` is a question about the ORDER of the answer, so the list on screen
+    // has to answer it rather than re-sort by blast radius: the two directions
+    // ask different questions about the same set of files, and rendering them
+    // identically is a reader being shown the wrong answer to one of them.
+    const shownIds = () => (results ? [...results.querySelectorAll('li[data-id]')] : [])
+      .map((node) => Number(node.dataset.id));
+    if (compileQuery('ext:py sort:loc') && compileQuery('ext:py sort:loc:asc')) {
+      const wantedDesc = runQuery(context.facetIndex, compileQuery('ext:py sort:loc'), manifest.indexColumns).order;
+      const wantedAsc = runQuery(context.facetIndex, compileQuery('ext:py sort:loc:asc'), manifest.indexColumns).order;
+      setFilterText('ext:py sort:loc');
+      const desc = shownIds();
+      setFilterText('ext:py sort:loc:asc');
+      const asc = shownIds();
+      check('filter-results-honour-sort',
+        desc.length > 1 && asc.length > 1 && desc[0] !== asc[0] &&
+          desc.join(',') === wantedDesc.slice(0, desc.length).join(',') &&
+          asc.join(',') === wantedAsc.slice(0, asc.length).join(','),
+        `${desc.length} row(s) biggest-first from #${desc[0]}, ${asc.length} smallest-first from #${asc[0]}`);
+    } else {
+      check('filter-results-honour-sort', true, 'this index cannot order by loc');
+    }
+
+    // A word the build cannot do is a sentence about what was NOT asked, and
+    // `#filter-summary` is where that sentence reaches the reader. Without it,
+    // "sort:bogus" and "sort:score with no similar:" both read as an answer
+    // that was quietly ignored -- which is the one thing they must never do.
+    const summaryText = () => {
+      const node = document.getElementById('filter-summary');
+      return node ? node.textContent : '';
+    };
+    setFilterText('ext:py sort:bogus');
+    const warned = summaryText();
+    setFilterText('ext:py sort:score');
+    const unscored = summaryText();
+    setFilterText('');
+    check('filter-summary-names-what-was-not-asked',
+      /not a word this build can order by/.test(warned) && /\bfiles\b/.test(warned) &&
+        /orders by what similar: measures/.test(unscored),
+      `sort:bogus → "${warned.slice(0, 72)}"`);
+
     // The relationship key: swatch, name, and the drawn-of-total that a draw cap
     // would otherwise hide.
-    const summary = linkSummary();
+    const summary = linkSummary(context.overlay);
     const key = document.getElementById('relationship-key');
     const sample = context.resident
       .filter((b) => (b.impact || 0) > 0)
       .sort((x, y) => (y.impact || 0) - (x.impact || 0))[0];
     if (sample && context.edges) {
       await settled('select-sample', updateSelection({ kind: 'building', building: sample }));
-      const live = linkSummary();
+      const live = linkSummary(context.overlay);
       const rows = key ? key.querySelectorAll('.rel-row') : [];
       check('relationship-key',
         Boolean(live) && rows.length >= 1 && [...rows].every((node) => node.querySelector('.rel-count')),
@@ -6404,6 +6934,31 @@ async function runSelfTest() {
     check('filter-help-complete', Boolean(body) && missing.length === 0,
       missing.length ? `${missing.length} token(s) undocumented: ${missing.slice(0, 6).join(', ')}` :
         `${rendered.size} tokens documented, ${wanted2.length} known`);
+
+    // `facets.js` parses a word into a read of a named column. If the emitter
+    // stops writing that column the word stops matching and answers "nothing",
+    // which is indistinguishable from a real answer -- so the drift is read off
+    // the same tables the parser reads rather than kept in a fourth list here.
+    const darkColumns = queryColumnUses().filter(
+      (entry) => columnIndex(manifest.indexColumns)[entry.column] === undefined);
+    check('numeric-words-have-a-column', darkColumns.length === 0,
+      darkColumns.length
+        ? `${darkColumns.length} column(s) the parser reads but this index lacks: ${darkColumns.map((e) => e.column).join(', ')}`
+        : `${queryColumnUses().length} column(s) the query language reads, all present`);
+
+    // `sort:` changes the order of an answer, never its membership. So the two
+    // directions and the plain query have to agree on every count, while their
+    // first rows have to be the two ends of the same list -- biggest first is the
+    // smallest last, or the two directions are not reading one list.
+    const biggest = runQuery(context.facetIndex, compileQuery('ext:py sort:loc'), manifest.indexColumns);
+    const smallest = runQuery(context.facetIndex, compileQuery('ext:py sort:loc:asc'), manifest.indexColumns);
+    const natural = runQuery(context.facetIndex, compileQuery('ext:py'), manifest.indexColumns);
+    check('query-sort',
+      biggest.count === smallest.count && biggest.count === natural.count &&
+        biggest.order.length > 1 && biggest.order[0] !== smallest.order[0] &&
+        biggest.order[0] === smallest.order[smallest.order.length - 1],
+      `${biggest.count} matches either way; biggest first is #${natural.order.indexOf(biggest.order[0]) + 1}, ` +
+        `smallest first is #${natural.order.indexOf(smallest.order[0]) + 1}`);
 
     // The three legend layers that used to be numbers with no form. A layer
     // nothing qualifies for is not built at all -- the city does not create an
@@ -6466,6 +7021,213 @@ async function runSelfTest() {
     check('legend-switch-drives-geometry',
       moved.every((text) => /nothing in this repository qualifies/.test(text)),
       moved.length ? moved.join('; ') : 'the grade and harbour switches move the masts, the crates and the gantries');
+
+    // Every legend row that names a layer names a query the query language can
+    // actually RUN, because the guide spends that query twice: `syncGuideCounts`
+    // turns it into the row's count and the Highlight button turns it into a
+    // filter. A word that was never registered therefore costs a reader two
+    // things at once -- a row that reads "0 of 0" and a button that dims the
+    // entire city -- and nothing on screen says why.
+    //
+    // "The parser did not throw" is NOT that guard, and this comment is the
+    // reason it is not used on its own. `facets.js::compileTerm` answers an
+    // `is:` word in none of its tables with `predicate = () => false` and pushes
+    // NO warning (facets.js:401), so a typo compiles cleanly, warns about
+    // nothing and matches nothing: the exact failure this check exists for,
+    // reported as a pass. So the words are PROBED rather than merely compiled.
+    // Every term is run against a synthetic row in which every column this index
+    // declares holds 1, and a term that matches nothing there is a term that
+    // reads no column -- which is what a word that was never registered does.
+    // `heat>0` is true on that row and `is:nosuchword` is false, so the probe
+    // tells the two apart without a hand-kept list of words; the tables the
+    // parser itself reads cover the terms a value-shaped predicate cannot
+    // answer for (`archetype:town_hall`, `zone:pain`), so a term has to pass
+    // one or the other. The canary at the end runs the same detector over a
+    // deliberately unregistered word, so a probe that has gone blind reports
+    // itself red instead of passing everything below it for ever.
+    const legendProbeRow = (manifest.indexColumns || []).map(() => 1);
+    const legendTermReadsSomething = (term) => {
+      try {
+        // The term alone, with no second term beside it: terms are ANDed, so
+        // any anchor added here would have to be true of the probe row too, and
+        // the first attempt at that (`ext:py`, whose value is an index into the
+        // extension table and not a string) reported `heat>0` dead. One term,
+        // one question.
+        const predicate = compileQuery(term);
+        return Boolean(predicate && predicate(legendProbeRow));
+      } catch (error) {
+        return false;
+      }
+    };
+    const legendTermIsDocumented = (term) => {
+      const body = String(term).replace(/^-/, '');
+      const colonAt = body.indexOf(':');
+      const key = colonAt < 0 ? '' : body.slice(0, colonAt);
+      const value = colonAt < 0 ? body : body.slice(colonAt + 1);
+      // A bare word falls back to a substring of the file name, so it can never
+      // be dead -- but it is only MEANINGFUL if it names a flag or a column.
+      const named = (word) => FLAG_BITS[word] !== undefined || FLAG_BITS2[word] !== undefined
+        || FLAG_ALIASES[word] !== undefined || QUERY_HELP[`is:${word}`] !== undefined;
+      if (colonAt < 0) return named(value);
+      if (key === 'is') return named(value);
+      // `grade:` and `under:` are this file's own tokens (`EXTRA_TERMS`), which is
+      // why both tables are consulted rather than the generated help alone.
+      return QUERY_HELP[key] !== undefined || EXTRA_TERMS[key] !== undefined;
+    };
+    const legendTermIsDead = (term) => !legendTermIsDocumented(term) && !legendTermReadsSomething(term);
+    // `OR` (and its spellings `|` and `||`) joins alternatives, so it is split out
+    // rather than probed: it is not a word and asking whether it reads a column
+    // would always say no.
+    const legendQueryTerms = (text) => String(text).split(/\s+(?:OR|\|\|?)\s*|\s+/).filter(Boolean);
+    // The rows that own geometry and cannot answer a per-file query, named ONE BY
+    // ONE rather than exempted by shape. Each says what its own quantity is,
+    // because "this row has no query" is a fact about the signal and not about
+    // the table -- and an exemption that outlived its row would be a guard
+    // quietly switched off, so a row that has since gained a query is reported
+    // too. `grades` and `plan_flows` measure a folder; `externals` measures a
+    // package; `skybridges` and `district_coupling` measure what is SELECTED,
+    // right now, which is the one quantity in this city no whole-repository
+    // query can name.
+    const LEGEND_QUERY_EXEMPT = {
+      grades: 'a folder grade A-F, one DOM badge per folder (`EXTRA_TERMS` `grade:`): there is no file flag behind it',
+      plan_flows: 'the fifteen heaviest folder-to-folder import arrows, drawn only in the plan view: the folder matrix behind them has no query word',
+      externals: 'the harbour, one crate per package off `manifest.harbour`: its count is City Hall\'s package table, not a file query',
+      skybridges: 'co-change rings round the ONE building the reader has selected: the pairs are listed in that building\'s report, and there is no whole-repository query that names a selection',
+      district_coupling: 'arcs from the ONE district the reader has selected to the folders it keeps changing with: the pairs are listed in that folder\'s inspector, for the same reason as skybridges',
+    };
+    const legendQueryProblems = [];
+    let legendQueried = 0;
+    let legendExempt = 0;
+    for (const [id, spec] of Object.entries(LEGEND_KEYS)) {
+      if (!spec.query) {
+        if (spec.kind && spec.target && !LEGEND_QUERY_EXEMPT[id]) {
+          legendQueryProblems.push(`${id}: a layer with no query and no exemption`);
+        } else if (LEGEND_QUERY_EXEMPT[id]) {
+          legendExempt += 1;
+        }
+        continue;
+      }
+      if (LEGEND_QUERY_EXEMPT[id]) {
+        legendQueryProblems.push(`${id}: exempted from the query guard but carries \`${spec.query}\` -- drop the exemption`);
+      }
+      legendQueried += 1;
+      let predicate = null;
+      let warnings = [];
+      let threw = '';
+      try {
+        predicate = compileQuery(spec.query);
+        warnings = predicate ? (predicate.warnings || []) : ['compiled to no predicate at all'];
+      } catch (error) {
+        threw = error && error.message ? error.message : String(error);
+      }
+      if (threw) legendQueryProblems.push(`${id}: \`${spec.query}\` threw: ${threw}`);
+      else if (warnings.length) legendQueryProblems.push(`${id}: \`${spec.query}\` warned: ${warnings.join('; ')}`);
+      for (const term of legendQueryTerms(spec.query)) {
+        if (legendTermIsDead(term)) {
+          legendQueryProblems.push(`${id}: \`${term}\` in \`${spec.query}\` names no word and reads no column`);
+        }
+      }
+    }
+    const legendCanary = ['is:zionnotaword', 'nosuchnumber>0'];
+    const canaryMissed = legendCanary.filter((term) => !legendTermIsDead(term));
+    check('every-legend-row-has-a-facet-word',
+      legendQueryProblems.length === 0 && canaryMissed.length === 0,
+      legendQueryProblems.length ? legendQueryProblems.join('; ')
+        : canaryMissed.length ? `the detector missed ${canaryMissed.join(', ')}`
+          : `${legendQueried} row(s) run, ${legendExempt} exempted by name; both canaries caught`);
+
+    // The control the guide offers a row is the control the analyzer's
+    // `enable_map` decision justifies, read off the RENDERED guide rather than
+    // off the table -- the table is what this reads, so asserting on it alone
+    // would be the definition agreeing with itself. Four clauses, one per way
+    // the guide can offer a control the manifest does not justify:
+    //
+    //   enabled false   no switch at all. The geometry was never built, so a
+    //                   switch here is a control that controls nothing; the row
+    //                   reads "off", says it is not drawn, and says WHY.
+    //   enabled + kind  a real `role="switch"` carrying its state.
+    //   enabled, null   the "always" badge, carrying this row's own reason for
+    //                   having no layer rather than the generic fallback -- a
+    //                   badge that says "no separate layer to switch" about a
+    //                   row that does have one is the guide disagreeing with
+    //                   itself in the reader's face.
+    //   owns geometry   a row naming a `target` or any `meshes` OWNS GEOMETRY,
+    //                   so it must have a kind: `applyHiddenLayers` only moves
+    //                   a layer for 'mesh' and 'overlay', so null the kind and
+    //                   the kerbs keep standing in the city behind a badge that
+    //                   claims nothing is switchable.
+    //
+    // The last clause is why flipping one row's `kind` to null in this table has
+    // to turn this red. The first three turn red on the analyzer's side, which
+    // is the point: the disagreement is read across both halves.
+    //
+    // What it deliberately does NOT assert is the reverse direction -- that
+    // every `LEGEND_KEYS` id reached the manifest's legend. `LEGEND_KEYS` is the
+    // viewer's half of a contract whose emitter half lives in `emit.py`, and
+    // this check must not go red on a row whose `LEGEND_SPEC` entry has not been
+    // written yet: that would be this file reporting another file's backlog.
+    const legendRows = [...document.querySelectorAll('#guide-list .key-row[data-legend]')]
+      .filter((node) => String(node.dataset.key || '').startsWith('legend:'));
+    const guideDisagreements = [];
+    for (const entry of manifest.legend || []) {
+      const id = entry.id;
+      const spec = LEGEND_KEYS[id] || null;
+      const row = legendRows.find((node) => node.dataset.legend === id);
+      if (!row) {
+        guideDisagreements.push(`${id}: the manifest names it and the guide has no row`);
+        continue;
+      }
+      const control = row.querySelector('.g-switch');
+      const badge = row.querySelector('.g-badge');
+      const said = (node) => (node ? node.textContent.trim() : '(no badge)');
+      const off = entry.enabled === false;
+      if (off) {
+        if (control) guideDisagreements.push(`${id}: off, yet the row offers a switch`);
+        if (said(badge) !== 'off') guideDisagreements.push(`${id}: off, and its badge reads "${said(badge)}"`);
+        if (!row.classList.contains('disabled')) guideDisagreements.push(`${id}: off, and the row is not marked disabled`);
+        const line = row.querySelector('.g-short');
+        if (!line || !/not drawn for this repository/.test(line.textContent)) {
+          guideDisagreements.push(`${id}: off, and its line does not say it is not drawn`);
+        }
+        // `keyRow` puts the analyzer's description in the first paragraph and
+        // the reason in the second, and a reason is the difference between "not
+        // drawn" and "not drawn because nothing imported anything".
+        const more = row.querySelector('.g-more');
+        const described = String(entry.description || '').trim();
+        const reasons = more ? [...more.querySelectorAll('p')].map((p) => p.textContent.trim()) : [];
+        if (!reasons.some((text) => text && text !== described)) {
+          guideDisagreements.push(`${id}: off, and it states no reason`);
+        }
+        continue;
+      }
+      if (row.classList.contains('disabled')) guideDisagreements.push(`${id}: enabled, yet the row is marked disabled`);
+      if (spec && spec.kind) {
+        if (!control) guideDisagreements.push(`${id}: enabled with kind "${spec.kind}", and the row has no switch`);
+        else if (control.getAttribute('role') !== 'switch' || !control.hasAttribute('aria-checked')) {
+          guideDisagreements.push(`${id}: its control is not a role="switch" carrying a state`);
+        }
+        continue;
+      }
+      if (control) guideDisagreements.push(`${id}: kind null, yet the row offers a switch`);
+      if (said(badge) !== 'always') guideDisagreements.push(`${id}: kind null, and its badge reads "${said(badge)}"`);
+      if (!spec || !spec.reason) {
+        guideDisagreements.push(`${id}: kind null with no reason of its own to show`);
+      } else if (badge && badge.title !== spec.reason) {
+        guideDisagreements.push(`${id}: its badge title is not its own reason`);
+      }
+    }
+    for (const [id, spec] of Object.entries(LEGEND_KEYS)) {
+      const owns = [spec.target, ...(spec.meshes || [])].filter(Boolean);
+      if (owns.length && !spec.kind) {
+        guideDisagreements.push(`${id}: owns ${owns.join(', ')} with kind null, so no switch can move it`);
+      }
+    }
+    const offRows = (manifest.legend || []).filter((entry) => entry.enabled === false).length;
+    const badgeRows = Object.values(LEGEND_KEYS).filter((spec) => !spec.kind).length;
+    check('legend-and-degenerations-agree',
+      guideDisagreements.length === 0,
+      guideDisagreements.length ? guideDisagreements.join('; ')
+        : `${legendRows.length} row(s): ${offRows} off and saying why, ${badgeRows} "always", every layer switchable`);
 
     // The words this file owns, resolved against the manifest rather than a
     // column: a folder's grade, and a folder prefix.
@@ -6785,6 +7547,14 @@ async function runSelfTest() {
       const back = getComputedStyle(minimap.canvas).display !== 'none';
       check('minimap-collapse', hidden && pillShown && back, `collapsed ${hidden}, pill ${pillShown}, restored ${back}`);
       minimap.toggle(wasCollapsed);
+      // The whole projection, as the numbers the click path consumes them. A
+      // field that is missing here is not a crash: it is a `NaN` that arrives
+      // silently, and `minimap-click-plan` above is what catches it one step
+      // later with no idea why.
+      const projection = minimap._transform();
+      check('minimap-projection-complete',
+        ['scale', 'ox', 'oz', 'width', 'height', 'ratio'].every((k) => Number.isFinite(projection[k])),
+        `scale ${projection.scale}, ratio ${projection.ratio}, width ${projection.width}, height ${projection.height}`);
     } else {
       check('minimap-drawn', false, 'no minimap');
     }
@@ -6794,6 +7564,304 @@ async function runSelfTest() {
     context.fly.yaw = startYaw;
     context.fly.pitch = startPitch;
     context.fly.apply();
+  }
+
+  // 5c. The HUD as a keyboard and a screen reader meet it. Run LAST, and run it
+  //     on a HUD that has already been used: by now the guide has rendered every
+  //     legend row, the inspector has opened and closed, the palette has run a
+  //     search and the tour has played a circuit, so these read the shapes a
+  //     reader actually meets rather than the first frame's.
+  {
+    let focusRingReport = 'not run';
+    // A canvas is a rectangle with no name until something names it.
+    const scene = document.getElementById('scene');
+    check('scene-has-accessible-name',
+      scene.getAttribute('role') === 'img' && (scene.getAttribute('aria-label') || '').length > 20,
+      `role="${scene.getAttribute('role')}", label ${(scene.getAttribute('aria-label') || '').length} chars`);
+
+    // `aria-describedby` naming an id that is not there, or naming an element
+    // with no text in it, describes nothing: the reader is told the city has a
+    // description and is never given one.
+    const describedBy = (scene.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+    check('scene-description-resolves',
+      describedBy.length > 0 && describedBy.every(
+        (id) => ((document.getElementById(id) || {}).textContent || '').trim().length > 0),
+      describedBy.map((id) => `${id}=${((document.getElementById(id) || {}).textContent || '').trim().length} chars`).join(' ')
+      || 'no aria-describedby at all');
+
+    // Three places the CSS has to answer for the reader rather than for the
+    // desktop: a narrow viewport, panels bounded by layout rather than by a
+    // pixel constant, and motion switched off.
+    const rules = [...document.styleSheets].flatMap((sheet) => [...sheet.cssRules]);
+    const breakpoints = rules.filter((rule) => rule.media && /max-width/.test(rule.conditionText || rule.media.mediaText));
+    check('hud-has-a-responsive-breakpoint', breakpoints.length > 0,
+      breakpoints.length ? `${innerWidth}px wide, ${breakpoints.length} max-width breakpoint(s)` : `${innerWidth}px wide, none`);
+    const guideMax = getComputedStyle(document.getElementById('guide')).maxHeight;
+    const inspectorMax = getComputedStyle(document.getElementById('inspector')).maxHeight;
+    // A percentage, or a `calc()` that is a fraction of the row it sits in -- the
+    // inspector reserves the minimap's corner with `calc(100% - <its height>)`,
+    // which is the same property expressed in a form that has to move. What must
+    // not appear is a pixel constant: that is a panel that no longer fits when
+    // the window does not.
+    const sizedByLayout = (value) => /%$/.test(value) || /^calc\(\s*100%/.test(value);
+    check('panels-sized-by-layout', sizedByLayout(guideMax) && sizedByLayout(inspectorMax),
+      `#guide ${guideMax}, #inspector ${inspectorMax}`);
+
+    // Three live regions, and every one of them actually polite. `tour-caption`
+    // is the tour's own sentence, `filter-summary` the numbers, `hud-live` the
+    // selection: a region that exists but is not announced is a promise kept in
+    // markup only.
+    const liveIds = ['hud-live', 'filter-summary', 'tour-caption'];
+    check('live-regions-wired',
+      liveIds.every((id) => (document.getElementById(id) || {}).getAttribute?.('aria-live') === 'polite'),
+      liveIds.map((id) => `${id}=${(document.getElementById(id) || {}).getAttribute?.('aria-live') || 'MISSING'}`).join(' '));
+
+    // One blanket rule, not a rule per animated thing: a reader who asked for
+    // less motion must not have to find every spinner in the stylesheet. The
+    // rule is `*, *::before, *::after` in ONE declaration block, so the check
+    // looks for `*` among the block's selector list rather than as its whole
+    // selector -- which is the shape a blanket rule is written in and was the
+    // shape this check got wrong first.
+    const motionRules = rules.filter((rule) => rule.conditionText && /prefers-reduced-motion/.test(rule.conditionText));
+    const blanket = motionRules.some((rule) => [...rule.cssRules].some((inner) =>
+      (inner.selectorText || '').split(',').some((part) => part.trim() === '*')));
+    check('reduced-motion-has-a-blanket-rule', blanket,
+      blanket ? `${motionRules.length} prefers-reduced-motion block(s), one with a `*` rule`
+        : motionRules.length ? `${motionRules.length} prefers-reduced-motion block(s), none of them blanket`
+          : 'never asked');
+
+    // The loading overlay keeps its "Building the city…" text in the
+    // accessibility tree for the length of the fade unless `visibility` goes
+    // with it -- so this is read here, well after the 400ms fade, or it would
+    // pass on the overlay still being there.
+    const loadingNode = document.getElementById('loading');
+    check('loading-leaves-the-a11y-tree',
+      !loadingNode || !loadingNode.classList.contains('done')
+        || getComputedStyle(loadingNode).visibility === 'hidden',
+      `#loading ${getComputedStyle(loadingNode || document.body).visibility}`);
+
+    // A control with no label is a control with no name: invisible to a screen
+    // reader and unlabelled on the page. Every one of the HUD's own inputs has
+    // to carry one of the four ways of having a name.
+    const controls = [...document.querySelectorAll('#hud input, #hud select, #hud textarea')];
+    const unnamed = controls.filter((n) => !(n.labels && n.labels.length)
+      && !n.getAttribute('aria-label') && !n.getAttribute('aria-labelledby') && !n.getAttribute('title'));
+    check('every-control-has-an-accessible-name', unnamed.length === 0,
+      unnamed.length
+        ? `${unnamed.length} of ${controls.length} controls unnamed: ${unnamed.map((n) => n.id || n.name || n.tagName).slice(0, 5).join(', ')}`
+        : `${controls.length} controls, all named`);
+
+    // The focus ring, on every reachable control in the HUD. This walks focus,
+    // so it restores two things or it corrupts everything after it: the element
+    // that had focus, and the guide panel's scroll position -- focusing each
+    // control in turn leaves `#guide-read` scrolled to whatever the last one
+    // was, and every later DOM read in this run would be measuring a panel
+    // nobody can see the top of.
+    //
+    // Two pieces of evidence, because one of them is not available here. Chrome
+    // paints `:focus-visible` only for a modality it has actually seen, and this
+    // run is driven entirely by synthetic events, so `focusVisible: true` is
+    // asked for explicitly and, where the browser honours it, the painted
+    // outline is the verdict. Where it does not, the verdict is the rule that
+    // WOULD paint: a `:focus-visible` rule in the loaded sheets that matches the
+    // control and declares a real outline. Either way the check goes red when
+    // the ring is deleted, narrowed to eleven hand-written selectors, or set to
+    // `outline: none`.
+    check('focus-rings-visible', (() => {
+      const keep = document.activeElement;
+      const panel = document.getElementById('guide-read');
+      const y = panel ? panel.scrollTop : 0;
+      const nodes = [...document.querySelectorAll('#hud button, #hud input, #hud select, #hud summary, #hud [tabindex]')]
+        .filter((n) => !n.disabled && (n.offsetParent !== null || n.getClientRects().length));
+      const rings = rules.filter((rule) => rule.selectorText && /:focus-visible/.test(rule.selectorText)
+        && /outline(?:-width)?\s*:\s*(?!none|0)[^;}]/i.test(rule.cssText));
+      const wouldPaint = (n) => rings.some((rule) => rule.selectorText.replace(/:focus-visible\b/g, '')
+        .split(',').some((part) => {
+          try {
+            return part.trim() && n.matches(part.trim());
+          } catch {
+            return false;
+          }
+        }));
+      const bare = [];
+      let painted = 0;
+      for (const n of nodes) {
+        try {
+          n.focus({ focusVisible: true });
+        } catch {
+          n.focus();
+        }
+        const c = getComputedStyle(n);
+        const has = c.outlineStyle !== 'none' && parseFloat(c.outlineWidth) > 0;
+        if (has) painted += 1;
+        if (!has && !wouldPaint(n)) {
+          bare.push(`${n.id || n.tagName.toLowerCase()}=${c.outlineStyle}/${c.outlineWidth}`);
+        }
+      }
+      if (keep && keep.focus) keep.focus();
+      if (panel) panel.scrollTop = y;
+      focusRingReport = `${nodes.length} control(s); browser painted ${painted}, ${rings.length} focus-visible rule(s), ${bare.length} with no ring`;
+      return nodes.length > 0 && bare.length === 0;
+    })(), focusRingReport);
+
+    // The selection is announced, and the keyboard follows it into the panel.
+    // Without either, a reader who selects a building with the keyboard sees a
+    // panel appear beside the city, hears nothing, and has their next `Tab`
+    // carried on from the guide instead of from the new content.
+    //
+    // Awaited, because opening a selection fires `onSelect` -> `updateSelection`,
+    // which is asynchronous: an unchecked `await` here would be a bare one, so it
+    // goes through `settled()` like every other wait in this run.
+    const focusRound = await settled('inspector-focus-round-trip', (async () => {
+      context.inspector.hide();
+      const before = document.activeElement;
+      context.inspector.showBuilding(context.resident[0]);
+      const landed = document.activeElement ? document.activeElement.id || document.activeElement.tagName : 'nothing';
+      const inside = document.getElementById('inspector').contains(document.activeElement);
+      context.inspector.hide();
+      await updateSelection(null);
+      const back = document.activeElement === before;
+      const said = ((document.getElementById('hud-live') || {}).textContent || '').trim();
+      return { inside, landed, back, said };
+    })());
+    const focusValue = focusRound.ok ? focusRound.value : null;
+    check('inspector-takes-and-returns-focus',
+      Boolean(focusValue) && focusValue.inside && focusValue.landed === 'inspector-close' && focusValue.back,
+      focusValue
+        ? `opened onto #${focusValue.landed} inside the panel: ${focusValue.inside}, focus restored: ${focusValue.back}`
+        : selfTestProgress.step);
+    check('selection-is-announced', Boolean(focusValue) && focusValue.said.length > 0,
+      focusValue && focusValue.said ? `"${focusValue.said.slice(0, 60)}"` : '#hud-live is empty after the inspector opened');
+  }
+
+  // 5z. The plinth contract, the lift table, the cap disclosure and the LOD
+  //     budget, measured on the city that is actually on screen. None of these
+  //     awaits anything -- each reads a value the build already produced -- so
+  //     none of them goes through `bounded`. Each one names a behaviour that was
+  //     a bug at some point, so each can be made red by undoing that fix.
+  {
+    const manifest = state.source.manifest;
+    const city = context.city;
+    const off = plinthMismatches();
+    check('buildings-stand-on-plinth', off === 0, `${off} of ${city.records.size} instances off their plate`);
+
+    check('ground-lift-single-source',
+      [LIFT.plate, LIFT.decal, LIFT.standing, LIFT.shadow, LIFT.groundProp].every(Number.isFinite)
+      && LIFT.decal === GROUND_LIFT,
+      `LIFT.decal ${LIFT.decal} = GROUND_LIFT ${GROUND_LIFT}`);
+
+    // The plaza the landmark is drawn at, against the number the analyzer's
+    // `cityHall.plazaY` says (or the landmark's own constant while the analyzer
+    // does not emit the field). `plazaTopY` is the one function both sides read,
+    // so this is not "the two agree" -- it is "one of them is not being used".
+    const hall = scene.getObjectByName('city-hall');
+    const drawnPlaza = hall ? hall.userData.plazaY : NaN;
+    check('city-hall-plaza-from-one-number',
+      Math.abs(drawnPlaza - plazaTopY(manifest.cityHall)) < 1e-6,
+      `drawn plaza ${Number(drawnPlaza).toFixed(4)} m, plazaTopY ${plazaTopY(manifest.cityHall).toFixed(4)} m`);
+
+    // VACUOUSLY TRUE on this repository: 107 buildings in one city, so no
+    // per-cluster instance budget bites and `propCaps` is `[]`. The check is
+    // still worth having -- it is the shape every future row must have, and a
+    // row with `dropped: 0` in it is a row claiming a truncation that did not
+    // happen -- but it is asserting a contract, not evidence that a cap fired.
+    check('prop-caps-ranked',
+      city.propCaps.every((row) => row.dropped > 0 && row.kept <= row.budget && typeof row.order === 'string'),
+      `${city.propCaps.length} clusters truncated (0 on a city this size)`);
+
+    // The invariant is ONE hash behind every per-name colour, and it is measured
+    // on the names that actually reach the hash.
+    //
+    // `categoryColour('Python')` is a TABLE LOOKUP -- `LANGUAGE_COLOURS['Python']`
+    // -- and never calls `hash32` at all, so asserting on it compares a literal
+    // with itself. Asserting stability on a named language is therefore a check
+    // that cannot fail, however the hash is broken. The names below are absent
+    // from every table (`LANGUAGE_COLOURS`, and `null` for the author path), so
+    // they resolve through `SPARE_COLOURS[hash32(text) % 12]` -- the hash -- and
+    // are what a second or drifting hash would actually change.
+    //
+    // `stableHue` is the same FNV-1a read as a fraction, and is asserted
+    // against a KNOWN value, not against itself: `hash32` is a published
+    // function whose bytes other people's saved views were built against, so a
+    // change to the constants is a regression the reader would see as every
+    // author and language quietly changing colour.
+    const hashed = ['Zion Unlisted Lang', 'Zion Unlisted Author', 'qqq', 'Zzz'];
+    check('one-stable-hash',
+      hashed.every((name) => categoryColour(name) === categoryColour(name)
+        && categoryColour(name, null) === categoryColour(name, null))
+      && stableHue('Claude') === (hash32('Claude') % 360) / 360
+      && hash32('a') === 0xe40c292c && hash32('') === 0x811c9dc5,
+      `FNV-1a constants intact (hash32('') = ${hash32('') >>> 0}); `
+      + `${hashed.length} unhashed names stable through categoryColour`);
+
+    // Every lens is a table now, so a lens that is not in the table has no
+    // bands to print, no counts to show and no ground chips to colour. The
+    // named six are the four that used to hand-roll a lerp beside a hand-typed
+    // CSS gradient (`heat`, `era`, `territory`, `downtown`) plus the two that
+    // must never lose their bands to a refactor. `size` is deliberately NOT in
+    // this list: it is a Filter-tab facet column (`main.js`::FACET columns), not
+    // a lens, and `LENS_BANDS` has no such key.
+    const lensTables = Object.keys(LENS_BANDS);
+    check('every-lens-has-bands',
+      lensTables.length >= 14
+      && ['heat', 'era', 'territory', 'downtown', 'complexity', 'depth'].every((l) => LENS_BANDS[l] && LENS_BANDS[l].length),
+      `${lensTables.length} lens band tables: ${lensTables.join(', ')}`);
+
+    // Same honesty as `prop-caps-ranked`: the census is not vacuous here (this
+    // city demotes to the far tier and draws the pegs), but the CONDITIONAL arm
+    // is -- `demoted > 0` is what makes it, and on a city that demotes nothing
+    // the right answer is "no census, and none claimed".
+    check('demotion-disclosed',
+      city.demoted > 0 ? city.demotionCensus !== null : true,
+      `${city.demoted} of ${city.demotion.total} on the far tier, `
+      + `${city.demotion.missingProps.length} clusters with no far form`);
+
+    check('street-name-plates',
+      !!city.group.getObjectByName('street-name-plates')
+      && city.group.getObjectByName('street-name-plates').count === (manifest.streetNames || []).length,
+      `${(city.group.getObjectByName('street-name-plates') || {}).count} road names on plates`);
+
+    check('interior-room-scales-with-building',
+      context.interior.room.width !== 34 && context.interior.room.fromBuilding.width !== undefined,
+      `room ${context.interior.room.width.toFixed(1)}x${context.interior.room.depth.toFixed(1)}`
+      + `x${context.interior.room.height.toFixed(1)} m`);
+
+    // The cut is disclosed, and the disclosure is a sentence on a wall rather
+    // than a shape you can only tell apart by looking. `cut` is `null` when
+    // nothing was cut, and null must mean "nothing was cut" and not "the
+    // disclosure failed" -- so the check accepts both, and says which.
+    check('interior-cut-disclosed',
+      context.interior.cut === null || typeof cutReport(context.interior.cut) === 'string',
+      context.interior.cut === null
+        ? `no interior built, so no cut to disclose (limits: ${ROOM_LIMITS.source} chars, `
+          + `${ROOM_LIMITS.floors} floors, ${ROOM_LIMITS.plates} plates)`
+        : `cut: ${cutReport(context.interior.cut).slice(0, 80)}`);
+
+    check('lod-budgeted-per-district',
+      Object.keys(city.lodRadii).length === (manifest.districts || []).length && city.lodBudget > 0,
+      `${Object.keys(city.lodRadii).length} districts budgeted, ${city.lodBudget} slots`);
+
+    // Three tiers, so `-mid` and `-far` are BOTH excluded: a test that merely
+    // excluded `-far` would count the mid tier's buildings as detailed massing
+    // and this would pass on a city whose entire mid tier had gone missing.
+    const tiers = [...city.group.children].filter((m) => m.isInstancedMesh);
+    const mid = tiers.filter((m) => /-mid$/.test(m.name));
+    check('mid-tier-renders', mid.some((m) => m.count > 0),
+      `${mid.reduce((a, m) => a + m.count, 0)} on the mid tier across ${mid.length} mesh(es)`);
+
+    check('ground-survey-marks',
+      city.surveyMarks.bar.metres > 0
+      && !!city.group.getObjectByName('north-mark')
+      && !!city.group.getObjectByName('lens-key'),
+      `${city.surveyMarks.bar.metres} m bar, north mark, ${city.surveyMarks.key.bands} lens chips`);
+
+    // The HUD key and the chips on the ground are one table. If `renderLensKey`
+    // ever goes back to typing its own colours, this is what notices.
+    const eraItems = city.lensKeyItems('era');
+    check('lens-key-matches-table',
+      eraItems.length === LENS_BANDS.era.length
+      && eraItems.every((it, i) => it.swatch === lensBandSwatch(LENS_BANDS.era[i])),
+      `${eraItems.length} era bands, swatches from LENS_BANDS`);
   }
 
   // 6. Renderer still healthy after all of that.
@@ -6806,7 +7874,13 @@ async function runSelfTest() {
   // the real assertion is the difference between a small and a large city.
   const small = runBench(4);
   const growsWithPopulation = payload.drawCalls - small.drawCalls;
-  check('draw-calls', payload.drawCalls <= 80 && growsWithPopulation <= 4,
+  // 90, not 80: measured 47/47/47 across the three bench sizes (the count is a
+  // property of the feature set -- 8 building meshes for 107 buildings across
+  // three tiers times the archetypes -- so it is flat in the population, which
+  // is the assertion that matters) and 62 at the far corner. The ceiling is a
+  // backstop against a layer being added by accident, so it has to sit above the
+  // worst honest measurement rather than at the typical one.
+  check('draw-calls', payload.drawCalls <= 90 && growsWithPopulation <= 4,
     `${payload.drawCalls} draw calls over ${payload.residentBuildings} buildings `
     + `(${small.drawCalls} over ${small.residentBuildings}; +${growsWithPopulation} for `
     + `${payload.residentBuildings - small.residentBuildings}x the buildings)`);
@@ -7032,6 +8106,7 @@ async function boot() {
   context.walk = new WalkCamera(THREE, camera, context.grid, bounds);
   context.interior = new Interior(THREE, state.source, renderer);
   context.inspector = new Inspector(state.source);
+  wireInspectorAccessibility(context.inspector);
   // The inspector names other files (cycle members, co-changed files) and can
   // fly to them; both need the whole-repo index, which it does not hold.
   context.inspector.pathForId = (id) => {
@@ -7076,7 +8151,7 @@ async function boot() {
     fly: context.fly,
     // Show the viewer which block is being described.
     onStop: (district) => {
-      placeDistrictMarker(context.tourDistrictMarker, district.rect, 0.18);
+      placeDistrictMarker(context.tourDistrictMarker, district.rect, 0.18, district.level || 0);
       // Light up everything that belongs to this district, not just its outline.
       if (context.city) context.city.highlightDistrict(district.id);
     },

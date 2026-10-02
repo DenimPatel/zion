@@ -25,6 +25,7 @@ files are then counted but cannot be named.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import hashlib
 import hmac
@@ -32,8 +33,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 
 SUMMARY_FILE = "summary.json"
 PREVIOUS_FILE = "summary.prev.json"
@@ -62,6 +65,143 @@ SIGNALS = (
 )
 GROWTH_MIN_LINES = 10
 GROWTH_MIN_FRACTION = 0.1
+
+
+# --------------------------------------------------------------------------
+# Where a build's seconds went
+# --------------------------------------------------------------------------
+
+# The pipeline's stages, in the order they run. This is the shape of
+# `manifest.stages`: a stage that is in `STAGES` and absent from the measured
+# map has not been timed yet, which is a different statement from "it took no
+# time" -- so it is absent rather than 0.0.
+STAGES = ("walk", "git", "metrics", "layout", "emit")
+
+
+class StageClock:
+    """Wall-clock seconds per pipeline stage, for the current build.
+
+    A slow build that reports only its total cannot be attributed, and a total
+    that cannot be attributed cannot be compared to the next one. The clock is
+    honest about the difference between *not measured* and *measured as zero*:
+    `seconds()` carries only stages that actually ran.
+
+    A stage that runs more than once in a build (`--compare` walks, reads git,
+    measures and lays out a second time, for the older revision) accumulates, so
+    the number is the seconds the build spent there, not the seconds of its last
+    call.
+    """
+
+    def __init__(self) -> None:
+        self._seconds: dict[str, float] = {}
+
+    def reset(self) -> None:
+        self._seconds.clear()
+
+    def add(self, stage: str, seconds: float) -> None:
+        if seconds < 0:  # a monotonic clock cannot go backwards
+            seconds = 0.0
+        self._seconds[stage] = self._seconds.get(stage, 0.0) + seconds
+
+    @contextlib.contextmanager
+    def measure(self, stage: str):
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add(stage, time.perf_counter() - started)
+
+    def seconds(self) -> dict[str, float]:
+        return {name: round(value, 4) for name, value in self._seconds.items()}
+
+
+_STAGE_CLOCK = StageClock()
+
+
+def stage_clock() -> StageClock:
+    """The build's stage clock. `walk.py` resets it: a new walk is a new build."""
+    return _STAGE_CLOCK
+
+
+def stage_seconds() -> dict[str, float]:
+    """The stages measured so far, in seconds. See `StageClock`."""
+    return _STAGE_CLOCK.seconds()
+
+
+# --------------------------------------------------------------------------
+# Files on disk that could not be read
+# --------------------------------------------------------------------------
+
+# (path, sentence) pairs, drained into `flags.notes` and stderr by the next
+# `apply_delta` (or by an explicit `drain_faults`). A `summary.json` or
+# `census.json` that is present and unreadable is a fault, and a fault is not
+# the same as a file that is not there: the delta is what the previous build
+# said, so a corrupt one used to make every "since the baseline" claim vanish
+# while `manifest.caps` -- whose empty list is the positive claim that nothing
+# was truncated -- said the build had measured everything.
+_FAULTS: list[tuple[str, str]] = []
+
+
+def _read_json(path: str):
+    """`(document, fault)`: the file's contents, or None.
+
+    `fault` is None for a file that is simply absent -- there is nothing wrong
+    with a first build -- and a sentence naming the parse error for one that is
+    present and unreadable.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh), None
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def _record_fault(path: str, sentence: str) -> None:
+    """Remember a file that could not be read, once per path.
+
+    The sentence is phrased about the observation rather than the present, so it
+    stays true whether it is drained by the build that made the observation or by
+    the next one (a `census.json` is read after `apply_delta` has already run).
+    """
+    if all(known != path for known, _ in _FAULTS):
+        _FAULTS.append((path, sentence))
+
+
+def _forget(path: str) -> None:
+    """Drop a pending fault about a file this build has just replaced whole.
+
+    Only correct for a file whose fault is guaranteed to have been drained
+    already: `write_summaries` runs after `apply_delta`, which drains on every
+    build, so anything still pending was re-recorded by the read inside it and
+    describes a file that no longer exists. `write_census` must NOT do this --
+    `census()` is read *after* that drain, so its fault is still the news.
+    """
+    _FAULTS[:] = [entry for entry in _FAULTS if entry[0] != path]
+
+
+def _note(analysis, text: str) -> None:
+    """A `flags.notes` line, for a fault the build recovered from but the
+    reader should still hear about."""
+    notes = getattr(getattr(analysis, "flags", None), "notes", None)
+    if notes is not None:
+        notes.append(text)
+
+
+def drain_faults(analysis=None) -> list[str]:
+    """The unreadable-file faults so far, cleared; each one becomes a note.
+
+    `analysis` is optional: without it the sentences are returned and not
+    recorded, which is what a caller that is not building a city wants.
+    """
+    faults = [sentence for _path, sentence in _FAULTS]
+    _FAULTS.clear()
+    for sentence in faults:
+        if analysis is not None:
+            _note(analysis, sentence)
+        print(f"zion: {sentence}", file=sys.stderr)
+    return faults
 
 
 def key_function(passphrase: str | None):
@@ -128,10 +268,13 @@ def summarize(analysis, key=None, keying: str = "path", label: str = "") -> dict
 
 
 def load_summary(path: str) -> dict | None:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
+    data, fault = _read_json(path)
+    if fault is not None:
+        _record_fault(
+            path,
+            f"The baseline summary {os.path.basename(path)} could not be read ({fault}) - the build "
+            "that read it had no baseline, so it reports nothing changed rather than measuring the change.",
+        )
         return None
     if not isinstance(data, dict) or data.get("format") != SUMMARY_FORMAT:
         return None
@@ -158,18 +301,26 @@ def previous_baseline(out_dir: str, current: dict) -> dict | None:
 def census(out_dir: str, current: dict) -> list[dict]:
     """Earlier builds' totals plus this one's, oldest first, one per commit."""
     entries: list[dict] = []
-    try:
-        with open(os.path.join(out_dir, CENSUS_FILE), encoding="utf-8") as fh:
-            data = json.load(fh)
-        if (
-            isinstance(data, dict)
-            and data.get("root") == current.get("root")
-            and data.get("keying") == current.get("keying")
-            and isinstance(data.get("entries"), list)
-        ):
-            entries = [e for e in data["entries"] if isinstance(e, dict) and isinstance(e.get("totals"), dict)]
-    except (OSError, ValueError):
-        entries = []
+    path = os.path.join(out_dir, CENSUS_FILE)
+    data, fault = _read_json(path)
+    if fault is not None:
+        # Unchanged in shape: a census that cannot be read still contributes
+        # this build's entry, so the sparkline restarts rather than lying about
+        # a history it does not have. The note is separate from that: the entry
+        # count is the measurement, the note is why it is one.
+        _record_fault(
+            path,
+            f"The census {CENSUS_FILE} could not be read ({fault}) - the build that read it started "
+            "the recorded history again from one entry.",
+        )
+        data = None
+    if (
+        isinstance(data, dict)
+        and data.get("root") == current.get("root")
+        and data.get("keying") == current.get("keying")
+        and isinstance(data.get("entries"), list)
+    ):
+        entries = [e for e in data["entries"] if isinstance(e, dict) and isinstance(e.get("totals"), dict)]
     head = current.get("head") or ""
     entries = [e for e in entries if not head or e.get("head") != head[:12]]
     entries.append(
@@ -206,25 +357,72 @@ def write_summaries(out_dir: str, current: dict) -> int:
     os.makedirs(out_dir, exist_ok=True)
     with open(last_path, "wb") as fh:
         fh.write(data)
+    _forget(last_path)
     written += len(data)
     return written
 
 
+def baseline_row(row) -> tuple[int, int] | None:
+    """`(logical_loc, signal bits)` from a summary's per-file row, or None.
+
+    A `summary.json` is a file on disk: it can be truncated, half written,
+    hand-edited, or written by an older version of this analyzer. So the row is
+    taken apart defensively -- anything that is not a sequence of at least two
+    numbers is skipped rather than raising out of a report or a manifest. An
+    extra third element is not malformed (it is ignored), which is what the
+    grade recomputed from the same baseline has always done, and it is the
+    reason both readers come through here rather than each unpacking the row
+    themselves.
+    """
+    if not isinstance(row, (list, tuple)) or len(row) < 2:
+        return None
+    try:
+        return int(row[0]), int(row[1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _signal_positions(names) -> dict[str, int]:
+    """`{signal name: bit position}` for a baseline's own signal table.
+
+    Built once per delta rather than scanned once per (file, signal) pair: with
+    fifteen signals that is a list scan per pair, about 22 million string
+    comparisons at 50,000 files. `setdefault` keeps the FIRST occurrence, which
+    is what `list.index` returned, so a hand-edited table that names a signal
+    twice still reads at the position it had before.
+    """
+    positions: dict[str, int] = {}
+    if not isinstance(names, (list, tuple)):
+        return positions
+    for position, name in enumerate(names):
+        if isinstance(name, str):
+            positions.setdefault(name, position)
+    return positions
+
+
 def apply_delta(analysis, baseline: dict | None, key=None) -> dict | None:
-    """Mark every file's change against `baseline` and return the delta."""
+    """Mark every file's change against `baseline` and return the delta.
+
+    Also where an unreadable `summary.json` or `census.json` becomes a note: the
+    delta is the first thing a build computes that has the analysis in hand, and
+    a note that appears one build late is a note about a file that has since been
+    rewritten.
+    """
     key = key or (lambda rel: rel)
+    drain_faults(analysis)
     for record in analysis.files:
         record.delta = ""
         record.loc_delta = 0
         record.became = []
     if not baseline:
         return None
-    names = baseline.get("signals") or [name for name, _ in SIGNALS]
+    positions = _signal_positions(baseline.get("signals") or [name for name, _ in SIGNALS])
     before_files: dict = baseline.get("files") or {}
     seen = set()
     added, grown, shrunk = [], [], []
     became: dict[str, list[str]] = {name: [] for name, _ in SIGNALS}
     resolved: dict[str, int] = {name: 0 for name, _ in SIGNALS}
+    unreadable = 0
     for record in analysis.files:
         k = key(record.rel)
         seen.add(k)
@@ -234,26 +432,55 @@ def apply_delta(analysis, baseline: dict | None, key=None) -> dict | None:
             record.delta = "added"
             added.append(record.rel)
             continue
-        old_loc, old_bits = int(old[0]), int(old[1])
+        row = baseline_row(old)
+        if row is None:
+            # The file is in both builds; only the baseline's row is unreadable.
+            # It is therefore neither added nor removed, and no claim about its
+            # signals or its size can be made either way.
+            unreadable += 1
+            continue
+        old_loc, old_bits = row
         change = record.logical_loc - old_loc
         record.loc_delta = change
         if abs(change) >= GROWTH_MIN_LINES and abs(change) >= GROWTH_MIN_FRACTION * max(1, old_loc):
             record.delta = "grown" if change > 0 else "shrunk"
             (grown if change > 0 else shrunk).append((record.rel, change))
         for position, (name, _test) in enumerate(SIGNALS):
-            # A signal the baseline never recorded cannot have been "gained":
-            # comparing against an older summary must not call every file
-            # that carries it new.
-            if name not in names:
+            was_position = positions.get(name)
+            if was_position is None:
+                # A signal the baseline never recorded cannot have been "gained":
+                # comparing against an older summary must not call every file
+                # that carries it new.
                 continue
-            was = bool(old_bits & (1 << names.index(name)))
+            # `now` is read at the *current* bit position and `was` at the
+            # baseline's own, because a baseline written by an older analyzer
+            # can number its signals differently.
+            was = bool(old_bits & (1 << was_position))
             now = bool(bits_now & (1 << position))
             if now and not was:
                 became[name].append(record.rel)
                 record.became.append(name)
             elif was and not now:
                 resolved[name] += 1
-    removed = [(k, int(v[0])) for k, v in before_files.items() if k not in seen]
+    # A file the baseline has and this build does not, biggest first. Its row is
+    # read through the same guard: a truncated row must not raise here either,
+    # and there is no honest size to report for one that cannot be read, so the
+    # file is left out of the list and counted below.
+    removed = []
+    for k, v in before_files.items():
+        if k in seen:
+            continue
+        row = baseline_row(v)
+        if row is None:
+            unreadable += 1
+            continue
+        removed.append((k, row[0]))
+    if unreadable:
+        _note(
+            analysis,
+            f"{unreadable} file(s) in the baseline summary are unreadable (truncated, hand-edited or "
+            "from an older format) and are left out of this delta rather than reported as changed.",
+        )
     removed.sort(key=lambda kv: (-kv[1], kv[0]))
     grown.sort(key=lambda kv: -kv[1])
     shrunk.sort(key=lambda kv: kv[1])
@@ -340,8 +567,10 @@ def analyze_revision(root: str, rev: str, include_noise: bool = False, max_build
         if max_buildings is not None:
             entries = entries[:max_buildings]
         git = read_git_index(root, {e.rel for e in entries}, rev=sha)
-        analysis = analyze(scratch, entries, git, include_noise=include_noise)
-        build_layout(analysis)
+        with stage_clock().measure("metrics"):
+            analysis = analyze(scratch, entries, git, include_noise=include_noise)
+        with stage_clock().measure("layout"):
+            build_layout(analysis)
         # Paths and summaries are relative, but the root identity must be the
         # real repository's for a baseline to be accepted.
         analysis.root = root

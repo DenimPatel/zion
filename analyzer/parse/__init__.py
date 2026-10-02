@@ -26,18 +26,38 @@ from dataclasses import dataclass, field
 
 @dataclass
 class Floor:
-    """One floor of a building: a function, class, heading, cell or section."""
+    """One floor of a building: a function, class, heading, cell or section.
+
+    **One span convention, used by every parser:** ``line`` is the first source
+    line the floor occupies and ``end_line`` is the *last* one, both 1-based and
+    **both inclusive**, so a floor's source is ``lines[line - 1 : end_line]``
+    and its length in lines is always ``end_line - line + 1`` (``loc``).
+
+    A parser that reads a half-open span from its own toolchain -- ``ast``'s
+    ``end_lineno`` is already inclusive, a brace scan's "first line back at base
+    depth" is one *past* the closing brace -- converts **at the point of
+    construction**, so the field never means two things.  ``end_line == 0`` is
+    the one documented exception and means "this format has no line for the
+    floor": a notebook cell's offset would be into the JSON wrapper, which is
+    not code, so a cell floor is numbered 0 and its ``loc`` is the cell's own
+    logical line count rather than a span.
+    """
 
     name: str
     kind: str = "symbol"      # function | class | method | heading | cell | section
     doc: str = ""             # first docstring / first prose line, truncated
-    line: int = 0             # 1-based start line in the source
-    end_line: int = 0
-    loc: int = 0              # lines of source this floor spans
+    line: int = 0             # 1-based first source line (inclusive)
+    end_line: int = 0         # 1-based last source line (INCLUSIVE; see above)
+    loc: int = 0              # lines of source this floor spans: end_line - line + 1
     depth: int = 0            # 0 = top level, 1 = nested (methods inside a class)
     is_entrypoint: bool = False  # a __main__ guard or a function literally named main
     complexity: int = 0       # decision points: If/For/While/Try/BoolOp/comprehension (exact
                               # for Python; a keyword count for brace languages, medium confidence)
+    # True when the parser stopped at a cap and did **not** read to this floor's
+    # real end, so `end_line` is a bound the scan reached rather than a line it
+    # read (see brace.FLOOR_SPAN_CAP).  One unmeasurable floor is that floor's
+    # problem; the file's rating says how many there were.
+    truncated: bool = False
 
 
 @dataclass
@@ -50,7 +70,16 @@ class ParseResult:
     doc_lines: int = 0        # comments + docstrings + prose: "documentation"
     rows: int | None = None   # data files only
     confidence: str = "high"  # high | medium | low
+    # Prose the reader needs: what the parser could not read, in one short
+    # sentence, rather than a silent omission.  A masked-away tail of the file
+    # (an unterminated `/*`), a fraction of floors that hit a span cap, and a
+    # source too large to fingerprint all land here.
     parse_error: str = ""
+    # False when a parser did not read the file to its end -- a construct ran
+    # off the end of the source and everything after it was masked, so what it
+    # reports is what it could see and not what is there.  `confidence` is what
+    # carries the demotion; this says whether the file was read whole.
+    balanced: bool = True
     # Raw import specifiers, resolved to repo paths later in metrics.py (which
     # has the whole file list to resolve against, not just this one file).
     # Python: dotted module names, relative ones kept as literal leading dots
@@ -123,6 +152,10 @@ BRACE_EXTS = {
     ".php", ".scala", ".sc", ".dart", ".m", ".mm", ".groovy", ".sol", ".zig",
 }
 DATA_EXTS = {".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".jsonc", ".parquet"}
+# Stylesheets get a real reader of their own (markup.parse_stylesheet): a
+# `/* … */` comment stripper and one floor per top-level rule, so `#id` stops
+# being counted as a comment and `/* … */` stops being counted as code.
+STYLESHEET_EXTS = {".css", ".scss", ".sass", ".less"}
 
 # Lowercase basenames that carry a known language.
 BASENAME_LANGS = {
@@ -238,6 +271,11 @@ def scan_debt(source: str) -> list[tuple[int, str, str]]:
     return found
 
 
+def _join_note(existing: str, note: str) -> str:
+    """`parse_error` is one short sentence; two reasons are two sentences."""
+    return f"{existing}; {note}"[:200] if existing else note[:200]
+
+
 def parse_text(name: str, source: str) -> ParseResult:
     """Parse a decoded text file.  Never raises."""
     result = _parse_text_inner(name, source)
@@ -246,9 +284,26 @@ def parse_text(name: str, source: str) -> ParseResult:
     if result.language in CODE_LANGUAGES:
         try:
             result.debt = scan_debt(source)
-            from ..clones import fingerprint
+            from ..clones import MAX_SOURCE_BYTES, fingerprint, keywords_for
 
-            result.fingerprints = fingerprint(source)
+            # The language names its own keyword table, so a Go `range` and a
+            # C# `var` are kept as keywords in the language that has them
+            # rather than folded to the same placeholder in one file and not in
+            # the other -- which is what made a genuinely copied block
+            # fingerprint differently from itself across a language boundary.
+            words = keywords_for(result.language)
+            if len(source) > MAX_SOURCE_BYTES:
+                # A generated blob is not a copy-paste candidate, so it
+                # fingerprints to nothing.  Saying so is the difference
+                # between "this building has no twins" and "this building was
+                # never measured", which look identical otherwise.
+                result.parse_error = _join_note(
+                    result.parse_error,
+                    f"source over clones.MAX_SOURCE_BYTES ({MAX_SOURCE_BYTES}): "
+                    f"not fingerprinted for clones",
+                )
+            else:
+                result.fingerprints = fingerprint(source, words)
         except Exception:  # pragma: no cover - extras never break a parse
             pass
     return result
@@ -274,6 +329,10 @@ def _parse_text_inner(name: str, source: str) -> ParseResult:
             from .markup import parse_html
 
             return parse_html(source)
+        if ext in STYLESHEET_EXTS:
+            from .markup import parse_stylesheet
+
+            return parse_stylesheet(source)
         if ext in BRACE_EXTS:
             from .brace import parse_brace
 

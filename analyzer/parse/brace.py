@@ -4,13 +4,23 @@ This is a **heuristic**.  It strips strings, comments and (in js/ts) regex
 literals with a small state machine, tracks brace depth, and regex-matches
 declarations at the shallowest depth that has any.  That is enough to count
 floors and comment ratio honestly; it is not an AST and must not be trusted for
-anything semantic.  Results carry ``confidence="medium"`` to say so out loud,
-and ``"low"`` when a floor's extent could not be bounded (see FLOOR_SPAN_CAP).
+anything semantic.  Results carry ``confidence="medium"`` to say so out loud.
+
+Two failures demote the file to ``confidence="low"`` rather than letting the
+reader believe a shorter floor plan than the file has:
+
+  * a construct that runs off the end of the source (an unterminated ``/*``,
+    a quote with no partner) masks everything after it, so ``balanced`` is
+    ``False`` and ``parse_error`` names it;
+  * every floor hit ``FLOOR_SPAN_CAP``, so nothing could be bounded.  A
+    *fraction* of floors hitting the cap is not the file's fault: each of those
+    floors carries ``Floor.truncated``, and the file names the count.
 """
 
 from __future__ import annotations
 
 import re
+from typing import Callable, NamedTuple
 
 from . import DEBT_MARKER, Floor, ParseResult
 
@@ -51,8 +61,9 @@ METHOD_FORM_LANGS = {"java", "csharp", "cpp", "c", "dart", "groovy", "scala", "k
 # at the next line back at base depth, which costs one line per floor; when
 # the braces never balance it would instead run to EOF and be paid again by the
 # complexity pass, once per floor.  The ceiling makes that a constant per
-# floor.  A body that hits it is reported truncated and the file drops to
-# "low" confidence rather than claiming a span it did not read.
+# floor.  A body that hits it is reported as `Floor.truncated` -- its `end_line`
+# is the line the walk reached, not the line it read to -- and the file says how
+# many floors that was, instead of the whole file being blamed for one of them.
 FLOOR_SPAN_CAP = 2000
 
 # Keywords that a method-form match must not be mistaken for.
@@ -79,12 +90,24 @@ _REGEX_PRECEDING = {
 }
 _WORD_CHARS = "_$"
 
+# A `)` that closes one of these is the end of a *control header*, and a control
+# header is followed by a statement rather than by a second operand: in
+# `if (x) /\{/.test(s)` the `/` opens a regex literal, not a division.  The
+# scanner only knows the closing paren, so it remembers what each `(` was
+# opened behind; that is the whole difference between "a regex" and "a division"
+# here, and getting it wrong leaves the quantifier brace of `/\{/` in the
+# stream, which puts every later declaration one level too deep and deletes it.
+_CONTROL_PAREN = {"if", "elif", "while", "for", "foreach", "with", "switch", "catch"}
+
 
 def _ends_expression(last_char: str, last_word: str) -> bool:
     """True when a `/` here is division rather than the start of a regex.
 
     Whitespace is not part of the answer, so the caller tracks the last
-    non-space character.  An empty one (start of file) may be a regex.
+    non-space character.  An empty one -- the start of the file, or the
+    position just after a control header's `)` -- may be a regex, because a
+    control header is followed by a statement and a statement can begin with
+    one.
     """
     if last_word in _REGEX_PRECEDING:
         return False
@@ -120,15 +143,129 @@ def _regex_end(source: str, start: int) -> int:
     return -1
 
 
-def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], int]:
-    """Return (masked lines, depth at start of each line, pure-comment lines,
-    debt markers written inside comments).
+# --------------------------------------------------------------------------
+# Quoted literals
+# --------------------------------------------------------------------------
+#
+# A template literal's `${…}` is code, and it may hold another template
+# literal.  Scanning a backtick to the next backtick -- which is what this used
+# to do -- closes the *outer* template on the one nested inside `${…}` and then
+# reads the rest of the substitution as code, so `` `a ${`b{`} c` `` leaves the
+# brace depth permanently one too high and every declaration after it reads as
+# nested.  The substitution is therefore consumed as a balanced unit, recursively,
+# so the whole literal is masked and the depth never moves.
+
+
+def _scan_quoted(source: str, i: int, n: int, on_newline: Callable[[], None]) -> int:
+    """Index just past the quoted literal opening at `i`, or -1 if it ran off
+    the end of the file without closing.
+
+    `on_newline` is called once per line the literal crosses, so the masked
+    output keeps its line numbering.  A `'`/`"` string cannot span lines, so a
+    newline ends it (and is consumed, as before); a backtick template can, so
+    the newline is only counted.
+    """
+    quote = source[i]
+    i += 1
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if quote == "`" and ch == "$" and i + 1 < n and source[i + 1] == "{":
+            end = _scan_substitution(source, i + 2, n, on_newline)
+            if end > 0:
+                i = end
+                continue
+            # A `${` that never closes is malformed input: fall back to reading
+            # the template as one flat run of characters rather than guessing.
+            return _scan_to_quote(source, i, n, quote, on_newline)
+        if ch == quote:
+            return i + 1
+        if ch == "\n":
+            on_newline()
+            i += 1
+            if quote != "`":
+                return i
+            continue
+        i += 1
+    return -1
+
+
+def _scan_to_quote(source: str, i: int, n: int, quote: str, on_newline: Callable[[], None]) -> int:
+    """The flat scan: everything up to the next unescaped `quote`."""
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        if ch == "\n":
+            on_newline()
+            i += 1
+            if quote != "`":
+                return i
+            continue
+        i += 1
+    return -1
+
+
+def _scan_substitution(source: str, i: int, n: int, on_newline: Callable[[], None]) -> int:
+    """Index just past the `}` closing a `${…}` substitution, or -1.
+
+    A substitution is an expression, so its braces nest and it may hold further
+    strings.  A newline before the closing brace means this is not a
+    substitution after all (a `$` in prose, a regex), and -1 says so.
+    """
+    depth = 0
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in STRING_QUOTES:
+            end = _scan_quoted(source, i, n, on_newline)
+            if end < 0:
+                return -1
+            i = end
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if not depth:
+                return i + 1
+            depth -= 1
+        elif ch == "\n":
+            return -1
+        i += 1
+    return -1
+
+
+class _Stripped(NamedTuple):
+    """What one masking pass over a source produced."""
+
+    lines: list[str]          # the masked source, one entry per source line
+    depth_at_line: list[int]  # brace depth at the *start* of each line, +1 entry
+    comment_only: set[int]    # lines that carry a comment and no code
+    debt: int                 # debt markers written inside comments
+    unterminated: str         # "" or the construct that ran off the end of the file
+
+
+def _strip(source: str, language: str) -> _Stripped:
+    """Mask strings, comments and js/ts regex literals, and track brace depth.
 
     Strings, comments and js/ts regex literals are replaced by spaces while
     newlines are preserved, so offsets stay aligned with the original source
     and regex matching cannot see a declaration inside a literal.  Braces in a
     regex (`/[{}]/`, `s.replace(/{/g, "")`) must be masked too, or they move the
     depth and drop every declaration after them.
+
+    A construct that runs off the end of the file -- an unterminated `/*`, a
+    quote with no closing partner -- masks everything after it, and everything
+    after it is then *invisible* rather than *absent*.  The pass names it in
+    `unterminated` so the caller can demote the file and say why, rather than
+    reporting the floors it could see as though they were all of them.
     """
     hash_comments = language in {"php", "perl", "shell", "ruby", "python", "r"}
     regex_langs = language in REGEX_LANGS
@@ -136,6 +273,7 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
     depth_at_line: list[int] = []
     comment_only: set[int] = set()
     debt = 0
+    unterminated = ""
 
     depth = 0
     line = 1
@@ -147,6 +285,10 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
     # The last piece of code seen, to tell a regex literal from a division.
     last_char = ""
     last_word = ""
+    # What each open paren was opened behind, and the control keyword a just-
+    # closed one was, so a `/` after `)` can be read as a regex.
+    paren_stack: list[str] = []
+    forced_word = ""
 
     def newline() -> None:
         nonlocal line, line_has_code, line_has_comment
@@ -182,7 +324,11 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
                 if source[i] == "\n":
                     newline()
                 i += 1
-            i += 2
+            if i >= n:
+                # No `*/` anywhere: the rest of the file is inside this comment.
+                unterminated = "block comment"
+            else:
+                i += 2
             debt += len(DEBT_MARKER.findall(source, start, min(i, n)))
             continue
         if ch == "/" and regex_langs and not _ends_expression(last_char, last_word):
@@ -197,43 +343,49 @@ def _strip(source: str, language: str) -> tuple[list[str], list[int], set[int], 
                 i = end
                 continue
         if ch in STRING_QUOTES:
-            quote = ch
-            i += 1
-            while i < n:
-                cur = source[i]
-                if cur == "\\":
-                    i += 2
-                    continue
-                if cur == quote:
-                    i += 1
-                    break
-                if cur == "\n":
-                    # Unterminated string: stop at line end.
-                    newline()
-                    i += 1
-                    if quote != "`":
-                        break
-                    continue
-                i += 1
+            end = _scan_quoted(source, i, n, newline)
+            if end < 0:
+                # A quote with no partner before the end of the file: what
+                # follows is masked, not measured, so the caller must say so.
+                unterminated = unterminated or f"{ch} string"
+                i = n
+            else:
+                i = end
             line_has_code = True
-            last_char = quote
+            last_char = ch
             last_word = ""
             continue
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth = max(0, depth - 1)
+        elif ch == "(":
+            paren_stack.append(last_word)
+        elif ch == ")":
+            closed = paren_stack.pop() if paren_stack else ""
+            if closed in _CONTROL_PAREN:
+                forced_word = closed
         if not ch.isspace():
             line_has_code = True
-            if ch.isalnum() or ch in _WORD_CHARS:
-                last_word += ch
+            if forced_word:
+                # A control header ended here.  What follows it is a statement,
+                # not a second operand, so there is no preceding value for a `/`
+                # to divide: the next one may open a regex.
+                last_word = forced_word
+                last_char = ""
+                forced_word = ""
             else:
-                last_word = ""
-            last_char = ch
+                last_char = ch
+                if ch.isalnum() or ch in _WORD_CHARS:
+                    last_word += ch
+                else:
+                    last_word = ""
         out.append(ch)
         i += 1
 
-    return "".join(out).splitlines(), depth_at_line, comment_only, debt
+    return _Stripped(
+        "".join(out).splitlines(), depth_at_line, comment_only, debt, unterminated
+    )
 
 
 # Relative import/require specifiers only: `import x from 'react'` cannot
@@ -315,7 +467,8 @@ _RE_COMPLEXITY_OPERATOR = re.compile(r"&&|\|\||\?\?")
 
 
 def _complexity_of_lines(masked_lines: list[str], start: int, end: int) -> int:
-    span = masked_lines[max(0, start - 1) : max(0, end - 1)]
+    # `end` is inclusive, so the span is [start - 1, end) of the masked lines.
+    span = masked_lines[max(0, start - 1) : max(0, end)]
     return sum(
         len(_RE_COMPLEXITY_KEYWORD.findall(line)) + len(_RE_COMPLEXITY_OPERATOR.findall(line))
         for line in span
@@ -342,7 +495,13 @@ def _abstractness(masked_lines: list[str], language: str) -> tuple[int, int]:
 
 
 def parse_brace(source: str, language: str) -> ParseResult:
-    masked_lines, depth_at_line, comment_only, debt = _strip(source, language)
+    stripped = _strip(source, language)
+    masked_lines, depth_at_line, comment_only, debt = (
+        stripped.lines,
+        stripped.depth_at_line,
+        stripped.comment_only,
+        stripped.debt,
+    )
 
     lines = source.splitlines()
     blank = sum(1 for line in lines if not line.strip())
@@ -394,33 +553,60 @@ def parse_brace(source: str, language: str) -> ParseResult:
     # -- is extremely common in browser JS, and a strict depth-0 rule reports
     # zero floors for a 1,384-line module.
     confidence = "medium"
+    notes: list[str] = []
     if candidates:
         base = min(depth for depth, _ in candidates)
-        last_line = len(lines) + 1
 
         def block_end(start_line: int) -> tuple[int, bool]:
-            """First line after `start_line` where the body has closed again,
-            and whether the walk stopped at the span cap instead of at EOF.
+            """Last line of the body (inclusive) and whether the walk stopped
+            at the span cap instead of at EOF.
 
             Gives each function a real extent rather than a single line, so an
             interior can show the function body and not just its signature.
+            The returned line is the last one the walk *read*, so a capped
+            floor's `end_line` is a bound and its `truncated` flag says so.
             """
-            limit = min(last_line, start_line + FLOOR_SPAN_CAP)
-            for line_no in range(start_line + 1, limit + 1):
+            limit = min(len(lines), start_line + FLOOR_SPAN_CAP)
+            for line_no in range(start_line + 1, limit + 2):
                 if depth_of(line_no) <= base:
-                    return line_no, False
-            return limit, limit < last_line
+                    # The body closed above: the floor ends on the line before
+                    # the one that is back at base depth.
+                    return min(line_no - 1, limit), False
+            return limit, limit < len(lines)
 
         for depth, floor in candidates:
             if depth != base:
                 continue
             floor.end_line, capped = block_end(floor.line)
-            floor.loc = max(1, floor.end_line - floor.line)
+            floor.truncated = capped
+            floor.loc = max(1, floor.end_line - floor.line + 1)
             floor.complexity = _complexity_of_lines(masked_lines, floor.line, floor.end_line)
             floor.is_entrypoint = floor.name in ("main", "run")
-            if capped:
-                confidence = "low"
             floors.append(floor)
+
+        # One floor that ran past the cap says nothing about the other 199, so
+        # the floor carries `truncated` and the file names the fraction.  Only a
+        # file where *nothing* could be bounded has nothing to report.
+        cut = sum(1 for floor in floors if floor.truncated)
+        if cut:
+            notes.append(
+                f"{cut} of {len(floors)} floors hit FLOOR_SPAN_CAP "
+                f"({FLOOR_SPAN_CAP} lines); their end_line is a bound, not a reading"
+            )
+            if cut == len(floors):
+                confidence = "low"
+
+    # A construct that ran off the end of the file masks everything after it, so
+    # the floors above are the ones the parser could *see*, not the ones that are
+    # there.  That is a fault in the reading, not in the file, and it is the one
+    # case where a brace file's rating is "low" no matter how good the rest was.
+    balanced = not stripped.unterminated
+    if not balanced:
+        notes.append(
+            f"unterminated {stripped.unterminated}: everything after it is masked, "
+            f"so the floors above are only what could be read"
+        )
+        confidence = "low"
 
     class_count, abstract = _abstractness(masked_lines, language)
     is_js = language in ("javascript", "typescript")
@@ -431,6 +617,8 @@ def parse_brace(source: str, language: str) -> ParseResult:
         comment_lines=comment_lines,
         doc_lines=comment_lines,
         confidence=confidence,
+        parse_error="; ".join(notes)[:200],
+        balanced=balanced,
         imports=_relative_imports(source) if is_js else [],
         packages=_bare_packages(source) if is_js else [],
         debt_markers=debt,

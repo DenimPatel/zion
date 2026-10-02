@@ -51,6 +51,36 @@ const BUILDERS = {
 };
 
 /**
+ * The same forms, built for the middle distance (Z-291).
+ *
+ * Two tiers meant the near set was chosen by a hard radius cut, and the
+ * transition was a cliff: one building a shaped tower with a setback and a
+ * crown, the next a plain cube, with nothing in between. A reader in a wide
+ * overview -- the aerial view this viewer is mostly used in -- therefore saw two
+ * kinds of thing and no city.
+ *
+ * `MID_BUILDERS` is the detailed form with a lower part count. The silhouette,
+ * the setback and the crown are what still read when a building is thirty
+ * pixels tall; the window grid and the facade articulation are not, and they are
+ * most of the triangles. Asking for a LOD here, in the registry, rather than as
+ * a special case in the caller's material keeps the answer where the form is
+ * defined.
+ *
+ * Anything absent falls back to the far box, so a new archetype gets a mid tier
+ * for free rather than being dropped to the near tier or to nothing.
+ */
+const MID_BUILDERS = {
+  tower: (THREE) => towerGeometry(THREE, { mid: true }),
+  slab: (THREE) => slabGeometry(THREE, { mid: true }),
+  warehouse: (THREE) => warehouseGeometry(THREE, { mid: true }),
+  silo: (THREE) => siloGeometry(THREE, { mid: true }),
+  monument: (THREE) => monumentGeometry(THREE, { mid: true }),
+  town_hall: (THREE) => townHallGeometry(THREE, { mid: true }),
+  park: (THREE) => parkGeometry(THREE, { mid: true }),
+  ruin: (THREE) => ruinGeometry(THREE, { mid: true }),
+};
+
+/**
  * The distant geometry: a plain box, as before.
  *
  * Silhouette detail is invisible past the LOD radius but the triangles are not,
@@ -67,5 +97,23 @@ export function nearGeometry(THREE, archetype, cache) {
   const build = BUILDERS[archetype] || BUILDERS.warehouse;
   const geometry = build(THREE);
   cache.set(archetype, geometry);
+  return geometry;
+}
+
+/**
+ * Cached per-archetype MID geometry (Z-291), on the same `MASSING_CACHE` the
+ * near tier uses and under its own `mid` map, so the two tiers coexist and a
+ * rebuild that moves the camera between them does not rebuild the form.
+ *
+ * Cached once per archetype and reused across rebuilds for the same reason the
+ * near tier is: cloning a 300-triangle geometry on every camera move is the one
+ * allocation an LOD change must not add.
+ */
+export function midGeometry(THREE, archetype, cache) {
+  if (!cache.mid) cache.mid = new Map();
+  if (cache.mid.has(archetype)) return cache.mid.get(archetype);
+  const build = MID_BUILDERS[archetype];
+  const geometry = build ? build(THREE) : farGeometry(THREE);
+  cache.mid.set(archetype, geometry);
   return geometry;
 }

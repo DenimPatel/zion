@@ -21,17 +21,27 @@
  *
  * Nothing here reads a name except through `host.districtLabel`, which already
  * respects a locked city.
+ *
+ * Nothing here states a colour either. The map is a VIEW over the manifest and
+ * over the same overlay the 3D scene draws, so every colour and every piece of
+ * arrow geometry on it is read from `selection.js` (`MAP_STYLE`), and the two
+ * colours the stylesheet owns are read from the stylesheet at paint time. What
+ * is left here is geometry: where a building is, in the one convention
+ * `host.positionOf` states, and how the projection maps it onto the canvas.
  */
 
-import { LINK_CSS } from './selection.js';
+import { LINK_CSS, MAP_STYLE, flowGeometry, arrowHeadPoints } from './selection.js';
 
 const STORAGE_KEY = 'zion.minimap.collapsed';
 const ZOOM_MIN = 1;
 const ZOOM_MAX = 8;
 const REGION_FILL = ['#141a26', '#18202e', '#1c2536', '#212b3d'];
-const SELECTION = '#ffb347';
-const MATCH = '#f8fafc';
-const NOTE = '#ff5fa2';
+/**
+ * Only reached when the stylesheet that owns the panel's background is not in
+ * the document at all, which is a page with no theme rather than a city with
+ * one. Black is not a viewer colour; it is the absence of the answer.
+ */
+const NO_PANEL = '#000';
 
 function readCollapsed() {
   try {
@@ -59,7 +69,12 @@ export class MiniMap {
    *   buildings()            resident buildings
    *   colourOf(building)     a THREE.Color under the current lens
    *   matches()              Set of matching building ids, or null (no filter)
-   *   positionOf(id)         {x, z, approximate?} for any building id
+   *   positionOf(id)         {x, z, width, depth, approximate?} for any id --
+   *                          the CENTRE of the footprint, and the only
+   *                          statement of where a building is
+   *   buildingRect(id)       optional, {x, z, width, depth}: the footprint's
+   *                          corner. Read if the viewer offers it, and derived
+   *                          from `positionOf` if it does not.
    *   selection()            {kind, building|district} or null
    *   notedIds()             Set of building ids with a note, or null
    *   districtLabel(d)       a display name
@@ -82,6 +97,8 @@ export class MiniMap {
     this.focus = null; // map centre in world units when zoomed in
     this.drag = null;
     this.collapsed = readCollapsed();
+    this._box = null; // the measured backing-store size, owned by `_measure`
+    this._resizeObserver = null; // set by `_observeCanvas`, for the map's life
     this._applyCollapsed();
 
     root.querySelector('.minimap-toggle').addEventListener('click', () => this.toggle());
@@ -118,6 +135,8 @@ export class MiniMap {
     root.addEventListener('keydown', (event) => event.stopPropagation());
 
     this._observeFooter();
+    this._measure();
+    this._observeCanvas();
   }
 
   /** Keep the map clear of the footer, whose height changes as it wraps. */
@@ -142,6 +161,10 @@ export class MiniMap {
     document.body.classList.toggle('minimap-open', !this.collapsed);
     const button = this.root.querySelector('.minimap-toggle');
     if (button) button.setAttribute('aria-expanded', String(!this.collapsed));
+    // Toggling the class IS the change, so this is a command and not a read:
+    // measure now, so the first frame after the map comes back is drawn into a
+    // backing store that already matches it.
+    this._measure();
   }
 
   setZoom(zoom, around) {
@@ -162,18 +185,58 @@ export class MiniMap {
   // -------------------------------------------------------------------------
 
   _size() {
+    if (!this._box) this._measure();
+    // Folded away, there is no box: report the placeholder rather than throw,
+    // so a pointer event that arrives during the fold is a no-op.
+    return this._box || { width: 1, height: 1, ratio: 1, cssWidth: 1, cssHeight: 1 };
+  }
+
+  /**
+   * The one place the canvases are resized, and the one that says so.
+   *
+   * Reassigning `canvas.width` allocates a new backing store and blanks it, so
+   * the cached plan on `this.background` is gone with it and `dirty` has to be
+   * set again. That is why the mutation cannot live inside `_size()`, which
+   * every frame, every wheel tick and every pointer move reads: a read that can
+   * throw away a drawn plan is a read with a side effect nobody asked for.
+   *
+   * A zero CSS box is deliberately NOT honoured. Folding the map away is
+   * `display: none`, and resizing to 1x1 and back again cost two allocations of
+   * both canvases and two full redraws of the plan -- to be discarded, because
+   * the map is folded and drawing nothing is correct. The observer below reports
+   * the real size the moment it comes back.
+   */
+  _measure() {
     const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.round(rect.width * ratio));
     const height = Math.max(1, Math.round(rect.height * ratio));
-    if (this.canvas.width !== width || this.canvas.height !== height) {
-      this.canvas.width = width;
-      this.canvas.height = height;
-      this.background.width = width;
-      this.background.height = height;
-      this.dirty = true;
-    }
-    return { width, height, ratio, cssWidth: rect.width, cssHeight: rect.height };
+    // The ratio the map is actually drawn at, which is the only one that can
+    // convert a line width in CSS pixels into backing-store pixels.
+    this._box = { width, height, ratio: width / rect.width, cssWidth: rect.width, cssHeight: rect.height };
+    if (this.canvas.width === width && this.canvas.height === height) return;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.background.width = width;
+    this.background.height = height;
+    this.dirty = true;
+  }
+
+  /**
+   * The map's box changes from the footer reflowing, the viewport changing and
+   * the map being folded, so the size is observed rather than discovered by the
+   * next reader. A `ResizeObserver` callback runs before the next paint, so the
+   * map is never drawn into a store that no longer matches its CSS box.
+   */
+  _observeCanvas() {
+    const measure = () => this._measure();
+    // Kept on the instance: an observer with a live observation is reachable
+    // from the node it watches, but holding it is what says this belongs to the
+    // map for as long as the map is on the page.
+    this._resizeObserver = 'ResizeObserver' in window ? new ResizeObserver(measure) : null;
+    if (this._resizeObserver) this._resizeObserver.observe(this.canvas);
+    window.addEventListener('resize', measure);
   }
 
   /** World window currently mapped onto the canvas: [x, z, w, h]. */
@@ -188,32 +251,84 @@ export class MiniMap {
     return [centre.x - size / 2, centre.z - size / 2, size, size];
   }
 
+  /**
+   * The whole projection, in one object: the world->canvas scale and offset, the
+   * backing-store size, and the ratio between them.
+   *
+   * `ratio` is carried here rather than recomputed at each call site from
+   * `getBoundingClientRect()`. Four of the five readers of this object draw CSS
+   * pixels -- a line width, a disc radius, an arrowhead -- and all of them need
+   * to know how many backing-store pixels a CSS pixel is. When that was derived
+   * separately in four places, dropping it from this object was the kind of
+   * omission that reads as a NaN three calls away.
+   */
   _transform() {
-    const { width, height } = this._size();
+    const { width, height, ratio } = this._size();
     const [wx, wz, ww, wh] = this._window();
     const scale = Math.min(width / ww, height / wh);
     const ox = (width - ww * scale) / 2 - wx * scale;
     const oz = (height - wh * scale) / 2 - wz * scale;
-    return { scale, ox, oz, width, height };
+    return { scale, ox, oz, width, height, ratio };
   }
 
   toCanvas(x, z, t = this._transform()) {
     return [x * t.scale + t.ox, z * t.scale + t.oz];
   }
 
-  /** Canvas event -> world ground point. */
+  /**
+   * Canvas event -> world ground point.
+   *
+   * The rect is read here, not cached: an event carries a viewport coordinate
+   * and the only way to know where that is in the box is to ask the box, and
+   * asking changes nothing. The ratio is the measured one, so a pointer and a
+   * drawn pixel cannot disagree about the scale.
+   */
   toWorld(event) {
     const rect = this.canvas.getBoundingClientRect();
     const t = this._transform();
-    const ratio = t.width / Math.max(1, rect.width);
-    const cx = (event.clientX - rect.left) * ratio;
-    const cz = (event.clientY - rect.top) * ratio;
+    const cx = (event.clientX - rect.left) * t.ratio;
+    const cz = (event.clientY - rect.top) * t.ratio;
     return { x: (cx - t.ox) / t.scale, z: (cz - t.oz) / t.scale };
   }
 
   _cameraGround() {
     const position = this.host.camera.position;
     return { x: position.x, z: position.z };
+  }
+
+  /**
+   * A building's ground rectangle AND its centre, from one accessor.
+   *
+   * This map used to hold two coordinate conventions at once. The rectangle was
+   * re-derived from the raw record -- the footprint's corner, `building.x` and
+   * `building.y` -- while the note pin, the filter dot and the selection ring
+   * all came from `host.positionOf`, which reports the CENTRE. A record whose
+   * `y` is the plan's z and whose `width`/`depth` are the footprint's extents
+   * makes those two agree arithmetically, so nothing was misplaced today, and
+   * that is exactly the problem: the agreement was a coincidence of arithmetic
+   * that no check asserted and that any future change to `positionOf` would
+   * silently break. Both marks now come out of the one accessor, so the
+   * rectangle is the accessor's centre less half its own extents and the ring is
+   * the accessor's centre, and the two cannot come apart.
+   *
+   * `host.buildingRect(id)` is preferred when the viewer offers it, so the
+   * footprint's corner can be stated once next to the rest of the geometry.
+   * Everything returned here is the same `{x, z, width, depth}` either way.
+   */
+  buildingRect(id) {
+    const point = this.host.buildingRect ? this.host.buildingRect(id) : this.host.positionOf(id);
+    if (!point) return null;
+    const width = point.width || 4;
+    const depth = point.depth || 4;
+    return {
+      x: point.x - width / 2,
+      z: point.z - depth / 2,
+      width,
+      depth,
+      cx: point.x,
+      cz: point.z,
+      approximate: point.approximate,
+    };
   }
 
   districtAt(point) {
@@ -308,6 +423,55 @@ export class MiniMap {
   // Drawing
   // -------------------------------------------------------------------------
 
+  /**
+   * The colour behind the plan, read from the stylesheet that declares it.
+   *
+   * The map used to carry a fourth copy of the panel's own background. It is
+   * read once, lazily, because a computed-style read forces a layout and the
+   * plan is redrawn far more often than the theme is.
+   */
+  _panelColour() {
+    if (this._panel === undefined) {
+      const value = getComputedStyle(this.root).getPropertyValue(MAP_STYLE.panelProperty);
+      const trimmed = value && value.trim() ? value.trim() : '';
+      this._panel = trimmed || NO_PANEL;
+    }
+    return this._panel;
+  }
+
+  /**
+   * The five grade letters, in the colours `hud.css` paints `.grade-A` ..
+   * `.grade-F` with.
+   *
+   * The map used to keep its own copy of those five hexes, which is how the
+   * letter on a plan and the badge on a folder row could end up different
+   * colours with nothing anywhere saying so. The class names live in
+   * `MAP_STYLE`; the colours are read out of the sheet through a probe, once,
+   * when the plan is first painted. A grade the sheet does not answer for is
+   * not drawn rather than drawn in a colour this file made up.
+   */
+  _gradeColours() {
+    if (this._grades) return this._grades;
+    const probe = document.createElement('span');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;opacity:0;pointer-events:none';
+    const colours = {};
+    try {
+      this.root.appendChild(probe);
+      for (const [letter, className] of Object.entries(MAP_STYLE.gradeClass)) {
+        probe.className = className;
+        const colour = getComputedStyle(probe).backgroundColor;
+        if (colour) colours[letter] = colour;
+      }
+    } finally {
+      // A probe left inside the panel would be a hidden node in the map's own
+      // box forever, so it comes out even if a computed style read throws.
+      probe.remove();
+    }
+    this._grades = colours;
+    return colours;
+  }
+
   /** Called every frame; redraws at ~20 Hz, the background only when dirty. */
   update(now) {
     if (this.collapsed || this.root.hidden) return;
@@ -338,9 +502,9 @@ export class MiniMap {
     const host = this.host;
     const manifest = host.manifest;
     const ctx = this.background.getContext('2d');
-    const ratio = t.width / Math.max(1, this.canvas.getBoundingClientRect().width || 1);
+    const ratio = t.ratio;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#070a12';
+    ctx.fillStyle = this._panelColour();
     ctx.fillRect(0, 0, t.width, t.height);
 
     const rect = (r, fill) => {
@@ -368,8 +532,8 @@ export class MiniMap {
     const hall = manifest.cityHall;
     if (hall && hall.centre) {
       const [hx, hz] = this.toCanvas(hall.centre[0], hall.centre[1], t);
-      ctx.fillStyle = 'rgba(217,164,65,0.28)';
-      ctx.strokeStyle = 'rgba(217,164,65,0.8)';
+      ctx.fillStyle = MAP_STYLE.hallFill;
+      ctx.strokeStyle = MAP_STYLE.hallStroke;
       ctx.lineWidth = ratio;
       ctx.beginPath();
       ctx.arc(hx, hz, Math.max(3 * ratio, (hall.plazaRadius || 10) * t.scale * 0.8), 0, Math.PI * 2);
@@ -400,16 +564,20 @@ export class MiniMap {
       rect(district.rect, fill);
     }
 
-    // Buildings, where they are big enough to be more than noise.
+    // Buildings, where they are big enough to be more than noise. The rectangle
+    // comes from `buildingRect`, so it is the accessor's own centre less half
+    // its own extents -- the same point the ring, the pin and the dot use.
     const matches = host.matches();
     for (const building of buildings) {
-      const w = (building.width || 4) * t.scale;
-      const d = (building.depth || 4) * t.scale;
+      const rect = this.buildingRect(building.id);
+      if (!rect) continue;
+      const w = rect.width * t.scale;
+      const d = rect.depth * t.scale;
       if (w < 0.6 && d < 0.6) continue;
       const colour = colours.get(building.id);
       if (!colour) continue;
       const dim = matches && !matches.has(building.id);
-      const [x, z] = this.toCanvas(building.x || 0, building.y || 0, t);
+      const [x, z] = this.toCanvas(rect.x, rect.z, t);
       ctx.fillStyle = dim ? 'rgba(60,64,72,0.7)' : `#${colour.getHexString()}`;
       ctx.fillRect(x, z, Math.max(w, 0.8), Math.max(d, 0.8));
     }
@@ -417,7 +585,7 @@ export class MiniMap {
     // Filter matches: bright dots, so a handful of hits in a large city can
     // still be found. Non-resident matches sit at their district's centre.
     if (matches && matches.size) {
-      ctx.fillStyle = MATCH;
+      ctx.fillStyle = MAP_STYLE.match;
       const radius = Math.max(1.4, 1.6 * ratio);
       let drawn = 0;
       for (const id of matches) {
@@ -431,13 +599,16 @@ export class MiniMap {
       }
     }
 
-    // Folder grades, where the plate is big enough to carry a letter.
+    // Folder grades, where the plate is big enough to carry a letter, in the
+    // colours the stylesheet paints the grade badges with.
     if (host.gradesShown && host.gradesShown()) {
-      const GRADE = { A: '#3ddc84', B: '#a3d65c', C: '#e6c34a', D: '#ff9a2e', F: '#ff4d5e' };
+      const GRADE = this._gradeColours();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       for (const district of manifest.districts || []) {
         if (!district.grade) continue;
+        const fill = GRADE[district.grade];
+        if (!fill) continue;
         const [x, z, w, h] = district.rect;
         const size = Math.min(w, h) * t.scale;
         if (size < 16 * ratio) continue;
@@ -445,9 +616,13 @@ export class MiniMap {
         const font = Math.min(18 * ratio, size * 0.45);
         ctx.font = `700 ${font}px system-ui, sans-serif`;
         ctx.lineWidth = 3 * ratio;
-        ctx.strokeStyle = 'rgba(7,10,18,0.85)';
+        // The outline is the panel's own colour, held back, so the letter reads
+        // over a bright plate without a second hex to keep in step.
+        ctx.globalAlpha = MAP_STYLE.gradeOutlineAlpha;
+        ctx.strokeStyle = this._panelColour();
         ctx.strokeText(district.grade, cx, cz);
-        ctx.fillStyle = GRADE[district.grade] || '#ccc';
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = fill;
         ctx.fillText(district.grade, cx, cz);
       }
     }
@@ -459,21 +634,25 @@ export class MiniMap {
         const point = host.positionOf(id);
         if (!point) continue;
         const [x, z] = this.toCanvas(point.x, point.z, t);
-        this._pin(ctx, x, z, NOTE, ratio);
+        this._pin(ctx, x, z, MAP_STYLE.note, ratio);
       }
     }
 
-    // The selection: a ring around a building, an outline around a folder.
+    // The selection: a ring around a building, an outline around a folder. The
+    // ring is the building's centre and its rectangle is drawn from that same
+    // centre, so the two can never be a half-footprint apart.
     const selection = host.selection();
     if (selection) {
-      ctx.strokeStyle = SELECTION;
+      ctx.strokeStyle = MAP_STYLE.selection;
       ctx.lineWidth = 1.6 * ratio;
       if (selection.kind === 'building' && selection.building) {
-        const b = selection.building;
-        const [x, z] = this.toCanvas((b.x || 0) + (b.width || 4) / 2, (b.y || 0) + (b.depth || 4) / 2, t);
-        ctx.beginPath();
-        ctx.arc(x, z, 5 * ratio, 0, Math.PI * 2);
-        ctx.stroke();
+        const rect = this.buildingRect(selection.building.id);
+        if (rect) {
+          const [x, z] = this.toCanvas(rect.cx, rect.cz, t);
+          ctx.beginPath();
+          ctx.arc(x, z, 5 * ratio, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       } else {
         const target = selection.district || selection.region;
         if (target && target.rect) {
@@ -487,19 +666,18 @@ export class MiniMap {
   _drawFlows(ctx, t) {
     const flows = this.host.flows ? this.host.flows() : [];
     if (!flows.length) return;
-    const ratio = t.width / Math.max(1, this.canvas.getBoundingClientRect().width || 1);
+    const ratio = t.ratio;
     const heaviest = Math.max(1, ...flows.map((f) => f.weight));
     for (const flow of flows) {
       const [ax, az] = this.toCanvas(flow.from.x, flow.from.z, t);
       const [bx, bz] = this.toCanvas(flow.to.x, flow.to.z, t);
-      const dx = bx - ax;
-      const dz = bz - az;
-      const length = Math.hypot(dx, dz);
-      if (length < 4) continue;
-      const nx = -dz / length;
-      const nz = dx / length;
-      const mx = (ax + bx) / 2 + nx * length * 0.18;
-      const mz = (az + bz) / 2 + nz * length * 0.18;
+      // The bend and the normal come from `flowGeometry`, shared with the 3D
+      // plan view's arrows: the two renderers now say the same thing about
+      // which way round a folder-to-folder relationship curves.
+      const g = flowGeometry({ x: ax, z: az }, { x: bx, z: bz });
+      if (g.length < 4) continue;
+      const mx = (ax + bx) / 2 + g.nx * g.bend;
+      const mz = (az + bz) / 2 + g.nz * g.bend;
       ctx.strokeStyle = flow.violates ? LINK_CSS.violation : LINK_CSS.out;
       ctx.fillStyle = ctx.strokeStyle;
       ctx.lineWidth = (0.8 + 2 * Math.sqrt(flow.weight / heaviest)) * ratio;
@@ -507,13 +685,15 @@ export class MiniMap {
       ctx.moveTo(ax, az);
       ctx.quadraticCurveTo(mx, mz, bx, bz);
       ctx.stroke();
-      // Arrowhead along the curve's end tangent.
+      // The head sits on the curve's end tangent, which for a quadratic is
+      // exactly `end - control`: the same tangent the 3D cone is aligned to.
       const angle = Math.atan2(bz - mz, bx - mx);
-      const head = 5 * ratio;
+      const head = MAP_STYLE.flow.arrowSize * ratio;
+      const [tip, left, right] = arrowHeadPoints(bx, bz, angle, head);
       ctx.beginPath();
-      ctx.moveTo(bx, bz);
-      ctx.lineTo(bx - Math.cos(angle - 0.45) * head, bz - Math.sin(angle - 0.45) * head);
-      ctx.lineTo(bx - Math.cos(angle + 0.45) * head, bz - Math.sin(angle + 0.45) * head);
+      ctx.moveTo(tip[0], tip[1]);
+      ctx.lineTo(left[0], left[1]);
+      ctx.lineTo(right[0], right[1]);
       ctx.closePath();
       ctx.fill();
     }
@@ -534,9 +714,11 @@ export class MiniMap {
     const host = this.host;
     const mode = host.mode();
     if (mode === 'interior') return;
-    const ratio = t.width / Math.max(1, this.canvas.getBoundingClientRect().width || 1);
-    ctx.strokeStyle = '#8fd6ff';
-    ctx.fillStyle = 'rgba(143,214,255,0.18)';
+    const ratio = t.ratio;
+    // The camera mark's blue is the downtown accent, read out of `city.js` by
+    // the shared table rather than typed here a third time.
+    ctx.strokeStyle = MAP_STYLE.camera;
+    ctx.fillStyle = MAP_STYLE.cameraFill;
     ctx.lineWidth = 1.4 * ratio;
     if (mode === 'top') {
       const [x, z, w, h] = host.visibleRect();
@@ -568,7 +750,7 @@ export class MiniMap {
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = '#8fd6ff';
+    ctx.fillStyle = MAP_STYLE.camera;
     ctx.beginPath();
     ctx.arc(px, pz, 3 * ratio, 0, Math.PI * 2);
     ctx.fill();

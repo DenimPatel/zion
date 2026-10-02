@@ -36,6 +36,11 @@
  */
 
 import { mergeParts, tag, PART_FIXED } from './primitives.js';
+// `GROUND_LIFT` is how far off a surface a flat mark has to sit to survive
+// depth precision at range, and `city.js` owns that number -- it used to be
+// restated here as a second 0.3. The two colours below are read out of
+// `city.js` for the same reason: the 3D city and the flat map are one city.
+import { ARCHETYPE_COLORS, GROUND_LIFT, LENS_BANDS } from './city.js';
 
 export const LINK_COLOURS = {
   out: 0x4da3ff,
@@ -49,6 +54,11 @@ export const LINK_COLOURS = {
 /** A packed 0xRRGGBB as a CSS colour, for the 2D canvas and the on-screen key. */
 function cssColour(hex) {
   return `#${hex.toString(16).padStart(6, '0')}`;
+}
+
+/** The same packed colour at a given alpha, so a tint is never re-typed. */
+function cssAlpha(hex, alpha) {
+  return `rgba(${(hex >> 16) & 255},${(hex >> 8) & 255},${hex & 255},${alpha})`;
 }
 
 /** The same colours as CSS, keyed by the same ids. */
@@ -79,14 +89,108 @@ export const LINK_BUDGET = {
 
 const MAX_RINGS = 60;
 const MAX_FLOOD = 160;
-// Ground marks sit this far above the district plate (itself 3 cm above the
-// plinth). A few centimetres is lost to depth precision at a few hundred
-// metres with a 0.5 m near plane, and the mark z-fights into the pavement.
-const GROUND_LIFT = 0.3;
 // Flood colours by hop: 1 (imports it directly) is the deepest.
 export const IMPACT_COLOURS = [0x7b3fe4, 0x9a6cf0, 0xb89af5, 0xd6c6fa];
 export const IMPACT_HOPS = IMPACT_COLOURS.length;
 export const IMPACT_CSS = IMPACT_COLOURS.map(cssColour);
+
+/**
+ * The map's palette and the map's geometry, in one table, for the 3D overlay
+ * above and the 2D minimap that draws a view of the same city.
+ *
+ * The minimap used to declare its own copy of the selection amber, its own copy
+ * of the five grade hexes that `hud.css` paints `.grade-A`..`.grade-F` with, its
+ * own copy of the camera mark's blue, its own copy of the panel background, and
+ * its own derivation of the plan arrows' bend and arrowhead. Five values, five
+ * owners, and nothing to stop one of them being edited without the others. It
+ * even imported `LINK_CSS` from here and then typed out the same amber again
+ * one line later, which is the shape of the whole problem.
+ *
+ * Two rules keep this table from becoming the next place that drifts:
+ *
+ *   1. A value lives HERE only when one place in the viewer owns it. The
+ *      camera blue is read out of `city.js` rather than re-typed, because
+ *      `city.js` already owns it as the top of the downtown lens ramp.
+ *   2. A value the STYLESHEET owns is named here by its class or custom
+ *      property and read from the sheet at paint time -- `gradeClass` and
+ *      `panelProperty` are names, not colours. Copying a hex out of a
+ *      stylesheet into JavaScript is how the two stop agreeing, and there is no
+ *      test that notices a colour that simply stopped being drawn.
+ */
+export const MAP_STYLE = {
+  /** The selection's own amber: the same one every arc into the selection is. */
+  selection: LINK_CSS.in,
+  /** The camera mark and its cone, in the blue the downtown lens grades to. */
+  camera: cssColour(LENS_BANDS.downtown[0].to),
+  cameraFill: cssAlpha(LENS_BANDS.downtown[0].to, 0.18),
+  /** A filter match: the brightest thing on the plan, so a few hits are findable. */
+  match: '#f8fafc',
+  /**
+   * City Hall's plaza disc, the landmark's own colour from `city.js` at the two
+   * alphas the flat map needs. The 3D plaza and the 2D disc are one landmark.
+   */
+  hallFill: cssAlpha(ARCHETYPE_COLORS.town_hall, 0.28),
+  hallStroke: cssAlpha(ARCHETYPE_COLORS.town_hall, 0.8),
+  /**
+   * A note pin, the same pink as the pin `city.js` stands on the roof. It is
+   * read from here rather than from `city.js` because the pin's colour there is
+   * a literal inside a method rather than an exported constant; that is a
+   * one-line export in `city.js` and this is the place it should be read from.
+   */
+  note: '#ff5fa2',
+  /** The five grade letters, by the class `hud.css` paints them with. */
+  gradeClass: { A: 'grade-A', B: 'grade-B', C: 'grade-C', D: 'grade-D', F: 'grade-F' },
+  /** The panel background, by the custom property `hud.css` declares it in. */
+  panelProperty: '--panel-solid',
+  /** What the grade letter's outline is painted in, as a fraction of the panel. */
+  gradeOutlineAlpha: 0.85,
+  /**
+   * The plan arrow's shape. The 2D map and the 3D plan view draw the same
+   * relationship twice, in two different renderers, from two sets of numbers
+   * that were kept in step by hand.
+   */
+  flow: {
+    bend: 0.18, // fraction of the span, to the RIGHT of the direction of travel
+    arrowSpread: 0.45, // half-angle of the 2D head, in radians
+    arrowSize: 5, // head length in CSS pixels, before the pixel ratio
+  },
+};
+
+/**
+ * The plan arrow's shape, derived once for both of the places that draw it.
+ *
+ * `PlanFlows` sweeps a tube and a cone; the minimap strokes a quadratic and
+ * fills a triangle. Both bend to the right of the direction of travel, so A->B
+ * and B->A separate on screen rather than lying on top of each other, and both
+ * take the head from the curve's own end tangent rather than from the chord.
+ */
+export function flowGeometry(from, to) {
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  const length = Math.hypot(dx, dz);
+  return {
+    dx,
+    dz,
+    length,
+    bend: length * MAP_STYLE.flow.bend,
+    // The right-hand normal of travel. Zero for a zero-length flow rather than
+    // NaN, so a caller that forgets the length guard still draws nothing.
+    nx: length ? -dz / length : 0,
+    nz: length ? dx / length : 0,
+  };
+}
+
+/**
+ * The three points of a 2D arrowhead, from the angle its curve arrives at.
+ * `angle` is the end tangent: for a quadratic that is exactly `end - control`.
+ */
+export function arrowHeadPoints(x, z, angle, size, spread = MAP_STYLE.flow.arrowSpread) {
+  return [
+    [x, z],
+    [x - Math.cos(angle - spread) * size, z - Math.sin(angle - spread) * size],
+    [x - Math.cos(angle + spread) * size, z - Math.sin(angle + spread) * size],
+  ];
+}
 
 /** The largest weight in a list, without spreading a long array into Math.max. */
 function heaviest(entries, of) {
@@ -113,17 +217,39 @@ function linkRow(id, total, drawn, extra) {
 }
 
 /**
+ * Every overlay that has been constructed and not disposed, in order.
+ *
+ * This replaces a module-level `let lastSummary` that every overlay wrote to.
+ * Two overlays alive at once -- a selection and something else drawn into the
+ * same scene -- meant the second one's `_commit` overwrote the first one's, and
+ * the first one's `clear()` set it to `null` while the second was still on
+ * screen. The key then rendered a summary that belonged to an overlay nobody
+ * was looking at, or no summary at all for one that was: a state bug, and it
+ * produced wrong output rather than slow output. The summary belongs to the
+ * overlay that drew it, and this registry only says which overlays are alive.
+ */
+const overlays = [];
+
+/**
  * What the current selection is connected to, as plain data for the key: one
  * row per relationship type, with the colour it was drawn in, how many it had,
  * how many were drawn, and whether the cap bit -- plus the blast radius the
  * record itself reports, which is exact and is never the same number as the
  * flood map, because the flood is drawn to `IMPACT_HOPS` hops and `MAX_FLOOD`
  * discs. `null` when nothing is selected.
+ *
+ * `linkSummary(overlay)` is that overlay's own summary and is the only
+ * unambiguous answer. With no argument this reports the newest live summary,
+ * which is the one the reader can see, and is what the viewer has always
+ * called: there is one overlay, so there is nothing to choose between. A caller
+ * that knows which overlay it means should say so rather than take the newest.
  */
-let lastSummary = null;
-
-export function linkSummary() {
-  return lastSummary;
+export function linkSummary(overlay) {
+  if (overlay) return overlay.summary || null;
+  for (let i = overlays.length - 1; i >= 0; i--) {
+    if (overlays[i].summary) return overlays[i].summary;
+  }
+  return null;
 }
 
 /**
@@ -203,6 +329,15 @@ export class SelectionOverlay {
     scene.add(this.group);
     this.hidden = new Set(); // layer names switched off in the City Guide
     this.summary = null;
+    overlays.push(this);
+  }
+
+  /** Take this overlay out of the scene and out of `linkSummary`'s registry. */
+  dispose() {
+    this.clear();
+    const at = overlays.indexOf(this);
+    if (at >= 0) overlays.splice(at, 1);
+    if (this.group.parent) this.group.parent.remove(this.group);
   }
 
   clear() {
@@ -212,13 +347,11 @@ export class SelectionOverlay {
       if (child.material) child.material.dispose();
     }
     this.summary = null;
-    lastSummary = null;
   }
 
-  /** Keep the legacy `summary` property and the key's data in step. */
+  /** The summary belongs to this overlay; `linkSummary()` reads it off us. */
   _commit(summary) {
     this.summary = summary;
-    lastSummary = summary;
   }
 
   setLayerVisible(name, visible) {
@@ -560,17 +693,16 @@ export class PlanFlows {
     const parts = { out: [], violation: [] };
     for (const flow of this.flows) {
       const { from, to } = flow;
-      const dx = to.x - from.x;
-      const dz = to.z - from.z;
-      const length = Math.hypot(dx, dz);
+      // The bend, the normal and the length come from `flowGeometry`, the same
+      // derivation the 2D minimap arrow uses, so the arrow on the plan and the
+      // arrow in the corner cannot disagree about which way round the curve is.
+      const { dx, dz, length, bend, nx, nz } = flowGeometry(from, to);
       if (length < 1) continue;
-      // Bend to the right of the direction of travel: A->B and B->A separate.
-      const nx = -dz / length;
-      const nz = dx / length;
-      const bend = length * 0.18;
       // On the ground, drawn over everything (depthTest off): lifted above
       // the skyline instead, perspective would shift each arrow away from
       // the folders it joins, the further from the plan's centre the more.
+      // The floor is `plinthTop(level) + 1` because `centreOf` returns a
+      // district's centre, and the plinth is what a district stands on.
       const y = Math.max(from.y || 0, to.y || 0) + height;
       const radius = Math.max(0.6, span * 0.0025) * (0.6 + 1.6 * Math.sqrt(flow.weight / heaviest));
       // Stop short of the centres so the arrowhead lands beside the label.

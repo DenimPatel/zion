@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import math
 
+from .history import baseline_row
+
 # How much each signal counts, in "one file fully flagged" units.
 WEIGHTS = {
     "hotspot": 1.0,
@@ -169,7 +171,10 @@ def at_baseline(records, baseline: dict | None, key=None) -> dict | None:
     generate from an older format, so every per-file entry is taken apart
     defensively: anything that is not a two-number sequence is skipped rather
     than raising out of a report or a manifest. A file whose row is unreadable
-    is simply not in the grade.
+    is simply not in the grade. The row is read through
+    ``history.baseline_row`` -- the same reader ``history.apply_delta`` uses --
+    because a baseline has exactly one shape and one reader has to agree on
+    which rows of it are readable.
     """
     if not baseline:
         return None
@@ -182,12 +187,9 @@ def at_baseline(records, baseline: dict | None, key=None) -> dict | None:
     for record in records:
         if not gradable(record):
             continue
-        old = before.get(key(record.rel))
-        if not isinstance(old, (list, tuple)) or len(old) < 2:
+        row = baseline_row(before.get(key(record.rel)))
+        if row is None:
             continue
-        try:
-            loc, bits = int(old[0]), int(old[1])
-        except (TypeError, ValueError):
-            continue
+        loc, bits = row
         rows.append((record.rel, loc, {name for i, name in enumerate(names) if bits & (1 << i)}))
     return grade(rows)

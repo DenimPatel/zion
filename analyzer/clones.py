@@ -58,8 +58,10 @@ _KEYWORDS = frozenset(
 # Go `range` loop variable, a Java `record`, a C# `var`) is not folded to `I` in
 # one language and kept in another: the same copied block would then fingerprint
 # differently from itself.  `keywords_for` picks a language's table; each one
-# already carries `_KEYWORDS`, and no caller names a language yet, so
-# `fingerprint` normalises every file with `_KEYWORDS` alone.
+# already carries `_KEYWORDS`, and `parse_text` names the language it just
+# parsed, so every file is normalised with its own table rather than the shared
+# one.  Languages with no table here (css, json, …) fall back to `_KEYWORDS`,
+# which is the right default for them: they have no keywords of their own.
 _LANGUAGE_KEYWORDS = {
     "go": """
         break case chan const continue default defer else fallthrough for func go goto if import
@@ -213,7 +215,8 @@ def finalize_clones(analysis) -> list[tuple[str, str, float, int]]:
     The set is ranked by shared fingerprints and then cut to `MAX_PAIRS`, so a
     repository where every file is the same file still emits its strongest
     pairs; the size of the tail is left on the analysis as
-    `clone_pairs_truncated`, and the files too large to fingerprint as
+    `clone_pairs_truncated`, the partners each file lost to `MAX_PARTNERS` as
+    `clone_partners`, and the files too large to fingerprint as
     `clone_oversized_sources`.
     """
     files = [f for f in analysis.files if _eligible(f)]
@@ -244,14 +247,33 @@ def finalize_clones(analysis) -> list[tuple[str, str, float, int]]:
         pairs = pairs[:MAX_PAIRS]
 
     by_rel = {f.rel: f for f in analysis.files}
+    # `MAX_PARTNERS` is the second of this module's two caps and it used to cut
+    # `record.clone_of` with nothing recorded, so a file drawn with eight twins
+    # and a file drawn with every twin it has looked the same in the city.
+    #
+    # The population is `pairs` -- already ranked and already cut to `MAX_PAIRS`,
+    # which `clone_pairs_truncated` discloses -- so what is counted here is
+    # exactly "partners this file has among the pairs that survived the pair
+    # cap, minus the eight drawn", with no second pass over the fingerprints.
+    # A pair the pair cap already removed is NOT counted as a dropped partner:
+    # it is a dropped pair, and the two caps are told apart rather than summed
+    # into one number that means neither.
+    per_file: dict[str, dict] = {}
     for a, b, ratio, count in pairs:
         for this, other in ((a, b), (b, a)):
             record = by_rel[this]
+            row = per_file.setdefault(this, {"kept": 0, "dropped": 0})
             if len(record.clone_of) < MAX_PARTNERS:
                 record.clone_of.append((other, ratio))
+                row["kept"] += 1
+            else:
+                row["dropped"] += 1
             record.is_clone = True
     analysis.clones = pairs
     analysis.clone_pairs_truncated = truncated
+    analysis.clone_partners = {
+        rel: row for rel, row in per_file.items() if row["dropped"]
+    }
     analysis.clone_oversized_sources = _oversized(analysis)
     analysis.flags.clones = bool(pairs)
     # The fingerprints were only a scratch pad; do not carry them into emit.

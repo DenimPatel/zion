@@ -6,8 +6,12 @@
     python3 zion.py serve  <repo>            # build if needed, serve, open
     python3 zion.py report <repo>            # architect's report (Markdown/JSON), CI gate
     python3 zion.py bench  generate          # synthetic repo for 50k testing
+    python3 zion.py selftest [--check]       # derive the viewer's self-test total
 
 Pure standard library.  No npm, no Node, no third-party packages.
+
+Analyzing never writes into the analyzed repository: `build` and `serve` both
+write to `-o DIR` when it is given and to `cache_dir_for(repo)` when it is not.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +81,59 @@ def human_bytes(value: int) -> str:
 
 def human_int(value: int) -> str:
     return f"{value:,}"
+
+
+# --------------------------------------------------------------------------
+# The gate: which legend entries this repository's history can support
+# --------------------------------------------------------------------------
+
+# `analyzer/metrics.py::RepoFlags` writes its reasons as free prose in
+# `flags.notes`, so this is where each gate names the phrase its own note
+# carries.  A gate with no note of its own says so rather than disappearing.
+FLAG_NOTES: dict[str, tuple[str, ...]] = {
+    "authorship": ("no git history available", "single author"),
+    "recency": ("no git history available", "fewer than three active commit dates"),
+    "churn": ("no git history available", "too little churn history - cranes"),
+    "coupling": ("no git history available", "co-change coupling disabled"),
+    "age": ("all tracked files share one birth date",),
+    "centrality": ("downtown disabled",),
+    "hotspots": ("too little churn history for hotspots",),
+    "knowledge": ("no knowledge-risk flags",),
+    "imports": ("no imports resolved",),
+    "layering": (),
+    "codeowners": ("ownership drift disabled",),
+    "tests": ("test coverage links disabled", "untested markers disabled"),
+    "complexity": (),
+    "delta": (),
+    "defects": ("too little fix history",),
+    "trend": ("trend lens off", "too little churn history for hotspots"),
+    "hubs": (),
+    "debt": ("debt potholes disabled",),
+    "abstractness": (),
+    "hiddenCoupling": (),
+    "clones": (),
+    "teams": (),
+    "externals": ("the harbour is empty",),
+    "codes": ("code notices disabled",),
+}
+
+
+def flag_reason(flags, name: str) -> str:
+    """The note that says why this gate is off, or "" when it owes no note."""
+    keyed = getattr(flags, "reasons", None)
+    if isinstance(keyed, dict) and keyed.get(name):
+        return str(keyed[name])
+    lowered = [note.lower() for note in flags.notes]
+    for hint in FLAG_NOTES.get(name, ()):
+        for note, low in zip(flags.notes, lowered):
+            if hint in low:
+                return note
+    return ""
+
+
+def flag_gate(flags) -> list[tuple[str, bool]]:
+    """Every `RepoFlags` gate in declaration order -- the gate, not a subset."""
+    return [(name, bool(value)) for name, value in flags.to_dict().items() if name != "notes"]
 
 
 # --------------------------------------------------------------------------
@@ -148,8 +206,13 @@ def cmd_stats(args) -> int:
     print("  archetypes         " + ", ".join(
         f"{k}={v}" for k, v in sorted(archetypes.items(), key=lambda kv: -kv[1])
     ))
-    print(f"  legend enabled     authorship={flags.authorship} churn={flags.churn} "
-          f"weathering={flags.recency} skybridges={flags.coupling}")
+    gate = flag_gate(flags)
+    enabled = sum(1 for _, on in gate if on)
+    print(f"  legend gates      {len(gate)} flags measured, {enabled} on, {len(gate) - enabled} off")
+    for name, on in gate:
+        reason = "" if on else flag_reason(flags, name)
+        tail = f"   {reason}" if reason else ("" if on else "   [no note from the analyzer]")
+        print(f"      {name:<16}{'on' if on else 'off'}{tail}")
     for note in flags.notes:
         print(f"      note: {note}")
     arch = analysis.architecture
@@ -176,6 +239,30 @@ def cmd_stats(args) -> int:
 # --------------------------------------------------------------------------
 
 
+def resolve_passphrase(encrypt: bool) -> tuple[str | None, bool]:
+    """`--encrypt`'s key: `ZION_PASSPHRASE`, else a prompt.
+
+    Returns `(passphrase, refused)`.  A prompt with no terminal behind it -- a
+    CI job, a closed stdin -- is an empty passphrase and an exit code, not a
+    traceback out of `getpass`.
+    """
+    if not encrypt:
+        return None, False
+    passphrase = os.environ.get("ZION_PASSPHRASE")
+    if passphrase:
+        return passphrase, False
+    import getpass
+
+    try:
+        passphrase = getpass.getpass("Zion passphrase: ")
+    except (EOFError, KeyboardInterrupt):
+        passphrase = ""
+    if not passphrase:
+        print("error: empty passphrase", file=sys.stderr)
+        return None, True
+    return passphrase, False
+
+
 def cmd_build(args) -> int:
     import time
 
@@ -185,17 +272,15 @@ def cmd_build(args) -> int:
     layout = build_layout(analysis, args.district_depth)
     elapsed_analysis = time.time() - started
 
-    out_dir = args.output or os.path.join(os.getcwd(), "out")
-    passphrase = None
-    if args.encrypt:
-        passphrase = os.environ.get("ZION_PASSPHRASE")
-        if not passphrase:
-            import getpass
-
-            passphrase = getpass.getpass("Zion passphrase: ")
-            if not passphrase:
-                print("error: empty passphrase", file=sys.stderr)
-                return 2
+    # Output never lands in the analyzed repository: `-o DIR` when it is given,
+    # the cache dir otherwise -- the same directory `serve` reads by default.
+    explicit = bool(args.output)
+    out_dir = args.output or cache_dir_for(root)
+    passphrase = getattr(args, "passphrase", None)
+    if args.encrypt and not passphrase:
+        passphrase, refused = resolve_passphrase(True)
+        if refused:
+            return 2
 
     try:
         baseline = compare_baseline(args, analysis, passphrase if args.encrypt else None)
@@ -213,7 +298,7 @@ def cmd_build(args) -> int:
 
     total = time.time() - started
     print(f"Zion built {os.path.basename(os.path.abspath(root)) or root}")
-    print(f"  output        {out_dir}")
+    print(f"  output        {out_dir}" + ("" if explicit else "  (cache dir, from cache_dir_for)"))
     print(f"  buildings     {len(analysis.files)} in {len(layout.districts)} districts")
     print(f"  source        {human_bytes(result.source_bytes)} of source written")
     print(f"  city size     {human_bytes(result.bytes_written)}")
@@ -289,7 +374,6 @@ def cmd_report(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    import functools
     import http.server
     import socketserver
     import threading
@@ -297,20 +381,35 @@ def cmd_serve(args) -> int:
 
     out_dir = args.output or cache_dir_for(args.repo)
     index = os.path.join(out_dir, "city.json")
-    if args.no_rebuild or not os.path.exists(index):
-        if not args.no_rebuild:
-            build_args = argparse.Namespace(
-                repo=args.repo,
-                output=out_dir,
-                encrypt=False,
-                single_file=False,
-                include_noise=args.include_noise,
-                district_depth=args.district_depth,
-                max_buildings=args.max_buildings,
-                no_source=False,
-                compare=args.compare,
-            )
-            cmd_build(build_args)
+    if args.no_rebuild and not os.path.exists(index):
+        print(f"error: --no-rebuild and there is no {index} in {out_dir}; not serving", file=sys.stderr)
+        return 2
+    if not args.no_rebuild and not os.path.exists(index):
+        encrypt = bool(getattr(args, "encrypt", False))
+        passphrase, refused = resolve_passphrase(encrypt)
+        if refused:
+            return 2
+        # Whatever `build` accepts, `serve` accepts: an encrypted, single-file
+        # or source-free city is only reachable if these three are threaded.
+        build_args = argparse.Namespace(
+            repo=args.repo,
+            output=out_dir,
+            encrypt=encrypt,
+            single_file=bool(getattr(args, "single_file", False)),
+            include_noise=args.include_noise,
+            district_depth=args.district_depth,
+            max_buildings=args.max_buildings,
+            no_source=bool(getattr(args, "no_source", False)),
+            compare=args.compare,
+            passphrase=passphrase,
+        )
+        code = cmd_build(build_args)
+        if code != 0:
+            print(f"error: build failed (exit {code}); not serving {out_dir}", file=sys.stderr)
+            return code
+        if not os.path.exists(index):
+            print(f"error: the build wrote no {index}; not serving {out_dir}", file=sys.stderr)
+            return 2
 
     class QuietHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
@@ -327,8 +426,10 @@ def cmd_serve(args) -> int:
 
     with Server(("127.0.0.1", args.port), QuietHandler) as httpd:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/"
-        print(f"Zion serving {out_dir}")
-        print(f"  {url}")
+        # Flushed: a server that prints its address into a pipe (or a log file)
+        # and then blocks would otherwise say nothing at all until it is killed.
+        print(f"Zion serving {out_dir}", flush=True)
+        print(f"  {url}", flush=True)
         if args.open:
             threading.Timer(0.4, lambda: webbrowser.open(url)).start()
         try:
@@ -353,6 +454,207 @@ def cmd_bench(args) -> int:
         return 0
     print(f"bench action '{args.action}' is not implemented yet", file=sys.stderr)
     return 2
+
+
+# --------------------------------------------------------------------------
+# selftest: the viewer's self-test total, derived
+# --------------------------------------------------------------------------
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SELFTEST_SOURCE = os.path.join(HERE, "viewer", "js", "main.js")
+DOC_FILES = ("README.md", "CLAUDE.md")
+
+# What a documented number has to look like for `--check` to hold it to the
+# tree.  A line that matches an anchor is compared by value, never by position.
+DOC_CLAIMS = (
+    ("plain", r"results on a plain city"),
+    ("encrypted", r"&rawkey=`"),
+    ("distinct", r"distinct `check\(\)` names"),
+    ("sites", r"call sites"),
+)
+
+
+def _brace_span(text: str, opening: int) -> tuple[int, int]:
+    """The ``}`` matching the ``{`` at ``opening``, counting only real code.
+
+    A bare brace count is wrong the moment a string, a comment or a
+    template-literal interpolation contains a brace, and ``runSelfTest`` is full
+    of detail strings and ``${...}`` interpolations. Counting those made the
+    span close hundreds of lines early and silently dropped the last two
+    checks from the derived total -- which is the one thing this function
+    exists to prevent, since a wrong derived number is worse than no number.
+
+    Known limit: deciding `/` from a following `/` needs to know whether it opens
+    a regex or divides, which only a parser knows. The usual heuristic is used:
+    a `/` after a character that cannot end an expression opens a regex. It is
+    wrong only for code like `if (a) /re/.test(b)`, which `runSelfTest` does
+    not contain; a failure here raises rather than guesses.
+    """
+    depth = 0
+    index = opening
+    length = len(text)
+    # A `/` right after one of these cannot be division, so it opens a regex.
+    # Without this, a regex like `/[^;}]/` contributes a `}` that is not code
+    # and the span closes hundreds of lines early.
+    before_regex = set("(,=:[!&|?{};+-*%~^<>")
+    previous = ""
+    while index < length:
+        char = text[index]
+        if char == "/" and index + 1 < length and text[index + 1] == "/":
+            index = text.find("\n", index)
+            if index == -1:
+                break
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "*":
+            end = text.find("*/", index + 2)
+            index = length if end == -1 else end + 2
+            continue
+        if char == "/" and (not previous or previous in before_regex):
+            index += 1
+            in_class = False
+            while index < length and text[index] != "\n":
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                if text[index] == "[":
+                    in_class = True
+                elif text[index] == "]":
+                    in_class = False
+                elif text[index] == "/" and not in_class:
+                    break
+                index += 1
+            index += 1
+            previous = "/"
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            while index < length and text[index] != quote:
+                index += 2 if text[index] == "\\" else 1
+            index += 1
+            previous = quote
+            continue
+        if char == "`":
+            index += 1
+            while index < length and text[index] != "`":
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                # `${ ... }` is code, so its braces are counted, but the
+                # template around it is not.
+                if text[index] == "$" and index + 1 < length and text[index + 1] == "{":
+                    index = _brace_span(text, index + 1)[1] + 1
+                    previous = "}"
+                    continue
+                index += 1
+            index += 1
+            previous = "`"
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return opening, index
+        if not char.isspace():
+            previous = char
+        index += 1
+    raise ValueError("unbalanced braces: the self-test count cannot be derived")
+
+
+def derive_self_test(source: str) -> dict:
+    """Every number the viewer's self-test total is made of, from `main.js`.
+
+    The rule `README.md` states, implemented over the whole text rather than
+    one line at a time: the literal `check('name')` steps, the steps pushed
+    without a call site, the steps a loop emits once per id, and the steps only
+    a locked city reaches.  Two totals come out of those, and neither is typed
+    anywhere.
+    """
+    start = source.index("async function runSelfTest()")
+    opening = source.index("{", start)
+    body = source[opening : _brace_span(source, opening)[1] + 1]
+    names = set(re.findall(r"\bcheck\(\s*'([^']+)'", body))
+    pushed = re.findall(r"results\.push\(\s*\{\s*step:\s*'([^']+)'", body)
+
+    looped = []
+    loops = list(re.finditer(r"for \(const (\w+) of \[([^\]]*)\]\)", body))
+    for match in re.finditer(r"\bcheck\(\s*`([^`]+)`", body):
+        earlier = [loop for loop in loops if loop.start() < match.start()]
+        if not earlier:
+            raise ValueError(f"a templated check with no loop over its ids: {match.group(1)}")
+        variable, ids = earlier[-1].group(1), re.findall(r"'([^']+)'", earlier[-1].group(2))
+        looped += [match.group(1).replace("${%s}" % variable, name) for name in ids]
+
+    encrypted_only = set()
+    branch = re.search(r"if \(encrypted\) \{", body)
+    if branch is not None:
+        inner = _brace_span(body, branch.end() - 1)
+        encrypted_only = set(re.findall(r"\bcheck\(\s*'([^']+)'", body[inner[0] : inner[1] + 1]))
+    plain = len(names) - len(encrypted_only) + len(pushed) + len(looped)
+    return {
+        "sites": body.count("check("),
+        "distinct": len(names),
+        "vault": len([name for name in names if name.startswith("vault-")]),
+        "encryptedOnly": len(encrypted_only),
+        "pushed": pushed,
+        "looped": looped,
+        "plain": plain,
+        "encrypted": plain + len(encrypted_only),
+    }
+
+
+def cmd_selftest(args) -> int:
+    try:
+        with open(SELFTEST_SOURCE, encoding="utf-8") as fh:
+            counts = derive_self_test(fh.read())
+    except (OSError, ValueError) as error:
+        print(f"error: cannot derive the self-test count: {error}", file=sys.stderr)
+        return 2
+
+    print("Zion viewer self-test -- derived from viewer/js/main.js")
+    for label, value in (
+        ("distinct", counts["distinct"]),
+        ("call sites", counts["sites"]),
+        ("vault names", counts["vault"]),
+        ("encrypted only", counts["encryptedOnly"]),
+        ("pushed directly", len(counts["pushed"])),
+        ("loop emitted", len(counts["looped"])),
+        ("plain city", counts["plain"]),
+        ("encrypted city", counts["encrypted"]),
+    ):
+        print(f"  {label:<18}{value}")
+    for name in counts["pushed"]:
+        print(f"      pushed: {name}")
+    print(f"      looped: {', '.join(counts['looped'])}")
+
+    if not args.check:
+        return 0
+
+    print("")
+    print("  documentation")
+    stale = 0
+    for name in DOC_FILES:
+        path = os.path.join(HERE, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().split("\n")
+        except OSError:  # pragma: no cover - the docs ship with the repository
+            continue
+        for number, line in enumerate(lines, 1):
+            for key, anchor in DOC_CLAIMS:
+                if not re.search(anchor, line):
+                    continue
+                quoted = [int(n) for n in re.findall(r"\d+", line)]
+                if counts[key] in quoted:
+                    print(f"      ok        {name}:{number}")
+                else:
+                    stale += 1
+                    print(f"      MISMATCH  {name}:{number}  {key} is {counts[key]}, "
+                          f"line says {' '.join(str(n) for n in quoted) or 'nothing numeric'}")
+    if stale:
+        print(f"  {stale} documented count(s) disagree with the tree")
+    return 1 if stale else 0
 
 
 # --------------------------------------------------------------------------
@@ -395,6 +697,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("-o", "--output", default=None, help="output directory")
     p_serve.add_argument("--compare", default=None, metavar="REV",
                          help="mark what changed since REV instead of the last build")
+    p_serve.add_argument("--encrypt", action="store_true",
+                         help="encrypt the string table and floor detail (AES-256-GCM)")
+    p_serve.add_argument("--single-file", action="store_true",
+                         help="inline everything into one city.html (small repos only)")
+    p_serve.add_argument("--no-source", action="store_true",
+                         help="omit interior source bodies")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--open", action="store_true", help="open a browser")
     p_serve.add_argument("--no-rebuild", action="store_true", help="serve the existing build")
@@ -414,10 +722,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.set_defaults(func=cmd_report)
 
     p_bench = sub.add_parser("bench", help="synthetic scale benchmark")
-    p_bench.add_argument("action", choices=["generate", "run"], default="generate", nargs="?")
+    p_bench.add_argument("action", choices=["generate"], default="generate", nargs="?")
     p_bench.add_argument("--files", type=int, default=50000)
     p_bench.add_argument("--dir", default=None)
     p_bench.set_defaults(func=cmd_bench)
+
+    p_self = sub.add_parser("selftest", help="derive the viewer's self-test total from the tree")
+    p_self.add_argument("--check", action="store_true",
+                        help="exit 1 when a number in README.md or CLAUDE.md disagrees with the tree")
+    p_self.set_defaults(func=cmd_selftest)
 
     return parser
 

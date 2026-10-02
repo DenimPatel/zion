@@ -14,7 +14,20 @@
 </script>
 </head>
 <body>
-<canvas id="scene"></canvas>
+<!-- The city itself. A canvas has no accessible name and no text equivalent by
+     default, so a screen reader met a nameless rectangle; `role="img"` plus the
+     two descriptions below give it one. The second is #city-subtitle, which
+     main.js keeps current, so the numbers in the description are the same
+     numbers already on screen and cannot drift from them. -->
+<canvas id="scene" role="img"
+        aria-label="Three-dimensional view of the repository as a city, seen from the camera"
+        aria-describedby="scene-description city-subtitle"></canvas>
+<p id="scene-description" class="visually-hidden">A three-dimensional model of this
+  repository: every file is a building, every folder is a district, and the height,
+  footprint, colour and props of a building are measurements of that file. The city
+  can be panned, rotated, zoomed and walked through, and a building can be opened
+  to read what it measures. The City guide panel beside it names every shape and
+  colour, and the go-to palette opens with the Control and K keys.</p>
 
 <div id="hud">
   <header id="titlebar">
@@ -56,7 +69,7 @@
       <div id="guide-colour">
         <label for="guide-lens">Colour buildings by</label>
         <select id="guide-lens" title="Colour every building by one of its attributes"></select>
-        <select id="guide-lens-author" title="whose territory" hidden></select>
+        <select id="guide-lens-author" aria-label="Colour buildings by whose territory" title="whose territory" hidden></select>
         <div id="guide-lens-key" class="hint"></div>
         <p class="hint guide-denominator">These key counts are the buildings <em>in view</em> &mdash; not
           the filter, and not the whole repository. The row counts under the legend are the other
@@ -82,12 +95,15 @@
           <div id="filter-help-body"></div>
           <p>Words are ANDed; <code>-</code> negates; <code>OR</code> joins alternatives.</p>
         </details>
-        <p id="filter-summary" class="hint">every building shown</p>
+        <!-- The count, and it changes as you type: polite so it waits for a
+             pause in the reader's attention, atomic so the whole sentence is
+             read rather than the number that moved. -->
+        <p id="filter-summary" class="hint" aria-live="polite" aria-atomic="true">every building shown</p>
         <!-- The query answered *which*, not just *how many*: the ids
              runQuery() already returned, ranked and keyboard-navigable. -->
         <ol id="filter-results" role="listbox" aria-label="Filter results" hidden></ol>
         <div id="filter-chips"></div>
-        <select id="lens-select" title="colour by">
+        <select id="lens-select" aria-label="Colour the city by" title="colour by">
           <optgroup label="What it is">
             <option value="language">colour: language</option>
             <option value="archetype">colour: kind of building (archetype)</option>
@@ -118,7 +134,7 @@
             <option value="territory">colour: one author’s territory</option>
           </optgroup>
         </select>
-        <select id="lens-author" title="whose territory" hidden></select>
+        <select id="lens-author" aria-label="Colour the city by whose territory" title="whose territory" hidden></select>
         <div id="lens-key" class="hint"></div>
       </div>
     </div>
@@ -182,6 +198,9 @@
         <button type="button" class="minimap-toggle" aria-expanded="true" title="Minimize the map (M)">&#8600;</button>
       </span>
     </div>
+    <!-- role, tabindex and the accessible name are set by minimap.js, which
+         keeps the name in step with the lens; a static one here would be
+         overwritten a moment after load. -->
     <canvas id="minimap-canvas" width="208" height="208"
             title="Click to fly there · drag to scrub · Shift-click to frame a folder"></canvas>
     <div class="minimap-tip" hidden></div>
@@ -191,7 +210,8 @@
   <!-- Go to anything (Ctrl+K or /): every file and folder, fuzzy-matched. -->
   <div id="palette" hidden role="dialog" aria-label="Go to a file or folder">
     <div class="palette-box">
-      <input type="text" placeholder="Go to a file or folder…" spellcheck="false" autocomplete="off"
+      <input type="text" aria-label="Go to a file or folder"
+             placeholder="Go to a file or folder…" spellcheck="false" autocomplete="off"
              aria-controls="palette-results">
       <ol id="palette-results" role="listbox"></ol>
       <p class="palette-note hint"></p>
@@ -212,11 +232,15 @@
     <p>The skyline is real, but every name, path and source body is AES-256-GCM
        ciphertext. Geometry is unchanged: unlocking swaps labels in place.</p>
     <form id="vault-form">
+      <label class="visually-hidden" for="vault-passphrase">Passphrase</label>
       <input id="vault-passphrase" type="password" placeholder="passphrase"
              autocomplete="current-password" spellcheck="false">
       <button type="submit">Unlock</button>
     </form>
-    <p id="vault-status" class="hint">Locked buildings show deterministic procedural addresses.</p>
+    <!-- The unlock result changes without a page move and without moving focus:
+         a wrong passphrase, an empty field and a slow key derivation all leave
+         the reader looking at a form. role="status" announces it. -->
+    <p id="vault-status" class="hint" role="status" aria-live="polite">Locked buildings show deterministic procedural addresses.</p>
   </section>
 
   <footer id="controls">
@@ -253,6 +277,18 @@
     </div>
   </footer>
 </div>
+
+<!-- The one live region for the things that change without a page move. Outside
+     #hud so it cannot take part in the grid, and visually hidden rather than
+     display:none so it stays in the accessibility tree.
+     The tour caption and the filter count announce themselves, because the text
+     that changes them already exists (#tour-caption above, #filter-summary in
+     the guide). The selection has no such element: #inspector-title is inside a
+     panel that is `hidden` until something is selected, and a live region inside
+     a hidden subtree does not announce. So this is the region the selection
+     writes to -- see the wiring note in the HUD owner's report. Polite, not
+     assertive: a selection is a result, not an emergency. -->
+<div id="hud-live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <div id="loading"><div class="spinner"></div><span id="loading-text">Building the city&hellip;</span></div>
 

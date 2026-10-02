@@ -102,7 +102,8 @@ const RUIN_PALETTE = [
  * Rooftop clutter is placed on the BODY's deck, so the BODY still tops out at
  * exactly 0.74 and the terrace left by the first setback is real roof.
  */
-export function towerGeometry(THREE) {
+export function towerGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   const parts = [
     // The plot line, FIXED: the podium skirt below can shrink by 6% on the
     // shader's roll, and a 1.0 curb under it is what keeps the ground plane
@@ -150,6 +151,29 @@ export function towerGeometry(THREE) {
     // shell is buried in the parapet rather than hanging a storey in the air.
     obelisk(THREE, { rTop: 0.1, rBottom: 0.145, y0: 0.79, y1: 1.0, part: PART_CROWN }),
   ];
+
+  // ---- The mid tier's version of this form (Z-291).
+  //
+  // What reads at a few hundred metres is the SILHOUETTE: the chamfered shaft,
+  // the terrace, the two setbacks and the crown. What does not is the colonnade
+  // (twelve triangles that are sub-pixel at that range), the cornice (a band
+  // three pixels tall) and the twelve pier expressions (which are most of this
+  // geometry's triangles and exist to make the near view read as fluted rather
+  // than extruded).
+  //
+  // So the mid form keeps the first four parts and the crown -- the outline --
+  // and returns. What is left is still a tower with a setback and a plant
+  // enclosure on top, which is what the far box was NOT: a box has no setback
+  // and no crown, and from above a box of towers reads as a spreadsheet.
+  if (mid) {
+    return paintByPart(THREE, mergeParts(THREE, [
+      parts[1], // the ground apron
+      parts[3], // the chamfered shaft
+      parts[5], // the first setback
+      parts[6], // the second setback
+      parts[7], // the crown
+    ]), TOWER_PALETTE);
+  }
 
   // Engaged colonnade: eight piers standing on the apron, their tops embedded
   // in the canopy at every podium height the shader can choose.
@@ -200,7 +224,8 @@ export function towerGeometry(THREE) {
  * free to take it away. The podium slot is kept for the plinth and the entry
  * canopy, which are the parts that may vary.
  */
-export function slabGeometry(THREE) {
+export function slabGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   const parts = [
     box(THREE, { w: 1.0, d: 1.0, y0: 0, y1: 0.025, part: PART_PODIUM }),
 
@@ -237,6 +262,15 @@ export function slabGeometry(THREE) {
     }),
   ];
 
+  // ---- The mid tier's slab (Z-291): the base storey, the projecting cornice,
+  // the shaft and the rooftop plant room. That is the OUTLINE of a slab -- the
+  // step in at the base and the plant room standing off-centre at the top are
+  // what make it a slab rather than a tower -- and the parapet bars, the entry
+  // canopy and the twenty expressed bays are what do not survive the distance.
+  if (mid) {
+    return paintByPart(THREE, mergeParts(THREE, [parts[1], parts[2], parts[3], parts[9]]), SLAB_PALETTE);
+  }
+
   // Expressed vertical bays: five shallow piers per face, running from the
   // cornice to the parapet. They land on the shaft as BODY, because a bay
   // division is how the building is built, not a decoration on it.
@@ -266,7 +300,8 @@ export function slabGeometry(THREE) {
  * reach the plot edge, and a FIXED curb under the podium slab keeps the ground
  * plane met to the reserved footprint whatever the podium roll does.
  */
-export function warehouseGeometry(THREE) {
+export function warehouseGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   const parts = [
     // The plot line, FIXED, for the same reason as the tower's curb: whatever
     // the podium roll does to the yard slab above, the ground is never short of
@@ -324,6 +359,21 @@ export function warehouseGeometry(THREE) {
     );
   }
 
+  // ---- The mid tier's shed (Z-291).
+  //
+  // The PITCH is the warehouse. A shed drawn as a box at two hundred metres is
+  // indistinguishable from a slab, and the ridge is the one line that says
+  // "industrial" from any distance. So the mid form keeps the body, the pitched
+  // roof and its ridge cap -- and drops the lean-to office, the roller doors,
+  // the external stair, the canopy and the three vents, which are all detail on
+  // a form whose silhouette is a gable.
+  if (mid) {
+    // The yard slab, the body and the gable with its ridge cap: indices 1, 2, 3
+    // and 4. The gable is the whole point -- it is the one line that says
+    // "industrial" from any distance.
+    return paintByPart(THREE, mergeParts(THREE, [parts[1], parts[2], parts[3], parts[4]]), WAREHOUSE_PALETTE);
+  }
+
   // Roof vents: CROWN, so a district of sheds has some roofs vented and some
   // bare. Each is seated at 0.76 -- under the roof surface even where the
   // widest roll of its own plan pushes it out toward the eave -- so the
@@ -362,7 +412,8 @@ export function warehouseGeometry(THREE) {
  * rubble and the fallen column are FIXED: the parts of a ruin that have already
  * stopped moving.
  */
-export function ruinGeometry(THREE) {
+export function ruinGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   const parts = [
     // West wall, the tallest survivor, opened by a window void between its
     // piers at y 0.20-0.40. Four boxes make the hole; a real opening is worth
@@ -422,6 +473,19 @@ export function ruinGeometry(THREE) {
       .rotateZ(Math.PI / 2)
       .translate(0.15, 0.05, -0.24),
   ];
+
+  // ---- The mid tier's ruin (Z-291).
+  //
+  // A ruin's signal IS its broken edge, so the mid form keeps the four wall
+  // stubs at four different heights, the two floor slabs and the surviving core
+  // -- and drops the corner column, the clinging fragment, the six rubble blocks
+  // and the fallen column, which are near-view reading. A ruin with a stepped,
+  // unlevel top and a core still standing is still a ruin at four hundred
+  // metres; a box is not, and that is why this archetype needs a mid tier more
+  // than the others do.
+  if (mid) {
+    return paintByPart(THREE, mergeParts(THREE, parts.slice(0, 11)), RUIN_PALETTE);
+  }
 
   return paintByPart(THREE, mergeParts(THREE, parts), RUIN_PALETTE);
 }

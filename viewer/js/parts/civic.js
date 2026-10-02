@@ -49,7 +49,8 @@ import {
   tag,
 } from '../primitives.js';
 
-export function townHallGeometry(THREE) {
+export function townHallGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   // Five finishes inside one material. The archetype's own gold -- the colour
   // the Keys panel shows -- stays the base, and each zone is a multiplier over
   // it, the way `createCityHall` separates its stone from its trim, its roof and
@@ -71,15 +72,15 @@ export function townHallGeometry(THREE) {
   const parts = [];
 
   // The podium: the reserved footprint and its skirt.
-  parts.push(
-    stone(box(THREE, { w: 1.0, d: 1.0, y0: 0, y1: 0.05, part: PART_PODIUM })),
-    trim(box(THREE, { w: 0.88, d: 0.88, y0: 0.04, y1: 0.12, part: PART_FIXED }))
-  );
+  const podium = stone(box(THREE, { w: 1.0, d: 1.0, y0: 0, y1: 0.05, part: PART_PODIUM }));
+  const skirt = trim(box(THREE, { w: 0.88, d: 0.88, y0: 0.04, y1: 0.12, part: PART_FIXED }));
+  parts.push(podium, skirt);
 
   // CRITICAL: the real massing with its top at y = 0.6. `WINDOWED` gates the
   // window pass on this archetype and the facade lays its rows out over the body
   // span, so this one number must not move.
-  parts.push(stone(box(THREE, { w: 0.78, d: 0.78, y0: 0.12, y1: 0.6, part: PART_BODY })));
+  const massing = stone(box(THREE, { w: 0.78, d: 0.78, y0: 0.12, y1: 0.6, part: PART_BODY }));
+  parts.push(massing);
 
   // A broad flight up to the front, each tread climbing toward the massing, so
   // the entrance reads as approached rather than as a wall with a hole in it.
@@ -100,10 +101,12 @@ export function townHallGeometry(THREE) {
   // The colonnade: six shafts standing proud of the body's front wall, with the
   // depth of the portico carried by bases and capitals rather than implied by
   // one flat box. The shafts are the pieces the eye counts, so they are the ones
-  // worth their triangles.
+  // worth their triangles -- and, being the pieces the eye counts, they are the
+  // ones the mid tier keeps.
+  const portico = [];
   for (let i = 0; i < 6; i += 1) {
     const x = (i - 2.5) * 0.132;
-    parts.push(
+    portico.push(
       trim(cylinder(THREE, {
         rTop: 0.026, rBottom: 0.03, x, z: -0.42, y0: 0.15, y1: 0.58, segments: 6, part: PART_FIXED,
       })),
@@ -139,11 +142,12 @@ export function townHallGeometry(THREE) {
 
   // Entablature: architrave, frieze and a cornice that overhangs -- the
   // horizontal band that ties the portico back into the massing.
-  parts.push(
+  const entablature = [
     trim(box(THREE, { w: 0.92, d: 0.84, y0: 0.62, y1: 0.66, part: PART_FIXED })),
     trim(box(THREE, { w: 0.88, d: 0.8, y0: 0.66, y1: 0.7, part: PART_FIXED })),
-    trim(box(THREE, { w: 0.96, d: 0.9, y0: 0.7, y1: 0.74, part: PART_FIXED }))
-  );
+    trim(box(THREE, { w: 0.96, d: 0.9, y0: 0.7, y1: 0.74, part: PART_FIXED })),
+  ];
+  parts.push(...entablature);
 
   // A balustrade around the roof: rail on all four sides, posts along the two
   // long ones. From above -- where the overview lives -- this is the line that
@@ -183,12 +187,39 @@ export function townHallGeometry(THREE) {
   // A columned lantern under a cornice and a dome: the cupola that gives the
   // silhouette its civic hat. SETBACK and CROWN, so the vertex shader may vary
   // its height the way it varies a tower's crown.
+  const lantern = stone(box(THREE, { w: 0.28, d: 0.28, y0: 0.76, y1: 0.81, part: PART_SETBACK }));
+  const drum = stone(cylinder(THREE, { rTop: 0.1, rBottom: 0.11, y0: 0.8, y1: 0.9, segments: 8, part: PART_SETBACK }));
+  const cap = roof(dome(THREE, { radius: 0.105, y0: 0.91, height: 0.07, part: PART_CROWN }));
+  parts.push(lantern, drum, cap);
+
+  // ---- The mid tier's town hall (Z-291): podium, massing, the six portico
+  // columns, the entablature, the lantern, the dome and the finial.
+  //
+  // The stair treads, the pilasters, the quoins, the balustrade posts, the
+  // pediment gable, the clock face, the doorway and its hood all go -- and the
+  // pediment and the clock are a real loss, because they are what makes a town
+  // hall legible as civic. That is the trade the mid tier makes everywhere: it
+  // keeps what the SILHOUETTE says and drops what the near view says, and a
+  // town hall's silhouette is its lantern under a dome. Six columns and an
+  // entablature survive because without them the front is a blank wall and the
+  // building reads as a warehouse with a hat.
+  if (mid) {
+    return mergeColouredParts(THREE, [
+      podium, skirt, massing,
+      // Only the six SHAFTS of the colonnade, without their bases and capitals:
+      // without bases or capitals a colonnade reads as six poles, and the bases
+      // and capitals are two thirds of its triangles.
+      ...portico.filter((_, i) => i % 3 === 0),
+      ...entablature,
+      lantern, drum, cap,
+      gold(cylinder(THREE, { rTop: 0.001, rBottom: 0.01, y0: 0.975, y1: 1.0, segments: 4, part: PART_CROWN })),
+    ]);
+  }
+
+  parts.push(...portico);
   parts.push(
-    stone(box(THREE, { w: 0.28, d: 0.28, y0: 0.76, y1: 0.81, part: PART_SETBACK })),
-    stone(cylinder(THREE, { rTop: 0.1, rBottom: 0.11, y0: 0.8, y1: 0.9, segments: 8, part: PART_SETBACK })),
     trim(cylinder(THREE, { rTop: 0.125, rBottom: 0.125, y0: 0.84, y1: 0.855, segments: 8, part: PART_FIXED })),
     trim(cylinder(THREE, { rTop: 0.14, rBottom: 0.14, y0: 0.895, y1: 0.915, segments: 8, part: PART_FIXED })),
-    roof(dome(THREE, { radius: 0.105, y0: 0.91, height: 0.07, part: PART_CROWN })),
     gold(cylinder(THREE, { rTop: 0.001, rBottom: 0.01, y0: 0.975, y1: 1.0, segments: 4, part: PART_CROWN })),
     gold(tag(new THREE.SphereGeometry(0.014, 6, 4).translate(0, 0.978, 0), PART_CROWN, 0.964, 0.992))
   );
@@ -206,7 +237,8 @@ const SILO_PALETTE = [
   [0.72, 0.78, 0.86],
 ];
 
-export function siloGeometry(THREE) {
+export function siloGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   // Banding ribs every few metres up the drum: the single detail that makes a
   // smooth cylinder read as a grain silo rather than as a tank. Twelve-sided
   // where the body is fourteen, so the ribs cannot z-fight with the drum.
@@ -302,29 +334,49 @@ export function siloGeometry(THREE) {
     }));
   }
 
+  const drum = cylinder(THREE, { rTop: 0.44, rBottom: 0.46, y0: 0.03, y1: 0.86, part: PART_BODY });
+  const cap = cylinder(THREE, {
+    rTop: 0.001,
+    rBottom: 0.46,
+    y0: 0.86,
+    y1: 0.97,
+    segments: 14,
+    part: PART_CROWN,
+  });
+  const vent = cylinder(THREE, {
+    rTop: 0.03,
+    rBottom: 0.035,
+    y0: 0.96,
+    y1: 1.0,
+    segments: 6,
+    part: PART_CROWN,
+  });
+  // ---- The mid tier's silo (Z-291): the drum, the cone cap and the vent.
+  //
+  // A silo's whole silhouette is a cylinder with a cap, so the mid form is the
+  // same three shapes at a third of the triangles: the drum drops from fourteen
+  // sides to the eight the cap already uses, and the five banding ribs, the
+  // eight-post catwalk and the twenty-piece caged ladder all go. A reader at
+  // three hundred metres sees "a drum"; the ribs are what tells them it is a
+  // grain silo rather than a tank, and that is a question you ask up close.
+  if (mid) {
+    return paintByPart(THREE, mergeParts(THREE, [
+      box(THREE, { w: 1.0, d: 1.0, y0: 0, y1: 0.05, part: PART_PODIUM }),
+      cylinder(THREE, { rTop: 0.44, rBottom: 0.46, y0: 0.03, y1: 0.86, segments: 8, part: PART_BODY }),
+      cylinder(THREE, { rTop: 0.001, rBottom: 0.46, y0: 0.86, y1: 0.97, segments: 8, part: PART_CROWN }),
+      cylinder(THREE, { rTop: 0.03, rBottom: 0.035, y0: 0.96, y1: 1.0, segments: 5, part: PART_CROWN }),
+    ]), SILO_PALETTE);
+  }
+
   return paintByPart(THREE, mergeParts(THREE, [
     box(THREE, { w: 1.0, d: 1.0, y0: 0, y1: 0.05, part: PART_PODIUM }),
     // CRITICAL: the drum, with its top at y = 0.86 exactly as before.
-    cylinder(THREE, { rTop: 0.44, rBottom: 0.46, y0: 0.03, y1: 0.86, part: PART_BODY }),
+    drum,
     ...ribs,
     // A shallow cone cap with an aeration vent at its crown, so the drum is
     // closed the way a real grain silo is rather than left open to the sky.
-    cylinder(THREE, {
-      rTop: 0.001,
-      rBottom: 0.46,
-      y0: 0.86,
-      y1: 0.97,
-      segments: 14,
-      part: PART_CROWN,
-    }),
-    cylinder(THREE, {
-      rTop: 0.03,
-      rBottom: 0.035,
-      y0: 0.96,
-      y1: 1.0,
-      segments: 6,
-      part: PART_CROWN,
-    }),
+    cap,
+    vent,
     ...catwalk,
     ...ladder,
   ]), SILO_PALETTE);
@@ -339,7 +391,8 @@ const MARBLE = [0.93, 0.92, 0.88];
 const BRONZE = [0.55, 0.4, 0.22];
 const GILT = [1.0, 0.84, 0.42];
 
-export function monumentGeometry(THREE) {
+export function monumentGeometry(THREE, options = {}) {
+  const mid = Boolean(options.mid);
   // Three shallow steps, each a little narrower than the one below: a single
   // plinth reads as a base, three read as something deliberately built up to,
   // the way real monuments are.
@@ -384,16 +437,38 @@ export function monumentGeometry(THREE) {
     ), BRONZE));
   }
 
+  const shaft = obelisk(THREE, { rTop: 0.2, rBottom: 0.32, y0: 0.22, y1: 0.86, part: PART_BODY });
+  const cornice = obelisk(THREE, { rTop: 0.23, rBottom: 0.23, y0: 0.85, y1: 0.885, part: PART_FIXED });
+  const pyramidion = obelisk(THREE, { rTop: 0.001, rBottom: 0.2, y0: 0.87, y1: 0.98, part: PART_CROWN });
+
+  // ---- The mid tier's monument (Z-291): the stepped plinth, the base and the
+  // shaft with its pyramidion.
+  //
+  // An obelisk is the easiest silhouette in the city to draw cheaply, because
+  // the whole form is a taper on a base. What goes at this distance is the
+  // bronze wreath (eight separate bars, invisible past a hundred metres), the
+  // four corner posts and the ball finial -- the last of which is 1.5 cm of
+  // sphere. The shaft and the pyramidion stay, because a monument without a
+  // point is a wall.
+  if (mid) {
+    return mergeColouredParts(THREE, [
+      ...steps,
+      ...base,
+      paint(THREE, shaft, MARBLE),
+      paint(THREE, pyramidion, GILT),
+    ]);
+  }
+
   return mergeColouredParts(THREE, [
     ...steps,
     ...base,
     ...posts,
     // CRITICAL: the tapered obelisk shaft, with its top at y = 0.86.
-    paint(THREE, obelisk(THREE, { rTop: 0.2, rBottom: 0.32, y0: 0.22, y1: 0.86, part: PART_BODY }), MARBLE),
+    paint(THREE, shaft, MARBLE),
     // A cornice collar at the shaft/pyramidion seam -- the detail line real
     // obelisks carry at exactly that transition.
-    paint(THREE, obelisk(THREE, { rTop: 0.23, rBottom: 0.23, y0: 0.85, y1: 0.885, part: PART_FIXED }), BRONZE),
-    paint(THREE, obelisk(THREE, { rTop: 0.001, rBottom: 0.2, y0: 0.87, y1: 0.98, part: PART_CROWN }), GILT),
+    paint(THREE, cornice, BRONZE),
+    paint(THREE, pyramidion, GILT),
     // A small bronze ball finial, so the point is not the only note at the top.
     paint(THREE, tag(new THREE.SphereGeometry(0.015, 6, 4).translate(0, 0.985, 0), PART_CROWN, 0.97, 1.0), GILT),
     ...wreath,
@@ -649,5 +724,112 @@ export function mainSequenceDotGeometry(THREE) {
   return mergeColouredParts(THREE, [
     paint(THREE, cylinder(THREE, { rTop: 0.5, rBottom: 0.5, y0: 0, y1: 0.06, segments: 14, part: PART_FIXED }), RIM),
     paint(THREE, dome(THREE, { radius: 0.44, y0: 0.06, height: 0.44, part: PART_FIXED }), DOME),
+  ]);
+}
+
+/**
+ * A road's name plate, standing on the road it names (Z-277).
+ *
+ * `manifest.streetNames` is emitted by the analyzer and had no form in the city
+ * at all: a whole column of the manifest -- eleven names in this repository, one
+ * per street the layout drew -- read by nothing, so a reader could fly the whole
+ * network and never learn that the wide road running north past the towers is
+ * named and the alley behind it is not. `labels.js::streetLabelItems` already
+ * printed them as DOM text floating over the carriageway; this is the thing they
+ * were floating above.
+ *
+ * The form is a blade sign, because a blade sign is a road name: two posts on
+ * the kerb line and a panel between them, standing in the carriageway the panel
+ * is as wide as. The panel is deliberately not a texture -- text on a quad blurs
+ * at every distance but one, which is why the DOM label exists -- so what is
+ * drawn here is the plate and the name lands on it from `labels.js`.
+ *
+ * Unit X/Z in [-0.5, 0.5], Y in [0, 1]: the caller scales X to the street's own
+ * width and Y to the sign's height, so a sign on a highway is wider than the
+ * same sign on an alley by the road's own measure rather than by a constant.
+ * Metres, not unit space, so it is placed at a street corner rather than scaled
+ * into one.
+ */
+export function streetNamePlateGeometry(THREE) {
+  const STEEL = [0.55, 0.57, 0.6];
+  const PANEL = [0.16, 0.2, 0.28];
+  const EDGE = [0.86, 0.88, 0.92];
+  return mergeColouredParts(THREE, [
+    // Two posts, standing on a kerb-line base plate so a sign is never a pair of
+    // poles apparently hovering over the tarmac.
+    paint(THREE, box(THREE, { w: 0.34, d: 0.34, x: -0.4, y0: 0, y1: 0.14, part: PART_FIXED }), STEEL),
+    paint(THREE, box(THREE, { w: 0.34, d: 0.34, x: 0.4, y0: 0, y1: 0.14, part: PART_FIXED }), STEEL),
+    paint(THREE, box(THREE, { w: 0.11, d: 0.11, x: -0.4, y0: 0.1, y1: 1.0, part: PART_FIXED }), STEEL),
+    paint(THREE, box(THREE, { w: 0.11, d: 0.11, x: 0.4, y0: 0.1, y1: 1.0, part: PART_FIXED }), STEEL),
+    // The panel: dark face, pale top edge so it catches the sky and reads as a
+    // surface with letters on it rather than as a black bar.
+    paint(THREE, box(THREE, { w: 1, d: 0.06, y0: 0.62, y1: 0.98, part: PART_FIXED }), PANEL),
+    paint(THREE, box(THREE, { w: 1, d: 0.08, y0: 0.96, y1: 1.0, part: PART_FIXED }), EDGE),
+  ]);
+}
+
+/**
+ * The scale bar: a graduated rule lying on the ground (Z-289).
+ *
+ * A viewer with no scale is asking the reader to guess, and this city has real
+ * metres in it -- a building is as tall as its file is long, and a district is
+ * laid out on a grid measured in metres -- so the scale is knowable and was
+ * simply not being told. Ten alternating four-metre segments with a post at each
+ * end and the halfway mark: the classic surveyor's rule, because it is the form
+ * that carries its own unit once.
+ *
+ * Unit X in [-0.5, 0.5] along the bar, Y in [0, 1] for its thickness (so it
+ * sits ON the ground rather than being a line drawn in it), Z fixed. Metres, so
+ * the caller sets its length to a round number of metres rather than scaling a
+ * unit shape.
+ */
+export function scaleBarGeometry(THREE) {
+  const LIGHT = [0.9, 0.91, 0.93];
+  const DARK = [0.16, 0.17, 0.2];
+  const POST = [0.4, 0.42, 0.45];
+  const parts = [];
+  // Five alternating four-metre segments plus the final four, so the bar is
+  // 24 m long in its unit of 1 and can be scaled to 120 m, 240 m or 60 m and
+  // still be a whole number of segments.
+  for (let i = 0; i < 6; i++) {
+    parts.push(paint(THREE, box(THREE, {
+      w: 1 / 6, d: 1, x: -0.5 + (i + 0.5) / 6, y0: 0, y1: 0.35, part: PART_FIXED,
+    }), i % 2 === 0 ? LIGHT : DARK));
+  }
+  // A post at each end and one at the midpoint: three verticals, so the bar
+  // reads as a measured thing standing on the ground.
+  for (const x of [-0.5, 0, 0.5]) {
+    parts.push(paint(THREE, box(THREE, { w: 0.035, d: 1, x, y0: 0.3, y1: 0.9, part: PART_FIXED }), POST));
+  }
+  return mergeColouredParts(THREE, parts);
+}
+
+/**
+ * The north mark: a plate on the ground with the letter N on it (Z-289).
+ *
+ * The layout has no north -- it has +X and -Z -- so this arrow points along -Z
+ * and the label beside it says "layout north". That sentence is the whole reason
+ * this mark exists: without it a reader who has been told the orientation came
+ * from the import graph has to assume the arrow means something else, and an
+ * unexplained compass is worse than none.
+ *
+ * Unit X/Z in [-0.5, 0.5], Y in [0, 1], with the arrow pointing toward -Z. The
+ * caller lays it flat and rotates it if a repository ever does have a north.
+ */
+export function northArrowGeometry(THREE) {
+  const PLATE = [0.2, 0.22, 0.27];
+  const ARROW = [0.94, 0.95, 0.98];
+  const STEM = [0.86, 0.87, 0.9];
+  return mergeColouredParts(THREE, [
+    paint(THREE, box(THREE, { w: 1, d: 1, y0: 0, y1: 0.06, part: PART_FIXED }), PLATE),
+    // The point, toward -Z, and the shaft behind it.
+    paint(THREE, tag(
+      new THREE.ConeGeometry(0.26, 0.42, 3).rotateX(-Math.PI / 2).translate(0, 0.1, -0.24),
+      PART_FIXED, 0.06, 0.32
+    ), ARROW),
+    paint(THREE, box(THREE, { w: 0.1, d: 0.4, y0: 0.06, y1: 0.1, z: 0.14, part: PART_FIXED }), STEM),
+    // Two short rules at the plate's south edge, so the mark has an up and a
+    // down as well as a point.
+    paint(THREE, box(THREE, { w: 0.4, d: 0.06, y0: 0.06, y1: 0.1, z: 0.4, part: PART_FIXED }), STEM),
   ]);
 }

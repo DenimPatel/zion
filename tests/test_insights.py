@@ -6,6 +6,7 @@ answer, the same way `test_health.py` does for the first layer.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -14,8 +15,10 @@ import unittest
 
 from support import ROOT, TempRepoCase, git_commit, read_bytes, read_json
 
+from analyzer import report as report_mod
+from analyzer.gitmeta import FIX_RE, is_fix
 from analyzer.owners import owners_for, parse_codeowners, resolve_owner
-from analyzer.report import build_report, evaluate_gates, render_markdown
+from analyzer.report import CAPS, build_report, evaluate_gates, render_markdown
 from analyzer.testmap import test_stem as stem_of
 
 
@@ -291,6 +294,39 @@ class HistoryTests(TempRepoCase):
 
 
 class ReportTests(TempRepoCase):
+    def _budget_repo(self, count: int) -> str:
+        """`count` code files, every one of them over a two-line budget."""
+        repo = self.scratch()
+        _init(repo)
+        for i in range(count):
+            _write(repo, f"pkg{i:02d}/mod.py", "def f():\n    x = 1\n    return x\n")
+        _write(repo, "zion.rules.json", json.dumps({"budgets": {"max_file_loc": 2}}))
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def _churn_repo(self, count: int, name: str = "repo") -> str:
+        """`count` code files of distinct size, with enough history for churn.
+
+        Every file has one commit, so the commit ranks all tie and the hotspot
+        score is the size rank alone: the largest files are the hotspots, and
+        `round(count * 0.05)` of them is the cut.
+        """
+        repo = self.scratch(name)
+        _init(repo)
+        for i in range(count):
+            body = "".join(f"    x = x + {n}\n" for n in range(4 + i))
+            _write(repo, f"mod{i:02d}.py", "def f():\n    x = 0\n" + body + "    return x\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        for n in range(4):
+            # Two files a commit, or the churn gate reads a one-file commit as
+            # no relationship at all (`git.max_eligible_commit_files >= 2`).
+            for touched in (n % 2, (n + 1) % 2):
+                _write(repo, f"mod{touched:02d}.py",
+                       f"def f{n}_{touched}():\n    return {n}\n# revision {n}\n")
+            git_commit(repo, f"touch {n}", author="Grace Hopper" if n % 2 else "Ada Lovelace",
+                       email=f"dev{n}@example.com", date=f"2024-02-0{n + 1}T10:00:00+00:00")
+        return repo
+
     def test_markdown_names_every_section(self):
         analysis, layout, _result = self.build_city(_layered_repo(self.scratch()), district_depth=1)
         report = build_report(analysis, layout)
@@ -301,6 +337,176 @@ class ReportTests(TempRepoCase):
         failures, skipped = evaluate_gates(report, ["violations", "cycles", "bogus"])
         self.assertEqual(len(failures), 1)
         self.assertTrue(any("bogus" in s for s in skipped))
+
+    def test_review_reports_what_each_limit_dropped(self):
+        """Every list this report cuts says what it showed and what it dropped.
+
+        The Health tab's own caps live in `health.review`; these are the report's
+        -- the same promise, on the surface this renderer owns.
+        """
+        analysis, layout, _result = self.build_city(self._budget_repo(35), district_depth=1)
+        report = build_report(analysis, layout)
+        text = render_markdown(report)
+        caps = {row["id"]: row for row in report["caps"]}
+
+        # 35 files are over the two-line budget; the list shows 30.
+        self.assertEqual(report["overBudgetCount"], 35)
+        self.assertEqual(len(report["overBudget"]), 30)
+        self.assertEqual(caps["overBudget"], {"id": "overBudget", "kept": 30, "dropped": 5, "limit": 30})
+        self.assertIn("…and 5 more files not shown: this list is cut at 30 of 35.", text)
+
+        # A list the cap did not cut contributes no sentence -- but it is still
+        # in the data, because `dropped: 0` is the positive claim that the list
+        # is whole, and it is the only way to tell a whole list from a cut one.
+        self.assertEqual(caps["debt"], {"id": "debt", "kept": 0, "dropped": 0, "limit": CAPS["debt"]})
+        self.assertEqual({row["id"] for row in report["caps"] if row["dropped"]}, {"overBudget"})
+        self.assertEqual(text.count("this list is cut at"), 1)
+
+    def test_fix_words_in_the_legend_come_from_FIX_RE(self):
+        """The report's fix vocabulary is read out of the pattern, not retyped.
+
+        The legend printed `("fix", "bug", "hotfix", "revert", "closes #12")` while
+        the analyzer counted a twelve-alternative pattern that then subtracts
+        every revert -- a published vocabulary the tool could not honour.
+        """
+        analysis, layout, _result = self.build_city(_layered_repo(self.scratch()), district_depth=1)
+        report = build_report(analysis, layout)
+        text = render_markdown(report)
+        published = report["fixWords"]
+
+        self.assertEqual(published["source"], "gitmeta.FIX_RE")
+        self.assertEqual(published["pattern"], FIX_RE.pattern)
+        # Every word the report publishes is one the matcher really counts.
+        for word in published["words"] + published["forms"]:
+            self.assertTrue(is_fix(word), f"{word!r} is published but FIX_RE does not match it")
+        for word in ("fix", "bug", "hotfix", "bugfix", "regression", "patch", "crash"):
+            self.assertIn(word, published["words"])
+            self.assertIn(f"`{word}`", text)
+        # Words the pattern deliberately excludes: "prefix" and "debug" are not
+        # fixes, which is why every alternative is anchored on a boundary.
+        for word in ("debug", "prefix", "cleanup", "refactor"):
+            self.assertNotIn(word, published["words"])
+            self.assertFalse(is_fix(word))
+        # `revert` is in the pattern and is then taken back out, so it is
+        # published with that qualification rather than quietly counted.
+        self.assertIn("revert", published["words"])
+        self.assertTrue(published["revertedIsNotAFix"])
+        self.assertIn("is_fix(subject) and not is_revert(subject)", text)
+        self.assertIn("counted as a revert and never as a fix", text)
+
+    def test_externals_reports_the_crate_cut(self):
+        """`total` says 60 while the list is forty of it: name both, and the gap."""
+        repo = self.scratch()
+        _init(repo)
+        for i in range(20):
+            _write(repo, f"client/app{i}.py", f"import acmelib{i}\n\ndef call():\n    return acmelib{i}\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, layout, _result = self.build_city(repo, district_depth=1)
+        report = build_report(analysis, layout)
+        text = render_markdown(report)
+        ext = report["externals"]
+        self.assertEqual(ext["total"], 20)
+        # The list the report publishes is the cut one, and the row beside it
+        # says what it cost -- the two must never be two different lists.
+        self.assertEqual(len(ext["packages"]), 15)
+        self.assertEqual(ext["packages"][0]["name"], "acmelib0")  # the 15 heaviest, by name
+        caps = {row["id"]: row for row in report["caps"]}
+        self.assertEqual(caps["packages"], {"id": "packages", "kept": 15, "dropped": 5, "limit": 15})
+        self.assertIn(
+            "20 third-party package(s) imported; manifests: none found. "
+            "The 15 heaviest are tabulated below, out of the 20 imported.",
+            text,
+        )
+        self.assertIn(
+            "…and 5 more packages not shown: this list is cut at 15 of 20. "
+            "`total` is the true count of imported packages, not the length of the table.",
+            text,
+        )
+
+    def test_hotspot_fraction_declines_to_flag_a_tiny_population(self):
+        """Five code files cannot support a 5% cut: the fraction allows none.
+
+        `round(5 * 0.05)` is 0, so on a population this small the floor of one
+        *is* the answer, and one file in five was published as "the top 5% of the
+        repository". The report says which of the two it is, and how many files
+        the claim was made over.
+        """
+        analysis, layout, _result = self.build_city(self._churn_repo(5, "small"), district_depth=1)
+        report = build_report(analysis, layout)
+        text = render_markdown(report)
+        row = report["populations"]["hotspots"]
+        self.assertEqual(row["population"], 5)
+        self.assertEqual(row["populationName"], "code files")
+        self.assertEqual(row["allows"], 0)  # round(5 * 0.05)
+        self.assertEqual(row["floor"], 1)
+        self.assertTrue(row["inList"] <= 1, f"a 5% cut on 5 files cannot name more than the floor: {row}")
+        self.assertIn("Measured over 5 code files: ", text)
+        if row["inList"]:
+            # The analyzer's floor is the answer, and the label must say so.
+            self.assertTrue(row["floorIsAnswer"])
+            self.assertEqual(row["share"], 0.2)
+            self.assertIn(
+                "The 5.0% cut allows 0, so its floor of 1 is the answer: 20.0% of the population, not 5.0%.",
+                text,
+            )
+        else:
+            self.assertFalse(row["floorIsAnswer"])
+            self.assertIn("The 5.0% cut allows 0 of them", text)
+
+        # 60 files: the fraction can be honoured, and names the top 3.
+        analysis, layout, _result = self.build_city(self._churn_repo(60, "big"), district_depth=1)
+        report = build_report(analysis, layout)
+        text = render_markdown(report)
+        row = report["populations"]["hotspots"]
+        self.assertEqual(row["population"], 60)
+        self.assertEqual(row["allows"], 3)
+        self.assertEqual(row["inList"], 3)
+        self.assertFalse(row["floorIsAnswer"])
+        self.assertEqual(row["share"], 0.05)
+        self.assertIn("Measured over 60 code files: 3 in this list (5.0%).", text)
+        self.assertIn("The 5.0% cut allows 3 of them.", text)
+
+    def test_every_capped_list_is_named(self):
+        """No list may be cut without a name, and no name without a list.
+
+        `emit.CAP_ORDER` is the emitter's disclosure vocabulary; `report.CAPS` is
+        this renderer's, and it exists because eight capped lists were not in the
+        other one. A cap that is not named here is a cap that reports nothing.
+        """
+        repo = _layered_repo(self.scratch())
+        out = os.path.join(self._tmp, "city")
+        _write(repo, "lib/big.py", "def small():\n    return 0\n")
+        _write(repo, "svc/harbour.py", "import acmelib\n\ndef call():\n    return acmelib.go()\n")
+        git_commit(repo, "add the harbour", date="2024-02-15T10:00:00+00:00")
+        self.build_city(repo, out_dir=out, district_depth=1)
+        # The second build grows a file that the baseline already knows, which
+        # is what turns a list on: an *added* file is reported as added and is
+        # never "became" anything.  This one passes 400 lines, so it becomes
+        # oversized (the `oversized` list), it grows (the `deltaGrown` cap) and
+        # it becomes oversized in the delta (the `deltaBecame` cap); the
+        # `acmelib` import in `svc/harbour.py` is what gives the `packages` cap
+        # a list at all.  Nothing else in the report is a cap, so every name in
+        # CAPS must come back a row.
+        _write(repo, "lib/big.py", "".join(
+            f"def big{i}():\n    return {i}\n\n" for i in range(200)))
+        git_commit(repo, "grow", date="2024-03-01T10:00:00+00:00")
+        analysis, layout, _result = self.build_city(repo, out_dir=out, district_depth=1)
+        report = build_report(analysis, layout, analysis.delta)
+
+        names = {row["id"] for row in report["caps"]}
+        self.assertEqual(names, set(CAPS), f"a cap in CAPS was never recorded, or one was invented: {names}")
+        for row in report["caps"]:
+            self.assertEqual(row["limit"], CAPS[row["id"]])
+            self.assertGreaterEqual(row["kept"], 0)
+            if row["dropped"] is not None:
+                self.assertGreaterEqual(row["dropped"], 0)
+                self.assertEqual(row["kept"], min(row["limit"], row["kept"] + row["dropped"]))
+
+        # The table is the whole vocabulary: a slice that bypasses `cut()` is a
+        # cap with no name, which is the bug this table exists to make impossible.
+        source = inspect.getsource(report_mod)
+        for forbidden in ("[:LIST_LIMIT", "[: LIST_LIMIT", "[:3]"):
+            self.assertNotIn(forbidden, source, f"an unnamed slice survived in report.py: {forbidden}")
 
 
 if __name__ == "__main__":

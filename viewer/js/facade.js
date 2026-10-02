@@ -37,6 +37,40 @@ export function styleFor(building) {
   return language % 3 === 0 ? 0 : language % 3 === 1 ? 2 : 1;
 }
 
+/**
+ * FNV-1a, 32 bit. The one hash in the viewer.
+ *
+ * It was written out three more times -- twice in `city.js` for
+ * `categoryColour` and `hueFor` (which must agree, because a language's
+ * category colour and an author's tint hue are the same decision), and once
+ * more as `cycleColour`'s golden-ratio sequence, which is not the same function
+ * at all and which the next contributor would have copied again. Two languages
+ * landing a shade apart is exactly the symptom of two hashes disagreeing about
+ * the same name.
+ *
+ * The bytes are unchanged: `2166136261` and `16777619` are the FNV-1a constants
+ * and they appear here and nowhere else in the viewer, so every per-name colour
+ * a saved view was built against still resolves to the same value.
+ */
+export function hash32(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * The same hash, read as a hue in [0, 1) -- the author tint's channel.
+ *
+ * Modulo 360 rather than divided, so it stays the exact number the per-author
+ * tints were already painted with.
+ */
+export function stableHue(text) {
+  return (hash32(text) % 360) / 360;
+}
+
 /** Stable 0..1 hash of an integer, used for every per-instance decision. */
 export function seedFor(building) {
   let hash = 2166136261 ^ ((building.id || 0) + 1);

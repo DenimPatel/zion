@@ -15,14 +15,23 @@ skybridges -- so bulk commits are excluded from coupling by an explicit rule.
 
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import re
 import subprocess
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from itertools import combinations
+
+from .history import stage_clock
 
 RECORD = "\x1e"
 FIELD = "\x1f"
+# Both separators are single ASCII control characters, so they are the same
+# bytes in a decoded string; the log is walked as bytes so that only one copy of
+# the repository's whole history is ever in memory.
+RECORD_BYTES = RECORD.encode("ascii")
 
 # A commit is coupling-eligible only if it touched few enough files to express a
 # real relationship.  `max(8, ...)` keeps small repos working; the 0.2 fraction
@@ -42,6 +51,11 @@ BUCKET_DAYS = 30.0
 # for half as much as one from today, so lifetime churn (which cranes already
 # used before this) and *recent* churn tell different stories.
 HEAT_HALF_LIFE_DAYS = 30.0
+
+# ISO date string -> unix timestamp, filled by `_iso_to_ts`. A repository has
+# far fewer distinct commit dates than commits, and the parse is pure, so the
+# memo is invisible in the output and worth a great deal in the loop.
+_ISO_TS: dict[str, float] = {}
 
 # A commit whose subject says it repairs something. Conventional-commit
 # prefixes (`fix:`, `fix(api):`), the words people actually write, and issue
@@ -137,7 +151,43 @@ class GitIndex:
     first_ts: float = 0.0
     last_ts: float = 0.0
     active_dates: int = 0
-    coupling: dict[tuple[str, str], int] = field(default_factory=dict)
+    # path pair -> commits that touched both. A `Counter` because the co-change
+    # pass ADDS to it: `dict.update` would *replace* an existing key with the
+    # count from this commit, resetting "these two changed together 4 times" to
+    # 1 for every pair after the first. `Counter.update` on a plain iterable of
+    # keys is the one add-per-key path that runs in C, and it is what the pair
+    # loop below uses.
+    coupling: dict = field(default_factory=Counter)
+    # -- what `MAX_COUPLING_PAIRS` cost, in three numbers ------------------
+    #
+    # The cap used to cut the pair pass and record nothing, so a repository
+    # where it bit was indistinguishable from one where the history simply had
+    # no more pairs in it. These are the disclosure: `emit` turns them into the
+    # `coupling` row of `manifest.caps`.
+    #
+    # `coupling_capped` is the positive statement that the cap ever bit. It is
+    # a separate field rather than `bool(coupling_pairs_dropped)` because "the
+    # cap bit and dropped nothing" is reachable and means something: a commit
+    # whose files are all ones the counter already holds adds no new keys, so
+    # it can be excluded with a dropped count of zero.
+    coupling_capped: bool = False
+    # Eligible commits refused whole, once the cap was reached. A reader who
+    # sees this knows the number below is not the whole history, however small
+    # it is.
+    coupling_skipped_commits: int = 0
+    # Co-change pair OCCURRENCES in the commits the cap excluded, as
+    # k(k-1)/2 per commit over that commit's own unique paths.
+    #
+    # This is deliberately not called a count of pairs: the same pair seen in
+    # two excluded commits is two occurrences and one missing key, so this
+    # number is an UPPER BOUND on the keys the counter is missing and never
+    # understates it. It is exact about what it measures -- the work the cap
+    # declined to do -- and it is O(1) per skipped commit, which is the only
+    # reason it can be recorded at all: counting the distinct pairs those
+    # commits would have added is the very expansion the cap exists to avoid.
+    # So `len(coupling) + coupling_pairs_dropped` is NOT a total; the honest
+    # total is unknown by construction and a consumer must not print it.
+    coupling_pairs_dropped: int = 0
     # author -> timestamp of their newest commit anywhere in the repo, so a
     # file's owner can be told apart from an owner who has since moved on.
     author_last_ts: dict[str, float] = field(default_factory=dict)
@@ -178,6 +228,31 @@ def _run_git(root: str, args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
+def _git_failure(proc: subprocess.CompletedProcess) -> str:
+    """The one line of stderr that says why a git call failed."""
+    text = (proc.stderr or b"").decode("utf-8", "replace").strip().split("\n")[-1]
+    return f"exit {proc.returncode}" + (f": {text}" if text else "")
+
+
+def _iter_blocks(data: bytes):
+    """One `git log` record at a time, never the whole log as a list of records.
+
+    `git log --numstat` is the largest thing the analyzer reads -- one line per
+    file per commit -- so the records are walked as a sliding window over the
+    bytes.  Splitting the decoded text would hold three copies of the
+    repository's history at once: the bytes, the decoded string, and a list
+    holding every record.
+    """
+    start = 0
+    length = len(data)
+    while start < length:
+        end = data.find(RECORD_BYTES, start)
+        if end < 0:
+            end = length
+        yield data[start:end]
+        start = end + 1
+
+
 def read_git_index(root: str, candidates: set[str] | None = None, rev: str | None = None) -> GitIndex:
     """Read all git-derived metrics in one pass.
 
@@ -186,6 +261,12 @@ def read_git_index(root: str, candidates: set[str] | None = None, rev: str | Non
     candidate paths are recorded. ``rev`` reads the history as of an older
     commit instead of HEAD (``zion.py --compare``); nothing is checked out.
     """
+    with stage_clock().measure("git"):
+        return _read_git_index(root, candidates, rev)
+
+
+def _read_git_index(root: str, candidates: set[str] | None, rev: str | None) -> GitIndex:
+    """`read_git_index`, split out so the `git` stage clock can wrap it whole."""
     index = GitIndex()
 
     probe = _run_git(root, ["rev-parse", "--is-inside-work-tree"])
@@ -196,6 +277,18 @@ def read_git_index(root: str, candidates: set[str] | None = None, rev: str | Non
     tracked = (
         _run_git(root, ["ls-tree", "-r", "--name-only", rev]) if rev else _run_git(root, ["ls-files"])
     )
+    if tracked.returncode != 0:
+        # A listing that FAILED is not a repository with nothing in it.  The two
+        # states look identical from the stdout alone -- a failed call prints
+        # nothing -- and they are not the same claim: one is a fact about the
+        # repository, the other is a fault in the reading of it.  The sibling
+        # `git log` call below already checks, which is what made the omission a
+        # bug rather than a house style.  `reason` is a diagnostic, not a flag:
+        # `metrics.compute_flags` still turns an unavailable index into the one
+        # "no git history" note.
+        command = "ls-tree" if rev else "ls-files"
+        index.reason = f"git {command} failed ({_git_failure(tracked)})"
+        return index
     tracked_count = len([p for p in tracked.stdout.decode("utf-8", "replace").split("\n") if p])
     if tracked_count == 0:
         index.reason = "no tracked files"
@@ -215,14 +308,13 @@ def read_git_index(root: str, candidates: set[str] | None = None, rev: str | Non
         ],
     )
     if proc.returncode != 0:
-        index.reason = "git log failed"
+        index.reason = f"git log failed ({_git_failure(proc)})"
         return index
 
-    text = proc.stdout.decode("utf-8", errors="replace")
     dates_seen: set[str] = set()
 
-    for block in text.split(RECORD):
-        block = block.strip("\n")
+    for raw in _iter_blocks(proc.stdout):
+        block = raw.decode("utf-8", "replace").strip("\n")
         if not block.strip():
             continue
         lines = block.split("\n")
@@ -276,12 +368,30 @@ def read_git_index(root: str, candidates: set[str] | None = None, rev: str | Non
         else:
             index.eligible_commits += 1
             index._max_eligible = max(index._max_eligible, len(entries))
+            paths = sorted({p for p, _, _ in entries})
             if len(index.coupling) < MAX_COUPLING_PAIRS:
-                paths = sorted({p for p, _, _ in entries})
-                for i in range(len(paths)):
-                    for j in range(i + 1, len(paths)):
-                        key = (paths[i], paths[j])
-                        index.coupling[key] = index.coupling.get(key, 0) + 1
+                # Counting the combinations of one commit is k(k-1)/2 pairs --
+                # 19,900 of them at the 200-file ceiling -- and doing it one
+                # Python iteration at a time is the longest thing in the build.
+                # `Counter.update` over a plain iterable of keys adds one per key
+                # in C, so a commit costs two C passes instead of k(k-1)/2
+                # interpreted ones, and the pairs arrive in the order the loops
+                # produced them: the dict's iteration order is unchanged, which
+                # is what a stable sort by shared-commit count in `bridges.json`
+                # relies on.
+                index.coupling.update(combinations(paths, 2))
+                if len(index.coupling) >= MAX_COUPLING_PAIRS:
+                    index.coupling_capped = True
+            else:
+                # Past the cap the commit is refused whole -- that is the
+                # contract `test_the_coupling_cap_admits_a_whole_commit_or_
+                # skips_it_whole` pins, and moving the check into the pair loop
+                # would move every bridge. What is left of it is counted at
+                # O(1): the pair occurrences it carried, which is the work the
+                # cap declined to do, and the commits it declined it for.
+                index.coupling_capped = True
+                index.coupling_skipped_commits += 1
+                index.coupling_pairs_dropped += len(paths) * (len(paths) - 1) // 2
 
         for path, added, deleted in entries:
             if candidates is not None and path not in candidates:
@@ -342,22 +452,31 @@ def _finalize_activity(index: "GitIndex") -> None:
 
 
 def _iso_to_ts(iso: str) -> float:
-    """Parse an ISO-8601 date from git without requiring Python 3.11's fromisoformat quirks."""
+    """Parse an ISO-8601 date from git without requiring Python 3.11's fromisoformat quirks.
+
+    Memoised on the exact string: `fromisoformat` is a pure function of its
+    argument, so a repository with 200,000 commits and 40 distinct dates parses
+    40 times rather than 200,000.  The import that used to sit inside this
+    function ran once per commit, which is the other half of the cost and the
+    reason it is at module scope now.
+    """
+    cached = _ISO_TS.get(iso)
+    if cached is not None:
+        return cached
     iso = iso.strip()
     if not iso:
+        _ISO_TS[iso] = 0.0
         return 0.0
     candidate = iso.replace("Z", "+00:00")
     try:
-        import datetime as _dt
-
-        return _dt.datetime.fromisoformat(candidate).timestamp()
+        value = _dt.datetime.fromisoformat(candidate).timestamp()
     except ValueError:
         try:
-            import datetime as _dt
-
-            return _dt.datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").timestamp()
+            value = _dt.datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").timestamp()
         except ValueError:
-            return 0.0
+            value = 0.0
+    _ISO_TS[iso] = value
+    return value
 
 
 def days_since(ts: float, now: float | None = None) -> float:

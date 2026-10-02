@@ -14,6 +14,13 @@
      percentage of the viewport instead gets this wrong at every size but the
      one it was tuned on -- at 720px tall a 62vh legend ran into the footer. */
   --panel-space: calc(100vh - 355px);
+  /* The minimap's own square, named once so the map, the reservation the
+     inspector makes for it and the narrow-viewport cap cannot drift apart.
+     The canvas is a square in every case; only the number moves. */
+  --minimap-size: 212px;
+  /* What the map costs the right-hand column below it: the square plus the
+     panel's own padding, border and header. */
+  --minimap-block: calc(var(--minimap-size) + 44px);
   --accent: #ffb347;
   --accent-dim: #7c5a2a;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
@@ -34,14 +41,47 @@ html, body {
 
 #scene { display: block; width: 100vw; height: 100vh; }
 
+/* Off screen, not out of the tree. A `display: none` or `visibility: hidden`
+   would remove the text from the accessibility tree, which is the one thing this
+   class must not do -- it exists so a description can be read and a live region
+   can announce. The 1px clip is the standard way to do that without a scroll
+   bar and without taking part in layout. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------------------------------------------------------------------------
+   The HUD grid.
+
+   The middle row is `minmax(0, 1fr)`, not `1fr`. `1fr` floors the row at its
+   content's min-content size, so a long legend pushed the row past the viewport
+   and the footer off the bottom. `minmax(0, 1fr)` lets the row be exactly the
+   space between the titlebar and the footer, and `min-height: 0` on the panels
+   lets them take that number instead of the `--panel-space` guess at it -- the
+   panels are now sized by the layout that holds them, not by arithmetic about
+   how tall the chrome is supposed to be.
+
+   `--panel-space` stays declared, with the same value and the same meaning, for
+   anything that measures the chrome against it; the stylesheet no longer sizes
+   a panel with it.
+   --------------------------------------------------------------------------- */
 #hud {
   position: fixed;
   inset: 0;
   pointer-events: none;
   padding: 14px;
   display: grid;
-  grid-template-columns: minmax(260px, 340px) 1fr minmax(290px, 380px);
-  grid-template-rows: auto 1fr auto;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr) minmax(290px, 380px);
+  grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 12px;
 }
 
@@ -130,13 +170,22 @@ h2 {
   grid-column: 1;
   grid-row: 2;
   align-self: start;
-  max-height: var(--panel-space);
+  /* The grid row it sits in, not an estimate of it. `min-height: 0` is what
+     lets a flex column with a scrolling tab panel actually shrink. */
+  min-height: 0;
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   padding: 0;
   overflow: hidden;
 }
+/* `flex: none` matters. As a flex item with the default `flex-shrink: 1`, a
+   4526px legend shrank the header below its own content: the tab bar kept
+   painting, but the panel's first lines were underneath it and cut in half. The
+   scroller below is the thing that should give way, and it can, because its
+   `overflow: auto` makes its automatic minimum height zero. */
 .guide-head {
+  flex: none;
   padding: 11px 12px 0;
   border-bottom: 1px solid var(--edge);
 }
@@ -155,7 +204,7 @@ h2 {
 .guide-tabs button:hover { color: var(--ink); }
 .guide-tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
 .guide-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-#guide [role="tabpanel"] { overflow: auto; padding: 8px 12px 12px; }
+#guide [role="tabpanel"] { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 12px 12px; }
 #guide [role="tabpanel"][hidden] { display: none; }
 .guide-intro { margin: 0 0 6px; line-height: 1.45; }
 
@@ -373,7 +422,8 @@ body.labels-hidden #map-labels { display: none; }
   grid-row: 2;
   align-self: start;
   position: relative;
-  max-height: var(--panel-space);
+  min-height: 0;
+  max-height: 100%;
   overflow: auto;
 }
 #inspector[hidden] { display: none; }
@@ -534,12 +584,19 @@ body.panels-hidden #guide { display: none; }
   align-items: center;
   justify-content: center;
   gap: 14px;
+  padding: 16px;
   background: #05070d;
   z-index: 20;
   color: var(--ink-dim);
-  transition: opacity 0.4s ease;
+  /* `visibility` is transitioned on a delay rather than not at all, so the
+     overlay is still there for the length of the fade and gone the instant it
+     ends. Without it the fade played to an invisible-but-present element: the
+     overlay keeps its box, its z-index and its "Building the city…" text in the
+     accessibility tree for the whole session, and every screen-reader user is
+     told the city is still loading long after it is. */
+  transition: opacity 0.4s ease, visibility 0s linear 0.4s;
 }
-#loading.done { opacity: 0; pointer-events: none; }
+#loading.done { opacity: 0; visibility: hidden; pointer-events: none; }
 .spinner {
   width: 26px;
   height: 26px;
@@ -550,7 +607,16 @@ body.panels-hidden #guide { display: none; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 #loading.error .spinner { display: none; }
-#loading.error #loading-text { color: #f87171; max-width: 620px; text-align: center; font-family: var(--mono); }
+/* A boot failure is the one message that must be readable on a phone, so its
+   measure is capped by the viewport and not by a number chosen for a desktop:
+   620px of monospace ran off the right edge of a 420px screen. */
+#loading.error #loading-text {
+  color: #f87171;
+  max-width: min(620px, 100%);
+  text-align: center;
+  font-family: var(--mono);
+  line-height: 1.5;
+}
 
 /* ---------- City Hall ---------- */
 #cityhall {
@@ -841,6 +907,69 @@ body.detail-page {
    not hide these; without this the unlock form shows on a plaintext city. */
 #detail-vault[hidden] { display: none; }
 
+/* ---------- unlock (a locked city) ----------
+   #vault is a grid child of #hud and had no grid-column and no grid-row, so it
+   took the first cell the auto-placer could find: row 1, column 3, a 290px box
+   wedged into the top-right corner under the titlebar, holding a paragraph, a
+   form and a status line. On a locked city -- the one time it is on screen --
+   the thing that explains why every name is ciphertext was the least legible
+   panel in the tool, and at 420px it overlapped the titlebar outright. It gets
+   the same centred placement City Hall has, and the same share of the panel
+   row. */
+#vault {
+  grid-column: 1 / 4;
+  grid-row: 2;
+  justify-self: center;
+  align-self: start;
+  width: min(520px, 92vw);
+  max-height: 100%;
+  overflow: auto;
+  position: relative;
+  background: rgba(8, 11, 19, 0.95);
+}
+#vault h2 { margin: 0 0 6px; }
+#vault > p { margin: 0 0 8px; line-height: 1.5; }
+/* The passphrase field was a bare user-agent input: a white box in a dark
+   panel, and the only control in the HUD that did not match the others. */
+#vault-form { display: flex; gap: 8px; align-items: center; margin: 0 0 8px; }
+#vault-passphrase {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 6px;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 6px 8px;
+}
+#vault-passphrase:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#vault-form button {
+  flex: none;
+  padding: 6px 12px;
+  background: rgba(255, 179, 71, 0.16);
+  border: 1px solid rgba(255, 179, 71, 0.4);
+  border-radius: 6px;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+#vault-form button:hover { background: rgba(255, 179, 71, 0.28); }
+#vault-form button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The status line carries three different sentences and a screen reader is told
+   each of them (role="status" in the markup). It is the only place the reader
+   learns a passphrase was wrong, so it is set apart from the explanation above
+   it rather than left as another dim paragraph. */
+#vault-status {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--edge);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 /* ---------- detail-window open button ---------- */
 #inspector-open-detail {
   display: block;
@@ -1001,7 +1130,7 @@ body.history-active #history-out { color: #ff7a4a; }
   position: fixed;
   right: 14px;
   bottom: calc(var(--footer-h, 58px) + 26px);
-  width: 232px;
+  width: min(232px, calc(100vw - 28px));
   padding: 8px 10px 10px;
   z-index: 3;
   pointer-events: auto;
@@ -1020,10 +1149,14 @@ body.history-active #history-out { color: #ff7a4a; }
   cursor: pointer;
 }
 .minimap-actions button:hover, .minimap-pill:hover { color: var(--ink); border-color: rgba(148, 163, 184, 0.45); }
+/* The canvas is a square, sized from the panel rather than pinned to a pixel
+   value: `minimap.js` reads `getBoundingClientRect()` and rescales its backing
+   store, so any size here is drawn correctly at any density. */
 #minimap-canvas {
   display: block;
-  width: 212px;
-  height: 212px;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  height: auto;
   border-radius: 6px;
   cursor: crosshair;
   touch-action: none;
@@ -1050,8 +1183,11 @@ body.history-active #history-out { color: #ff7a4a; }
 #minimap.collapsed canvas,
 #minimap.collapsed .minimap-tip { display: none; }
 #minimap.collapsed .minimap-pill { display: block; background: var(--panel); }
-/* The inspector shares the right-hand column: leave the map its corner. */
-body.minimap-open #inspector { max-height: calc(var(--panel-space) - 250px); }
+/* The inspector shares the right-hand column: leave the map its corner. The
+   reservation is the map's own declared size plus its chrome, so shrinking the
+   map on a narrow viewport moves the reservation with it instead of leaving a
+   hard-coded 250px behind. */
+body.minimap-open #inspector { max-height: calc(100% - var(--minimap-block)); }
 body.hall-open #minimap { opacity: 0.25; }
 body.panels-hidden #minimap:not(.collapsed) { opacity: 0.85; }
 
@@ -1348,14 +1484,183 @@ body.panels-hidden #minimap:not(.collapsed) { opacity: 0.85; }
 .guide-tabs button[tabindex="-1"] { color: var(--ink-dim); }
 
 /* ---------------------------------------------------------------------------
+   Focus.
+
+   Eleven controls had a hand-written `:focus-visible` rule and the rest had
+   whatever the user agent drew. That is the wrong way round: the controls that
+   needed it most were the ones nobody styled -- the palette's text field, whose
+   own `outline: none` left a one-pixel border-colour change as the only cue,
+   the inspector's close button, the minimap's zoom buttons, the titlebar's
+   three. So this is one ring for everything focusable in the HUD, and it is
+   placed last in the file on purpose: at equal specificity, the later rule
+   wins, which is what lets it replace `.palette-box input { outline: none }`
+   while the deliberate rings above it -- the tabs' inset ring, the legend
+   name's 1px offset -- keep their own offsets on their higher specificity.
+   --------------------------------------------------------------------------- */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* On the two controls whose own fill is the accent, an accent ring is the same
+   colour as the background it is drawn on and vanishes. A light ring does not. */
+.chip-dim.active:focus-visible,
+.g-highlight.active:focus-visible { outline-color: var(--ink); }
+
+/* `#scene` is not focusable -- the camera is driven by keys, not by a focus
+   ring -- but it takes a name and a description, and this is the class that
+   makes the description reachable without moving the layout. */
+#scene-description { max-width: 40em; }
+
+/* ---------------------------------------------------------------------------
+   Narrow viewports.
+
+   The three-column HUD needs 260 + 290 of panel plus the centre, the two gaps
+   and 28px of page padding: about 602px before it can lay out at all. Below the
+   breakpoint the centre column is the one that goes -- there is no room for a
+   city between two panels -- and the panels stack in the single remaining
+   column, so the HUD is one scrollable surface instead of three clipped ones.
+
+   Two rules do the work that used to be a guess. The footer spans `1fr` rather
+   than the summed width of three fixed columns, which is why the key list and
+   the Lit-windows slider used to run off the right edge with no way to reach
+   them. And the guide stands down while the inspector is up, read straight off
+   the DOM with `:has()` -- at this width they share a cell, so leaving the
+   guide in place would leave its buttons in the tab order behind an opaque
+   panel.
+   --------------------------------------------------------------------------- */
+@media (max-width: 900px) {
+  #hud {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 10px;
+  }
+
+  /* Everything that spanned the full width now spans the only column. */
+  #titlebar,
+  footer#controls,
+  #tour,
+  #cityhall,
+  #detail-overlay,
+  #vault,
+  #guide,
+  #inspector { grid-column: 1; }
+
+  #titlebar {
+    gap: 6px 8px;
+    padding: 2px;
+  }
+  #titlebar h1 { font-size: 17px; }
+  #city-subtitle { font-size: 10.5px; }
+  #plan-toggle { margin-left: 0; }
+  #plan-toggle, #view-link, #panels-toggle { padding: 5px 9px; }
+
+  /* The guide and the inspector are the same cell now: one at a time. */
+  #guide { grid-row: 2; }
+  #inspector {
+    grid-row: 2;
+    /* Opaque, because the guide is behind it and the guide is bright. */
+    background: var(--panel-solid);
+  }
+  /* `display: none`, not `opacity`, for the panel that is behind a full-cell
+     overlay: an element at low opacity is still in the tab order, so Tab would
+     walk a reader through a legend they cannot see. The guide stands down for
+     the inspector, and the inspector stands down for the two overlays and the
+     unlock panel, which each fill the cell. */
+  body:has(#inspector:not([hidden])) #guide,
+  body:has(#cityhall:not([hidden])) #guide,
+  body:has(#detail-overlay:not([hidden])) #guide,
+  body:has(#vault:not([hidden])) #guide,
+  body:has(#cityhall:not([hidden])) #inspector,
+  body:has(#detail-overlay:not([hidden])) #inspector,
+  body:has(#vault:not([hidden])) #inspector { display: none; }
+
+  #cityhall, #detail-overlay {
+    grid-row: 2;
+    width: 100%;
+    max-width: 100%;
+    max-height: 100%;
+  }
+  #vault {
+    grid-row: 2;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  /* The controls: the key list is reference, and reference wraps. Time and Lit
+     windows share a row and History takes one of its own, because as a wrapping
+     flex line each control claimed a row of its own and the footer grew to a
+     quarter of a phone's height. */
+  footer#controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding: 8px 10px;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .control { min-width: 0; gap: 6px; }
+  /* A two-word label that wraps ("Lit / windows") costs a whole row and reads as
+     a broken control, so the label keeps its words and the slider gives way. */
+  .control label { white-space: nowrap; }
+  #history-control { grid-column: 1 / -1; }
+  .keys { grid-column: 1 / -1; }
+  input[type="range"] { flex: 1 1 0; width: auto; min-width: 0; }
+  #history-control input[type="range"] { flex: 1 1 auto; }
+  output { min-width: 34px; }
+  .keys { font-size: 11px; gap: 3px 10px; }
+
+  #tour { padding: 10px 12px; }
+  #tour-caption { font-size: 12.5px; }
+
+  /* The map earns less width than a third of a phone, and the reservation the
+     inspector makes for it follows the same number, because both read
+     `--minimap-size`. */
+  :root { --minimap-size: clamp(120px, 42vw, 232px); }
+  #minimap { width: var(--minimap-size); }
+
+  /* Overlays sized against the viewport stop being sized against the viewport
+     when the viewport is the small thing. */
+  #tooltip { max-width: min(320px, calc(100vw - 24px)); }
+  #prompt { bottom: calc(var(--controls-height, 54px) + 40px); max-width: calc(100vw - 24px); }
+  #palette { padding-top: 6vh; }
+  #filter-results { max-height: 40vh; }
+  #palette-results { max-height: 46vh; }
+  .hall-table td.num { width: 72px; }
+  .hall-matrix th.col { max-height: 90px; }
+}
+
+/* ---------------------------------------------------------------------------
    Reduced motion. The city is the content, so nothing here removes it -- the
    camera stops easing to where it was already going, the beacons stop blinking
    and the tour stops advancing itself. Every one of those is a movement the
    reader did not ask for.
+
+   The stylesheet holds exactly four motions, and all four are named below:
+   the legend switch's knob (hud.css:310), the loading overlay's fade (:590),
+   the loading spinner (:599) and the tour progress bar (:785). Naming them is
+   the documentation; the blanket rule after them is the enforcement, because a
+   list can only describe the animations that existed when it was written and
+   the next one would otherwise ship unguarded. `0.001ms` rather than `none`
+   keeps `animationend`/`transitionend` firing, so nothing that waits on an
+   event waits forever.
    --------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
   .g-switch::after { transition: none; }
   #loading { transition: none; }
   #tour-progress-bar { transition: none; }
   #loading .spinner { animation: none; }
+
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
 }

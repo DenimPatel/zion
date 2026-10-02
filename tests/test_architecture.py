@@ -1,0 +1,969 @@
+"""Folder-level architecture: the two coupling populations, the zone ladder,
+the twin bar, and "many cooks".
+
+Every fixture here is a real repository with real git history, built the way
+`test_third_layer.py` builds its zone fixtures, and every expectation is a
+number a reader could check by hand from the files that were written.
+
+The five items under test are Z-228 (a folder whose only neighbours are tests
+can be zoned, and a folder nobody can measure says so), Z-229 (a red flag with
+nothing beneath it is named), Z-230 (every signal this module produces has a
+legend row), Z-222 (the twin bar is the run, not the whole of the smaller
+file) and Z-226 ("many cooks" is one definition, measured in recency-weighted
+lines over one window).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import unittest
+from unittest import mock
+
+from support import (
+    ROOT,
+    TempRepoCase,
+    git_commit,
+    read_bytes,
+    read_json,
+    read_string_table,
+    resolve,
+)
+
+import analyzer.architecture as arch_mod
+
+
+def _bar(name: str, fallback):
+    """A bar this module declares, read through a fallback.
+
+    The fallback keeps this test module loadable against the analyzer as it was
+    before the two-population change, so each test below fails on its own
+    assertion instead of on the import; `BarDeclarationTests` is what checks
+    that the names are the module's own.
+    """
+    return getattr(arch_mod, name, fallback)
+
+
+UNPLACED_NO_TYPES = _bar("UNPLACED_NO_TYPES", "no types to abstract")
+UNPLACED_FEW_TYPES = _bar("UNPLACED_FEW_TYPES", "too few types to judge abstractness")
+UNPLACED_NO_COUPLING = _bar("UNPLACED_NO_COUPLING", "no import in either direction")
+UNPLACED_FEW_COUPLED = _bar(
+    "UNPLACED_FEW_COUPLED", "far from the sequence, too little coupled to call it a zone"
+)
+UNPLACED_ON_SEQUENCE = _bar("UNPLACED_ON_SEQUENCE", "near the main sequence")
+CLONE_MIN_RUN_LINES = _bar("CLONE_MIN_RUN_LINES", 12)
+CLONE_RUN_FINGERPRINTS = _bar("CLONE_RUN_FINGERPRINTS", 3)
+MANY_COOKS_AUTHORS = _bar("MANY_COOKS_AUTHORS", 5)
+
+
+def clone_twin(shared: int, smaller: int):
+    """The twin rule, which has to have an owner somewhere in the analyzer."""
+    if not hasattr(arch_mod, "clone_twin"):
+        raise AssertionError("architecture.clone_twin is missing: the twin bar has no owner")
+    return arch_mod.clone_twin(shared, smaller)
+
+
+class BarDeclarationTests(unittest.TestCase):
+    """The bars this test module reads are the analyzer's own, not literals."""
+
+    def test_every_bar_this_module_declares_is_its_own(self):
+        for name in ("UNPLACED_NO_TYPES", "UNPLACED_FEW_TYPES", "UNPLACED_NO_COUPLING",
+                     "UNPLACED_FEW_COUPLED", "UNPLACED_ON_SEQUENCE", "CLONE_MIN_RUN_LINES",
+                     "CLONE_RUN_FINGERPRINTS", "MANY_COOKS_AUTHORS", "CLONE_SHARE_RATIO",
+                     "ZONE_DISTANCE", "ZONE_MIN_CLASSES", "ZONE_MIN_COUPLING", "RECENT_MONTHS"):
+            self.assertTrue(hasattr(arch_mod, name), name)
+        # And every overridable bar is declared in the one table a rules file
+        # can name, so there is no second list to forget to document.
+        for key in ("zone.min_distance", "zone.min_classes", "zone.min_coupling",
+                    "teams.recent_months", "teams.many_cooks_authors",
+                    "teams.many_cooks_top_share", "clones.min_run_lines", "clones.share_ratio"):
+            self.assertIn(key, arch_mod.THRESHOLD_DEFAULTS, key)
+
+
+def _write(repo: str, rel: str, body: str) -> None:
+    path = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(path) or repo, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+def _init(repo: str) -> None:
+    os.makedirs(repo)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+
+
+def _unit(rel: str, name: str) -> str:
+    """A file with enough real code to be fingerprinted and not read as blank.
+
+    `clones.fingerprint` drops normalised lines under six characters and files
+    with fewer than six such lines, so a two-line stub would be eligible for
+    nothing and would make every hidden-coupling count here vacuous.
+    """
+    body = [f"# {rel} -- a unit of work with enough lines to be measured.", ""]
+    for index in range(8):
+        body.append(f"def {name}_{index}(value):")
+        body.append(f"    total = value + {index}")
+        body.append("    return total * 2 - 1")
+        body.append("")
+    return "\n".join(body) + "\n"
+
+
+def _coupled_folders(repo: str, folders: int = 6) -> str:
+    """`folders` sibling folders, every two of them changing together once.
+
+    Six folders give C(6,2) = 15 qualifying folder pairs, which is more than
+    `MAX_DISTRICT_COUPLING` (12) -- so this fixture bites the district cap at
+    its shipped value, with no constant lowered and nothing mocked. One commit
+    per folder pair is enough: the district cap has no minimum shared-commit
+    bar (`HIDDEN_MIN_COMMITS` is the hidden-coupling pass's, and this fixture
+    deliberately produces no hidden coupling at all -- each pair shares one
+    commit, so nothing reaches three).
+    """
+    _init(repo)
+    for index in range(folders):
+        _write(repo, f"f{index}/__init__.py", "")
+        # `mod.py` imports its own folder's `base.py`: `finalize_architecture`
+        # returns before the co-change block when no import resolved at all, so
+        # a fixture with no imports would exercise nothing below this line.
+        _write(repo, f"f{index}/mod.py",
+               f"from f{index} import base\n\n\n" + _unit(f"f{index}/mod.py", f"unit{index}"))
+        _write(repo, f"f{index}/base.py", _unit(f"f{index}/base.py", f"base{index}"))
+    # The initial commit touches 3 * folders files and is therefore bulk: it
+    # contributes no coupling at all, which is the point of the bulk rule and
+    # is asserted below rather than assumed.
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+
+    day = 2
+    for left in range(folders):
+        for right in range(left + 1, folders):
+            for index in (left, right):
+                path = os.path.join(repo, f"f{index}/mod.py")
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(f"\n# revision with f{1 - index}\n")
+            git_commit(repo, f"f{left} and f{right} move together",
+                       date=f"2024-01-{day:02d}T10:00:00+00:00")
+            day += 1
+    return repo
+
+
+def _hidden_coupling_repo(repo: str, partners: int = 10, filler: int = 45) -> str:
+    """One hub and `partners` files that keep changing together without imports.
+
+    Three commits each touch the hub and every partner, so every pair shares
+    three commits and each partner is in all three of the hub's commits: the
+    share gate (`HIDDEN_MIN_SHARE`) is 1.0 for all of them. `hub/hub.py` and
+    `far/p*.py` never import each other -- `far/p*.py` imports `far/base.py`,
+    a sibling of its own -- and `far/base.py` is imported, which is what puts
+    "python" in the set of languages whose imports resolved at all.
+
+    `partners` is 10 rather than 9 so the hub's ten partners exceed
+    `MAX_HIDDEN_PER_FILE` (8) at the shipped value: this fixture bites that cap
+    with nothing lowered. `filler` is what makes the same three commits
+    coupling-*eligible*: a commit touching more than
+    `max(8, tracked * 0.2)` files is bulk and contributes no pairs at all, so
+    eleven files per commit needs 55 tracked files, and 45 of them are filler.
+    """
+    _init(repo)
+    for index in range(filler):
+        _write(repo, f"fill/n{index:02d}.py", _unit(f"fill/n{index:02d}.py", f"fill{index}"))
+    _write(repo, "hub/__init__.py", "")
+    _write(repo, "hub/base.py", _unit("hub/base.py", "hubbase"))
+    _write(repo, "hub/hub.py", "from hub import base\n\n\n" + _unit("hub/hub.py", "hubunit"))
+    _write(repo, "far/__init__.py", "")
+    _write(repo, "far/base.py", _unit("far/base.py", "farbase"))
+    for index in range(partners):
+        _write(repo, f"far/p{index}.py", "from far import base\n\n\n" + _unit(f"far/p{index}.py", f"far{index}"))
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+    for revision in range(3):
+        for rel in ["hub/hub.py"] + [f"far/p{index}.py" for index in range(partners)]:
+            with open(os.path.join(repo, rel), "a", encoding="utf-8") as fh:
+                fh.write(f"\n# revision {revision}\n")
+        git_commit(repo, f"revision {revision}", date=f"2024-01-{revision + 2:02d}T10:00:00+00:00")
+    return repo
+
+
+def _test_only_repo(repo: str) -> str:
+    """One folder per rung of the zone ladder, so every branch is reachable.
+
+    `core` is concrete and only its own tests import it -- the folder the zone
+    rule used to be unable to reach. `api` is abstract and off the sequence but
+    too thinly coupled to call a zone. `mix` sits on the sequence. `lib` has
+    types and no import in either direction, so nothing could measure it.
+    `docs` and `tests` have no types to abstract.
+    """
+    _init(repo)
+    _write(repo, "core/__init__.py", "")
+    _write(repo, "core/model.py", "class Order:\n    pass\n\n\nclass Line:\n    pass\n")
+    for name in ("orders", "refunds", "shipping"):
+        _write(
+            repo,
+            f"tests/test_{name}.py",
+            "from core import model\n\n\ndef test_it():\n    assert model.Order()\n",
+        )
+    _write(repo, "api/__init__.py", "")
+    _write(
+        repo,
+        "api/ports.py",
+        "from typing import Protocol\nfrom std import base\n\n\nclass Repo(Protocol):\n    pass\n\n\n"
+        "class Bus(Protocol):\n    pass\n",
+    )
+    _write(repo, "std/__init__.py", "")
+    _write(repo, "std/base.py", "class Base:\n    pass\n")
+    _write(repo, "mix/__init__.py", "")
+    _write(
+        repo,
+        "mix/thing.py",
+        "from typing import Protocol\nfrom std import base\n\n\nclass Store(Protocol):\n    pass\n\n\n"
+        "class Cache:\n    pass\n",
+    )
+    _write(repo, "web/__init__.py", "")
+    _write(
+        repo,
+        "web/main.py",
+        "from api import ports\nfrom mix import thing\n\n\ndef run():\n    return thing.Cache()\n",
+    )
+    _write(repo, "lib/orphan.py", "class Alpha:\n    pass\n\n\nclass Beta:\n    pass\n")
+    _write(repo, "docs/notes.md", "# Notes\n\nNothing here imports anything.\n")
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+    return repo
+
+
+class CapDisclosureTests(TempRepoCase):
+    """What each cap in this module cost, recorded by the module that cut it.
+
+    `finalize_architecture` slices two ranked lists and used to record nothing,
+    so a reader of `arch.coupling` or `record.hidden_coupling` had no way to
+    know a list had been cut -- and a cut list reads exactly like a whole one.
+    Three fields per cap: the size of the population it was cut from, the size
+    of the tail, and the per-file map. All three are `int`, because all three
+    populations are materialised in full before the slice: a prefix of a list
+    that was built is a list whose length is known, and its length costs
+    nothing, so there is no reason to report `None` where the answer is free.
+
+    The fixtures bite at the SHIPPED constants -- `_coupled_folders` has 15
+    qualifying folder pairs against `MAX_DISTRICT_COUPLING` = 12, and
+    `_hidden_coupling_repo` gives one file ten partners against
+    `MAX_HIDDEN_PER_FILE` = 8. Only `MAX_HIDDEN_PAIRS` (200) is lowered, in the
+    one test that needs it: 201 qualifying hidden pairs is a fixture of
+    hundreds of files and commits, and what is under test is arithmetic on a
+    length, not the threshold's value.
+    """
+
+    def test_the_district_cap_says_how_many_folder_pairs_it_dropped(self):
+        """`MAX_DISTRICT_COUPLING` is the one cap that bites on a small fixture.
+
+        Six folders give 15 qualifying pairs and the list keeps 12, so this is
+        measured rather than provoked: 3 of 15 measured folder pairs were
+        dropped, and the three that were are the weakest, because the cut is
+        applied after the ranking. `district_coupling_qualifying` is the whole
+        population and `district_coupling_dropped` is what it cost -- and
+        `kept + dropped == qualifying`, which is the arithmetic a consumer needs
+        and could not do before.
+        """
+        repo = _coupled_folders(self.scratch())
+        analysis, _layout, _result = self.build_city(repo)
+
+        arch = analysis.architecture
+        self.assertEqual(analysis.district_coupling_qualifying, 15)
+        self.assertEqual(analysis.district_coupling_dropped, 3)
+        self.assertEqual(len(arch.coupling), arch_mod.MAX_DISTRICT_COUPLING)
+        self.assertEqual(
+            len(arch.coupling) + analysis.district_coupling_dropped,
+            analysis.district_coupling_qualifying,
+            "kept + dropped must be the population, or the row is a fraction of nothing",
+        )
+        # The cut follows the ranking, so the kept list is a ranking's head and
+        # not an arbitrary window.
+        self.assertEqual(arch.coupling, sorted(arch.coupling, key=lambda p: -p[3]))
+
+    def test_a_repository_under_the_district_cap_records_zero_not_nothing(self):
+        """The un-truncated path is the one that has to be pinned too: an absent
+        cap is `dropped: 0`, the positive statement that the list is whole --
+        not `None`, which would mean the size is unknown, and not a missing
+        attribute, which would raise inside `_required`.
+        """
+        repo = _test_only_repo(self.scratch())
+        analysis, _layout, _result = self.build_city(repo)
+
+        for name, expected in (
+            ("district_coupling_qualifying", len(analysis.architecture.coupling)),
+            ("district_coupling_dropped", 0),
+            ("hidden_pairs_qualifying", 0),
+            ("hidden_pairs_dropped", 0),
+        ):
+            self.assertEqual(getattr(analysis, name), expected, name)
+        self.assertFalse(analysis.hidden_pairs_capped)
+        self.assertEqual(analysis.hidden_per_file, {}, "a file with nothing dropped is not a row")
+
+    def test_the_hidden_pair_cap_says_how_many_pairs_it_dropped(self):
+        """`MAX_HIDDEN_PAIRS` is lowered here; everything else is measured.
+
+        The fixture produces ten qualifying hidden pairs. At the shipped value
+        of 200 that is a complete list and nothing is dropped. At 4 the tail is
+        exactly 6, and it is 6 because `found` is sorted in full before the
+        slice -- the count is `len(found)`, not an estimate of it.
+
+        This is the cap the brief called unmeasurable. It is not: the list is
+        materialised and then sliced, so the population length is on hand for
+        free. What IS unknowable here is one level down -- `found` is drawn from
+        `git.coupling`, so if `gitmeta.coupling_capped` is set the population
+        was already short of pairs and this count is the tail of a tail. That
+        is the honest caveat, and it is a declared boolean on the git index
+        rather than something this module reconstructs for itself.
+        """
+        repo = _hidden_coupling_repo(self.scratch())
+        whole, _layout, _result = self.build_city(repo)
+        self.assertEqual(whole.hidden_pairs_qualifying, 10)
+        self.assertEqual(whole.hidden_pairs_dropped, 0)
+        self.assertFalse(whole.hidden_pairs_capped)
+
+        with mock.patch.object(arch_mod, "MAX_HIDDEN_PAIRS", 4):
+            cut, _layout, _result = self.build_city(repo, out_dir=self.scratch("city-cut"))
+        self.assertEqual(cut.hidden_pairs_qualifying, 10, "the population is not the cut")
+        self.assertEqual(cut.hidden_pairs_dropped, 6)
+        self.assertTrue(cut.hidden_pairs_capped)
+        self.assertEqual(len(cut.hidden_couplings), 4)
+        self.assertEqual(
+            cut.hidden_pairs_qualifying - cut.hidden_pairs_dropped,
+            len(cut.hidden_couplings),
+        )
+        self.assertFalse(whole.git.coupling_capped, "a repo under the pair cap is not capped")
+
+    def test_the_per_file_hidden_cap_says_how_many_partners_it_dropped(self):
+        """`MAX_HIDDEN_PER_FILE` is the cap that decides which arcs a building
+        draws, and it bit on the fixture at its shipped value of 8: the hub has
+        ten partners, keeps eight, and loses two.
+
+        The map holds only the files that lost something, so `sum(dropped)` over
+        it is the whole cost and an absent file is the statement that its list
+        is complete. `sum(kept)` is the links drawn. Both are the same shape as
+        a `manifest.caps` row so the emitter adds them up without a pass.
+        """
+        analysis, _layout, _result = self.build_city(_hidden_coupling_repo(self.scratch()))
+        hub = next(f for f in analysis.files if f.rel == "hub/hub.py")
+
+        self.assertEqual(analysis.hidden_per_file, {"hub/hub.py": {"kept": 8, "dropped": 2}})
+        self.assertEqual(len(hub.hidden_coupling), arch_mod.MAX_HIDDEN_PER_FILE)
+        self.assertTrue(hub.is_hidden_coupling, "a file at the bar is still a hidden-coupling file")
+        # A leaf partner is under the bar and is not a row: `kept + dropped`
+        # over the map is the hub's ten partners, which is every qualifying
+        # pair in this fixture.
+        leaf = next(f for f in analysis.files if f.rel == "far/p0.py")
+        self.assertEqual(len(leaf.hidden_coupling), 1)
+        self.assertNotIn("far/p0.py", analysis.hidden_per_file)
+        row = analysis.hidden_per_file["hub/hub.py"]
+        self.assertEqual(row["kept"] + row["dropped"], analysis.hidden_pairs_qualifying)
+
+
+class ZoneReachTests(TempRepoCase):
+    """Z-228: the zone gate used to be unreachable for a folder whose only
+    dependants are tests, and an unreachable gate is a silent one."""
+
+    def test_reach_counts_every_importer_the_design_gate_drops(self):
+        analysis, _layout, _result = self.build_city(_test_only_repo(self.scratch()), district_depth=1)
+        districts = analysis.architecture.districts
+        core = districts["core"]
+        # The design population: three test files are not design dependencies,
+        # so this is the number the layering rules and the folder table read.
+        self.assertEqual((core.ca, core.ce), (0, 0))
+        # The reach population: three files really do depend on this folder.
+        self.assertEqual((core.reach_in, core.reach_out), (3, 0))
+        self.assertEqual(core.instability_population, "reach")
+        # The district key of both ends of the edge, so a typo in the field name
+        # that carries them fails here rather than in somebody else's build.
+        for record in analysis.files:
+            self.assertIsInstance(record.district, str)
+            self.assertIn(record.district, districts)
+
+    def test_a_folder_only_its_tests_import_is_still_zoned(self):
+        analysis, _layout, result = self.build_city(_test_only_repo(self.scratch()), district_depth=1)
+        core = analysis.architecture.districts["core"]
+        self.assertEqual(core.instability, 0.0)
+        self.assertEqual(core.abstractness, 0.0)
+        self.assertEqual(core.distance, 1.0)
+        self.assertEqual(core.zone, "pain")
+        # It reaches the diagram, not just the analysis object: the main
+        # sequence carries a row per placed folder, keyed by district id.
+        manifest = read_json(os.path.join(result.out_dir, "city.json"))
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        keys = [resolve(strings, d["key"]) for d in manifest["districts"]]
+        rows = {keys[row[0]]: row for row in manifest["mainSequence"]}
+        self.assertIn("core", rows)
+        self.assertEqual(rows["core"][2:], [0.0, 1.0, "pain"])
+
+    def test_a_folder_nobody_can_measure_is_named_not_assumed_healthy(self):
+        analysis, _layout, _result = self.build_city(_test_only_repo(self.scratch()), district_depth=1)
+        lib = analysis.architecture.districts["lib"]
+        # Two types and not one import in either population: there is no
+        # instability to place, so this is a measurement the city cannot make,
+        # not a folder that was measured and found fine.
+        self.assertEqual((lib.reach_in, lib.reach_out, lib.ca, lib.ce), (0, 0, 0, 0))
+        self.assertEqual(lib.classes, 2)
+        self.assertIsNone(lib.instability)
+        self.assertIsNone(lib.distance)
+        self.assertEqual(lib.zone, "")
+        self.assertEqual(lib.unplaced, UNPLACED_NO_COUPLING)
+        self.assertEqual(analysis.architecture.unmeasured, ["docs", "lib"])
+        notes = " ".join(analysis.flags.notes)
+        self.assertIn("2 folder(s) have no import in either direction", notes)
+        # And the folders that had to be placed over the wider population are
+        # listed, because their I is not a statement about the design.
+        self.assertEqual(analysis.architecture.widened, ["core", "tests"])
+        self.assertIn("2 folder(s) are placed on the main sequence over every importer", notes)
+
+    def test_the_design_population_is_unchanged_by_the_reach_pass(self):
+        analysis, _layout, _result = self.build_city(_test_only_repo(self.scratch()), district_depth=1)
+        arch = analysis.architecture
+        # The matrix is still the design's: no test edge, in either direction,
+        # and the design edges that do exist are the ones a folder imports.
+        self.assertNotIn(("tests", "core"), arch.matrix)
+        self.assertNotIn(("core", "tests"), arch.matrix)
+        self.assertEqual(arch.matrix[("web", "api")], 1)
+        self.assertEqual(arch.matrix[("web", "mix")], 1)
+        self.assertEqual(arch.matrix[("api", "std")], 1)
+        self.assertEqual(arch.matrix[("mix", "std")], 1)
+        api = arch.districts["api"]
+        self.assertEqual((api.ca, api.ce, api.instability_population), (1, 1, "design"))
+        self.assertEqual(api.instability, 0.5)
+        # `tests` is every file the design gate drops, so it is invisible there
+        # and a leaf over the wider population: three dependants inward.
+        tests = arch.districts["tests"]
+        self.assertEqual((tests.ca, tests.ce), (0, 0))
+        self.assertEqual((tests.reach_in, tests.reach_out), (0, 3))
+        self.assertEqual(tests.instability, 1.0)
+        self.assertEqual(tests.instability_population, "reach")
+
+    def test_the_coupling_floor_counts_the_dependants_the_design_gate_drops(self):
+        """`analyzer` in this repository: the design counts 2 dependants and the
+        repository counts 19, and 17 of them are its own tests. A floor set
+        over the design's 2 puts the most-depended-on folder in the tree outside
+        the rule that exists to name it."""
+        _init(repo := self.scratch())
+        _write(repo, "lib/model.py", "class Order:\n    pass\n\n\nclass Line:\n    pass\n")
+        _write(repo, "app/main.py", "from lib import model\n\n\ndef main():\n    return model.Order()\n")
+        for name in ("one", "two", "three"):
+            _write(repo, f"tests/test_{name}.py", "from lib import model\n\n\ndef test_it():\n    pass\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo, district_depth=1)
+        lib = analysis.architecture.districts["lib"]
+        self.assertEqual((lib.ca, lib.ce), (1, 0))
+        self.assertEqual((lib.reach_in, lib.reach_out), (4, 0))
+        # Design instability 0.0, and the floor over the design's 1 would leave
+        # the folder unzoned: A + I = 0, D = 1.0, the furthest from the
+        # sequence there is, with three files leaning on it.
+        self.assertEqual(lib.distance, 1.0)
+        self.assertEqual(lib.zone, "pain")
+        self.assertEqual(lib.unplaced, "")
+
+    def test_the_zone_ladder_is_ordered(self):
+        """A district in a zone has been through every rung; one that is not
+        says which rung it stopped at, and all four rungs are reachable."""
+        analysis, _layout, _result = self.build_city(_test_only_repo(self.scratch()), district_depth=1)
+        limits = analysis.architecture.thresholds
+        for key, deps in analysis.architecture.districts.items():
+            if not deps.zone:
+                self.assertTrue(deps.unplaced, f"{key} is unzoned with no stated reason")
+                continue
+            self.assertIsNotNone(deps.distance, key)
+            self.assertEqual(deps.unplaced, "", key)
+            self.assertGreaterEqual(deps.classes, limits["zone.min_classes"], key)
+            self.assertGreaterEqual(deps.distance, limits["zone.min_distance"], key)
+            self.assertGreaterEqual(
+                deps.reach_in + deps.reach_out, limits["zone.min_coupling"], key
+            )
+        districts = analysis.architecture.districts
+        self.assertEqual(districts["core"].zone, "pain")
+        self.assertEqual(districts["api"].abstractness, 1.0)
+        self.assertEqual(districts["api"].distance, 0.5)
+        self.assertEqual(districts["api"].unplaced, UNPLACED_FEW_COUPLED)
+        self.assertEqual(districts["mix"].abstractness, 0.5)
+        self.assertEqual(districts["mix"].distance, 0.0)
+        self.assertEqual(districts["mix"].unplaced, UNPLACED_ON_SEQUENCE)
+        # "Not in a zone" is five different answers in one small repository.
+        self.assertEqual(
+            {d.unplaced for d in districts.values() if d.unplaced},
+            {
+                UNPLACED_NO_TYPES,
+                UNPLACED_FEW_TYPES,
+                UNPLACED_NO_COUPLING,
+                UNPLACED_ON_SEQUENCE,
+                UNPLACED_FEW_COUPLED,
+            },
+        )
+
+
+class FlagLadderTests(TempRepoCase):
+    """Z-229: a red flag a reader cannot act on progressively is named."""
+
+    def _inactive_owner_repo(self, repo: str, revisions: int) -> str:
+        """One file, one author, `revisions` commits, and a head commit by
+        somebody else long enough later that the owner is gone."""
+        _init(repo)
+        for index in range(revisions):
+            _write(repo, "src/lonely.py", "def work(step=%d):\n    return step + %d\n" % (index, index))
+            git_commit(
+                repo,
+                f"work {index}",
+                author="Ada Lovelace",
+                email="ada@example.com",
+                date="2020-01-%02dT10:00:00+00:00" % (index + 1),
+            )
+        _write(repo, "src/other.py", "def other():\n    return 2\n")
+        git_commit(
+            repo,
+            "someone else moves the head",
+            author="Grace Hopper",
+            email="grace@example.com",
+            date="2024-06-01T10:00:00+00:00",
+        )
+        return repo
+
+    def test_a_red_owner_gone_flag_names_the_files_with_nothing_beneath_it(self):
+        analysis, _layout, _result = self.build_city(self._inactive_owner_repo(self.scratch(), 2))
+        by_rel = {f.rel: f for f in analysis.files}
+        lonely = by_rel["src/lonely.py"]
+        # The premise, measured: the red's gate is the weaker one, so this file
+        # is red with no corner flag under it.
+        self.assertTrue(lonely.knowledge_risk)
+        self.assertFalse(lonely.sole_tenant)
+        self.assertEqual(lonely.commits, 2)
+        self.assertGreaterEqual(lonely.ownership_share, 0.9)
+        note = next(n for n in analysis.flags.notes if "no corner flag under it" in n)
+        self.assertIn("1 file(s) show the owner-gone red flag", note)
+        self.assertIn("50% of the lines over one commit", note)
+        self.assertIn("90% over three", note)
+        # The file is listed beside the note, not inside it: a note is
+        # plaintext in city.json and a locked city withholds names.
+        self.assertEqual(analysis.architecture.flag_gaps, ["src/lonely.py"])
+
+    def test_a_corner_flag_with_an_owner_under_it_is_not_named(self):
+        analysis, _layout, _result = self.build_city(self._inactive_owner_repo(self.scratch(), 3))
+        by_rel = {f.rel: f for f in analysis.files}
+        lonely = by_rel["src/lonely.py"]
+        self.assertTrue(lonely.knowledge_risk)
+        self.assertTrue(lonely.sole_tenant, "three commits by one author is bus factor 1")
+        self.assertFalse([n for n in analysis.flags.notes if "no corner flag under it" in n])
+
+    def test_a_repository_whose_owners_are_all_present_is_silent_about_the_ladder(self):
+        _init(self.scratch())
+        _write(repo := self.scratch(), "src/quiet.py", "def quiet():\n    return 1\n")
+        for index, author in enumerate(("Ada Lovelace", "Grace Hopper", "Alan Turing")):
+            _write(repo, "src/quiet.py", "def quiet():\n    return %d\n" % (index + 2))
+            git_commit(repo, "work", author=author, email=f"{index}@example.com",
+                       date=f"2024-05-0{index + 1}T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo)
+        self.assertFalse(any(f.knowledge_risk for f in analysis.files))
+        self.assertFalse([n for n in analysis.flags.notes if "no corner flag under it" in n])
+
+
+class CloneRuleTests(TempRepoCase):
+    """Z-222: the twin bar is a run of identical lines, and the note says which
+    run the pass actually reached."""
+
+    def test_the_twin_bar_is_the_run_not_the_whole_of_the_smaller_file(self):
+        # The pair measured on this repository: 4 shared fingerprints of 96.
+        # Under a whole-file denominator that is 0.042 and the 0.5 bar is out
+        # of reach, which is why a real run of four blocks counted for nothing.
+        is_twin, ratio = clone_twin(4, 96)
+        self.assertTrue(is_twin)
+        self.assertEqual(ratio, 0.0417)
+        # One fingerprint is an accident of a common idiom, not a twin.
+        self.assertEqual(clone_twin(1, 96), (False, 0.0104))
+        self.assertEqual(clone_twin(2, 96), (False, 0.0208))
+        # Half the smaller file is a copy whoever made it, and stays a twin.
+        self.assertTrue(clone_twin(48, 96)[0])
+        # And the run bar is in lines, so it says what it needs in the units a
+        # reader counts.
+        self.assertEqual(CLONE_RUN_FINGERPRINTS, 3)
+        self.assertEqual(CLONE_MIN_RUN_LINES, 12)
+
+    def test_a_twin_pair_is_announced_with_the_run_it_reached(self):
+        repo = self.scratch()
+        _init(repo)
+        block = _shared_block()
+        for name in ("alpha", "beta"):
+            _write(repo, f"app/{name}.py", f'"""{name} helpers."""\n{block}\n\ndef only_{name}():\n    return 1\n')
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo)
+        self.assertTrue(analysis.clones, "the fixture must contain a real twin pair")
+        path_a, path_b, ratio, count = analysis.clones[0]
+        self.assertEqual({path_a, path_b}, {"app/alpha.py", "app/beta.py"})
+        note = next(n for n in analysis.flags.notes if "Best twin pair" in n)
+        # The rule is stated in the note and the two paths are not: the note is
+        # plaintext in city.json and a locked city withholds names.
+        self.assertIn(f"{count} shared fingerprint", note)
+        self.assertIn(f"{ratio:.1%} of the smaller file", note)
+        self.assertNotIn("app/", note)
+        # The bar is quoted in the same note, in both of the units it has.
+        self.assertIn(f"shared run of {CLONE_MIN_RUN_LINES} identical lines", note)
+        self.assertIn("of the smaller file", note)
+
+    def test_no_twins_says_so_apart_from_nothing_coming_near(self):
+        _init(repo := self.scratch())
+        _write(repo, "app/one.py", "def one():\n    return 1\n")
+        _write(repo, "app/two.py", "def two():\n    return 2\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo)
+        self.assertEqual(analysis.clones, [])
+        note = next(n for n in analysis.flags.notes if "No twin pairs" in n)
+        self.assertIn("does not record the pairs it rejected", note)
+        self.assertIn("cannot be said", note)
+
+
+class ManyCooksTests(TempRepoCase):
+    """Z-226: one definition, in recency-weighted lines, over one window."""
+
+    def _cook_repo(self, repo: str, cooks: int) -> str:
+        """A folder whose owner wrote most of it and then left, then `cooks`
+        people work on it this quarter."""
+        _init(repo)
+        _write(repo, "lib/core.py", "".join(f"VALUE_{i} = {i}\n" for i in range(200)))
+        git_commit(repo, "the original owner", author="Ada Lovelace",
+                   email="ada@example.com", date="2023-01-01T10:00:00+00:00")
+        for index in range(cooks):
+            _write(repo, "lib/core.py", "".join(f"VALUE_{i} = {i}\n" for i in range(200))
+                   + f"TOUCHED_{index} = {index}\n")
+            git_commit(repo, f"cook {index}", author=f"Cook {index}",
+                       email=f"cook{index}@example.com", date="2024-06-01T10:00:00+00:00")
+        return repo
+
+    def test_the_crowd_and_the_leader_are_measured_over_one_window(self):
+        analysis, _layout, _result = self.build_city(self._cook_repo(self.scratch(), 6))
+        core = analysis.architecture.districts["lib"]
+        self.assertEqual(core.recent_authors, 6)
+        # The owner left in 2023 and still holds a third of the decayed mass,
+        # which is how a folder with six people on it this quarter reads as
+        # somebody else's.
+        self.assertGreaterEqual(core.top_share, 0.4)
+        self.assertEqual(core.recent_top_share, 0.1667)
+        self.assertTrue(core.many_cooks)
+
+    def test_five_recent_authors_is_a_roster_not_a_crowd(self):
+        analysis, _layout, _result = self.build_city(self._cook_repo(self.scratch(), 5))
+        core = analysis.architecture.districts["lib"]
+        self.assertEqual(core.recent_authors, MANY_COOKS_AUTHORS)
+        self.assertEqual(core.recent_top_share, 0.2)
+        self.assertFalse(core.many_cooks, "the rule is strictly more than five")
+        self.assertLess(core.recent_top_share, 0.4)
+
+
+class ThresholdOverrideTests(TempRepoCase):
+    """A bar this module invented is a default the repository may replace."""
+
+    def test_a_rules_file_moves_the_folder_bars_and_says_so(self):
+        repo = _test_only_repo(self.scratch())
+        _write(repo, ".zion/rules.json", '{"architecture": {"zone.min_coupling": 20, '
+                                         '"teams.many_cooks_authors": 1}}')
+        git_commit(repo, "rules", date="2024-01-02T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo, district_depth=1)
+        arch = analysis.architecture
+        self.assertEqual(arch.thresholds["zone.min_coupling"], 20)
+        self.assertEqual(arch.thresholds["teams.many_cooks_authors"], 1)
+        # The same three dependants, and now the folder is not a zone: the
+        # repository said the bar was wrong.
+        self.assertEqual(arch.districts["core"].reach_in, 3)
+        self.assertEqual(arch.districts["core"].zone, "")
+        self.assertEqual(arch.districts["core"].unplaced, UNPLACED_FEW_COUPLED)
+        note = next(n for n in analysis.flags.notes if "Folder rules from" in n)
+        self.assertIn("zone.min_coupling = 20", note)
+        self.assertIn("teams.many_cooks_authors = 1", note)
+
+    def test_a_nonsense_override_is_ignored_rather_than_half_applied(self):
+        repo = _test_only_repo(self.scratch())
+        _write(repo, ".zion/rules.json", '{"architecture": {"zone.min_coupling": "wide", '
+                                         '"nonsense": 4, "teams.recent_months": true}}')
+        git_commit(repo, "rules", date="2024-01-02T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo, district_depth=1)
+        self.assertEqual(analysis.architecture.thresholds["zone.min_coupling"],
+                         arch_mod.THRESHOLD_DEFAULTS["zone.min_coupling"])
+        self.assertNotIn("nonsense", analysis.architecture.thresholds)
+        self.assertFalse([n for n in analysis.flags.notes if "Folder rules from" in n])
+
+
+class LegendRowTests(unittest.TestCase):
+    """Z-230: a signal a reader can filter by must be findable in the legend."""
+
+    def test_every_flag_this_module_sets_has_a_legend_row(self):
+        from analyzer import emit
+
+        rows = {entry[0] for entry in emit.LEGEND_SPEC}
+        # Every RepoFlags field this module assigns, and nothing else: a flag
+        # with no row is a finding the reader cannot look up in the guide.
+        for flag in ("codes", "teams", "layering", "abstractness", "hidden_coupling"):
+            mapped = emit.ENABLE_MAP_FLAGS.get(flag, ())
+            self.assertTrue(mapped, f"{flag} sets no legend row")
+            for entry_id in mapped:
+                self.assertIn(entry_id, rows, entry_id)
+
+    def test_every_signal_this_module_produces_is_named_in_its_row(self):
+        from analyzer import emit
+
+        rows = {entry[0]: entry[4].lower() for entry in emit.LEGEND_SPEC}
+        # signal -> (the legend row that has to carry it, the words it must use).
+        expected = {
+            "folder Ca / Ce": ("instability", "ca / ce"),
+            "zone of pain": ("main_sequence", "zone of pain"),
+            "zone of uselessness": ("main_sequence", "zone of uselessness"),
+            "abstractness": ("abstractness", "abc"),
+            "layering violation": ("violations", "no-entry sign"),
+            "co-change between folders": ("district_coupling", "shared commits"),
+            # The row exists, but its text never says the words "hidden
+            # coupling" -- a reader who turns the row on has to work out which
+            # finding the row is for. Routed to the emit contract owner, and
+            # the word asserted here is the one the row does use.
+            "co-change with no import": ("hidden_coupling", "change in the same commits"),
+            "building codes": ("codes", "declared under"),
+            "many cooks": ("teams", "many cooks"),
+            "clone twins": ("clones", "near-identical"),
+        }
+        for signal, (row_id, words) in expected.items():
+            self.assertIn(row_id, rows, f"{signal} has no row")
+            self.assertIn(words, rows[row_id], f"{signal} is not described in {row_id}")
+        # `reach_in` / `reach_out`, `instability_population` and `unplaced` are
+        # deliberately absent: they are new with the two-population change and
+        # the `main_sequence` and `abstractness` row text still names only the
+        # design population. That gap is a routed contract change, not a test to
+        # green-wash -- see the Z-228 report.
+
+    def test_import_depth_has_a_lens_a_column_and_a_row(self):
+        """The gap this item was about, closed: `import_depth` now has a row.
+
+        It used to have a lens, a query word and an index column and NO legend
+        row, so a reader could filter by it and never find it. This test pinned
+        the gap and said in its own docstring that it "passes when the row is
+        added" — so when the row landed, this flipped from pinning the absence
+        to pinning the presence. A gap-pin that is never revisited is a test
+        that outlives its own reason to exist.
+        """
+        from analyzer import emit
+
+        facets = open(os.path.join(ROOT, "viewer", "js", "facets.js"), encoding="utf-8").read()
+        selector = open(os.path.join(ROOT, "viewer", "index.html"), encoding="utf-8").read()
+        self.assertIn("deep:", facets, "the query word exists")
+        self.assertIn('value="depth"', selector, "the lens exists")
+        self.assertIn("depth", emit.INDEX_COLUMNS, "the column exists")
+
+        row = next((entry for entry in emit.LEGEND_SPEC if entry[0] == "import_depth"), None)
+        self.assertIsNotNone(row, "the legend row is still missing")
+        _id, _label, unit, group, description = row
+        # The unit is what the lens counts in and the group is where the row is
+        # filed; both are read back by the viewer, so a wrong one is a row that
+        # renders in the wrong place claiming the wrong thing.
+        self.assertEqual(unit, "hops", "depth is counted in hops")
+        self.assertEqual(group, "Structure", "the row is filed with the other structure rows")
+        # And the row must state the population its number is taken over, which
+        # is the whole reason it was worth adding: a depth of 0 in a repository
+        # that resolves no imports is not the same fact as a leaf module.
+        self.assertIn("resolved graph", description, "the row must name the population")
+
+
+class LockedNoteTests(TempRepoCase):
+    """Every note this module writes is a plaintext list in `city.json`, and
+    CLAUDE.md's invariant is that nothing about the repository reaches the
+    manifest in plaintext under `--encrypt`. A note that named a file would
+    leak it out of a locked city, and the string table exists so names can be
+    withheld. This builds an encrypted city and reads every file in it."""
+
+    def test_no_note_this_module_writes_names_a_path(self):
+        _init(repo := self.scratch())
+        _write(repo, "src/one.py", "def one():\n    return 1\n")
+        _write(repo, "src/two.py", "def two():\n    return 2\n")
+        _write(repo, "assets/huge.bin", "")
+        with open(os.path.join(repo, "assets", "huge.bin"), "wb") as fh:
+            fh.write(bytes(40_000))
+        _write(repo, "README.md", "# Secret project\n\nThe table lists `assets/data/secret.json`.\n")
+        _write(repo, ".zion/rules.json", '{"architecture": {"zone.min_coupling": 9}}')
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, result = self.build_city(
+            repo, encrypt=True, passphrase="correct horse battery staple"
+        )
+        # The findings are real, and they are in the data.
+        manifest = read_json(os.path.join(result.out_dir, "city.json"))
+        self.assertEqual(analysis.architecture.doc_drift, [("README.md", "assets/data/secret.json")])
+        self.assertEqual(analysis.architecture.thresholds["zone.min_coupling"], 9.0)
+        self.assertTrue(analysis.flags.notes)
+        probes = (b"assets/data/secret.json", b"assets/huge.bin", b"huge.bin", b"src/one.py",
+                  b"README.md", b"assets", b"one.py")
+        for base, _dirs, names in os.walk(result.out_dir):
+            for name in names:
+                if not name.endswith((".json", ".bin", ".src")):
+                    continue
+                blob = read_bytes(os.path.join(base, name))
+                for probe in probes:
+                    self.assertNotIn(probe, blob, f"{probe!r} leaked into {name}")
+        self.assertEqual(manifest["stats"]["totalBytes"], 40_000 + len(b"def one():\n    return 1\n")
+                         + len(b"def two():\n    return 2\n") + len("# Secret project\n\nThe table lists `assets/data/secret.json`.\n")
+                         + len('{"architecture": {"zone.min_coupling": 9}}'))
+
+
+class DocDriftTests(TempRepoCase):
+    """Z-237: a README that names a path which is not there has drifted."""
+
+    def test_a_readme_path_that_does_not_exist_is_found_and_the_others_are_not(self):
+        _init(repo := self.scratch())
+        _write(repo, "src/one.py", "def one():\n    return 1\n")
+        _write(repo, "viewer/js/city.js", "export const city = 1;\n")
+        _write(repo, "assets/keep.txt", "kept\n")
+        _write(repo, "vendor/three.module.js", "export const three = 1;\n")
+        _write(
+            repo,
+            "README.md",
+            "# Project\n\n"
+            "The example table lists `assets/data/llm-bpe-vocab.json` at 116,769 bytes.\n\n"
+            "It reads `viewer/js/city.js`, `assets/keep.txt` and `vendor/three.module.js`.\n\n"
+            "Write a `.zion/rules.json` before building, and the build writes `out/city/index.html`.\n\n"
+            "Vendored code under `vendor/` and `*.min.js` is left out.\n\n"
+            "There is no `assets/data/` directory, and there never was: it was the example's.\n\n"
+            "The old `assets/data/llm-word-vectors.json` is not in the tree any more.\n",
+        )
+        _write(repo, "fixture/README.md", "Alpha lives in `alpha/` and beta in `beta/`.\n")
+        _write(repo, "fixture/alpha/mod.py", "ALPHA = 1\n")
+        _write(repo, "fixture/beta/mod.py", "BETA = 1\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo)
+        arch = analysis.architecture
+        # The one dead path, and nothing else: an existing file, an allowlisted
+        # contract, a build artifact, a glob, a folder that exists, and two
+        # paths a sentence says are not there.
+        self.assertEqual(arch.doc_drift, [("README.md", "assets/data/llm-bpe-vocab.json")])
+        note = next(n for n in analysis.flags.notes if "not found in the tree" in n)
+        self.assertIn("1 path(s) named in the repository's own README", note)
+        self.assertNotIn("llm-bpe", note)
+        # And a repository whose documentation is true says nothing.
+        _write(repo, "README.md", "# Project\n\nEverything is in `src/one.py`.\n")
+        git_commit(repo, "fix the readme", date="2024-01-02T10:00:00+00:00")
+        clean, _layout, _result = self.build_city(repo)
+        self.assertEqual(clean.architecture.doc_drift, [])
+        self.assertFalse([n for n in clean.flags.notes if "not found in the tree" in n])
+
+    def test_a_bare_name_or_a_url_is_not_a_path(self):
+        """The three.js case: a nickname and somebody else's URL are not
+        repository-relative paths, and a check that reported them would be
+        reporting English."""
+        _init(repo := self.scratch())
+        _write(repo, "vendor/three.module.js", "export const three = 1;\n")
+        _write(
+            repo,
+            "README.md",
+            "# Project\n\n"
+            "Vendored [three](https://github.com/mrdoob/three.js) is `three.js`.\n"
+            "The runner is `CHANGELOG.md` and the data is `.ipynb`.\n",
+        )
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, _result = self.build_city(repo)
+        self.assertEqual(analysis.architecture.doc_drift, [])
+
+
+class ByteStoryTests(TempRepoCase):
+    """Z-238: the two heaviest files here are a screenshot pair with no lines,
+    and no lines-ranked list can hold them."""
+
+    def _repo(self, repo: str) -> str:
+        _init(repo)
+        body = "".join(f"VALUE_{i} = {i}\n" for i in range(800))
+        _write(repo, "src/big.py", body)
+        os.makedirs(os.path.join(repo, "assets"), exist_ok=True)
+        with open(os.path.join(repo, "assets", "shot.png"), "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + bytes(120_000))
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def test_a_screenshot_with_no_lines_is_the_heaviest_file_and_says_so(self):
+        analysis, layout, _result = self.build_city(self._repo(self.scratch()))
+        arch = analysis.architecture
+        total = analysis.total_bytes
+        top, size, share = arch.blobs[0]
+        self.assertEqual(top, "assets/shot.png")
+        self.assertEqual(size, 120_008)
+        self.assertAlmostEqual(share, 120_008 / total, places=3)
+        self.assertGreater(share, 0.55)
+        # The lines-ranked list it is invisible in: 800 lines of source and a
+        # screenshot with none.
+        by_rel = {f.rel: f for f in analysis.files}
+        self.assertEqual(by_rel["assets/shot.png"].logical_loc, 0)
+        self.assertGreater(by_rel["src/big.py"].logical_loc, 700)
+        self.assertEqual(arch.blob_share, round(120_008 / total, 4))
+        note = next(n for n in analysis.flags.notes if "The heaviest file is" in n)
+        self.assertIn(f"{share:.0%} of this repository's bytes", note)
+        self.assertIn("0 lines", note)
+        self.assertNotIn("shot.png", note)
+        self.assertTrue([n for n in analysis.flags.notes if "no lines and no rows" in n])
+
+    def test_the_byte_story_moves_no_geometry(self):
+        """Height is logical lines and always will be: this shares the data and
+        touches no size, no weight and no dimension."""
+        analysis, layout, _result = self.build_city(self._repo(self.scratch()))
+        binary = next(f for f in analysis.files if f.rel == "assets/shot.png")
+        self.assertTrue(binary.is_binary)
+        self.assertEqual(list(binary.floors), [])
+        self.assertEqual(analysis.total_logical_loc,
+                         sum(f.logical_loc for f in analysis.files if f.logical_loc))
+        district = next(d for d in layout.districts if d.key == "assets")
+        self.assertEqual([b.rel for b in district.buildings], ["assets/shot.png"])
+
+
+def _shared_block() -> str:
+    """A block of varied, real code: identifiers and literals normalise away,
+    so a repeated shape would fingerprint to one window instead of many."""
+    return '''
+def load_table(cursor, table_name, columns, limit=None):
+    query = "select " + ", ".join(columns) + " from " + table_name
+    if limit is not None:
+        query = query + " limit " + str(limit)
+    cursor.execute(query)
+    rows = cursor.fetchall()
+    return [dict(zip(columns, row)) for row in rows]
+
+
+def merge_records(left, right, weights=None):
+    merged = {}
+    for key, value in left.items():
+        merged[key] = value
+    for key, value in right.items():
+        if key not in merged or (weights and weights.get(key, 0) > 0.5):
+            merged[key] = value
+    return merged
+
+
+def retry(callable_, attempts=3, delay=0.0):
+    last = None
+    while attempts > 0:
+        try:
+            return callable_()
+        except (ValueError, KeyError) as error:
+            last = error
+            attempts -= 1
+            if delay:
+                time.sleep(delay)
+    raise last
+
+
+def normalise_tags(tags, allowed, default="none"):
+    seen = set()
+    out = []
+    for tag in tags:
+        key = tag.strip().lower()
+        if not key or key in seen:
+            continue
+        if allowed is not None and key not in allowed:
+            key = default
+        seen.add(key)
+        out.append(key)
+    return out
+
+
+def summarise(records, by=None, limit=0):
+    buckets = {}
+    for record in records:
+        key = record.get(by) if by else "all"
+        buckets.setdefault(key, 0)
+        buckets[key] += 1
+    ranked = sorted(buckets.items(), key=lambda pair: (-pair[1], pair[0]))
+    if limit and len(ranked) > limit:
+        ranked = ranked[:limit]
+    return ranked
+'''
+
+
+if __name__ == "__main__":
+    unittest.main()

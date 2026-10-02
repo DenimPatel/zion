@@ -435,6 +435,14 @@ def finalize_deps(analysis) -> None:
     )
 
     ranked = sorted(packages.values(), key=lambda p: (-len(p.files), p.name.lower()))
+    # `total` was the population and the table was its first `MAX_PACKAGES`, but
+    # nothing said so in `externals` itself, so a consumer reading the list had
+    # to know the constant to know whether the list was whole.
+    # `packagesTruncated` is what fell off -- 0 when the cap did not bite, which
+    # is the positive statement that the table is the whole population. The
+    # key is spelled the way `report.py` reads it (`ext.get
+    # ("packagesTruncated")`); it is the one camelCase key in a dictionary that
+    # is otherwise snake_case, which is an inconsistency rather than a choice.
     analysis.externals = {
         "packages": [
             {
@@ -447,6 +455,7 @@ def finalize_deps(analysis) -> None:
             for p in ranked[:MAX_PACKAGES]
         ],
         "total": len(packages),
+        "packagesTruncated": max(0, len(packages) - MAX_PACKAGES),
         "undeclared": sorted(undeclared, key=str.lower),
         "unused": unused,
         "manifests": manifests,

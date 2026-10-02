@@ -69,6 +69,10 @@ def parse_notebook(source: str) -> ParseResult:
                 (line.strip() for line in raw.splitlines() if _worth_showing(line)),
                 "",
             )
+            # `line`/`end_line` stay 0: there is no line in the JSON wrapper
+            # that corresponds to a cell, and pointing at one would claim the
+            # base64 output is code.  `loc` is therefore the cell's own logical
+            # line count, the one honest number a cell has.
             floors.append(
                 Floor(
                     name=_shorten(first, 80) or "cell",

@@ -1,0 +1,545 @@
+"""The command line itself: `stats`, `build`, `serve`, `report`, `bench`.
+
+Every other module in this suite goes through the analyzer directly, so nothing
+had ever run `zion.py`.  `serve` and `bench` had no test at all, `stats` had none
+either, and `report --baseline FILE` -- the two doors a CI pipeline actually
+walks through -- were untested.  These tests shell out to the real script on
+real temporary repositories and assert what a reader would see: how many gates
+`stats` names, which directory a default `build` writes to, whether a failed
+build still opens the gate, and what the passphrase branches do.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import urllib.request
+from unittest import mock
+from urllib.parse import urlparse
+
+from support import ROOT, TempRepoCase, git_commit, make_repo, read_bytes, read_json
+
+ZION = os.path.join(ROOT, "zion.py")
+VIEWER_MAIN = os.path.join(ROOT, "viewer", "js", "main.js")
+
+
+def run_zion(*args, cwd=None, env=None, timeout=600, **popen):
+    return subprocess.run(
+        [sys.executable, ZION, *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        **popen,
+    )
+
+
+def write_file(repo: str, rel: str, body: str) -> str:
+    path = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(path) or repo, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    return path
+
+
+def count_files(root: str) -> int:
+    total = 0
+    for base, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        total += len(names)
+    return total
+
+
+class ServeProcess:
+    """`zion.py serve` as a child process whose output lands on disk.
+
+    The parent polls the files instead of a pipe so a build that takes a few
+    seconds cannot deadlock on a full pipe buffer, and `stop()` is registered as
+    a cleanup on the owning test case, so a failed assertion can never leave a
+    server bound to a port for the rest of the suite (or for another agent's
+    Playwright run).
+    """
+
+    def __init__(self, case: TempRepoCase, args, env=None, cwd=None) -> None:
+        self.out_log = os.path.join(case._tmp, "serve-stdout.log")
+        self.err_log = os.path.join(case._tmp, "serve-stderr.log")
+        self._out = open(self.out_log, "w+", encoding="utf-8")
+        self._err = open(self.err_log, "w+", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            [sys.executable, ZION, "serve", *args],
+            cwd=cwd,
+            stdout=self._out,
+            stderr=self._err,
+            env=env,
+        )
+        case.addCleanup(self.stop)
+
+    def stdout(self) -> str:
+        if self._out.closed:  # pragma: no cover - only after stop()
+            with open(self.out_log, encoding="utf-8") as fh:
+                return fh.read()
+        self._out.flush()
+        with open(self.out_log, encoding="utf-8") as fh:
+            return fh.read()
+
+    def stderr(self) -> str:
+        if self._err.closed:  # pragma: no cover - only after stop()
+            with open(self.err_log, encoding="utf-8") as fh:
+                return fh.read()
+        self._err.flush()
+        with open(self.err_log, encoding="utf-8") as fh:
+            return fh.read()
+
+    def wait_for_url(self, timeout: float = 120.0) -> str:
+        end = time.time() + timeout
+        while time.time() < end:
+            match = re.search(r"^\s+(http://\S+)", self.stdout(), re.M)
+            if match:
+                return match.group(1)
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        out, err, code = self.stdout(), self.stderr(), self.proc.poll()
+        self.stop()
+        raise AssertionError(
+            f"serve never printed a URL (exit {code})\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
+        )
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:  # pragma: no cover - only on a wedged child
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+        for handle in (self._out, self._err):
+            try:
+                handle.close()
+            except OSError:  # pragma: no cover - already closed by an error path
+                pass
+
+
+class StatsTests(TempRepoCase):
+    def test_json_carries_every_repo_flag_and_the_text_output_names_the_ones_that_are_off(self):
+        from analyzer.metrics import RepoFlags
+
+        repo = make_repo(self.scratch("tiny"))
+        text = run_zion("stats", repo)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        payload = json.loads(run_zion("stats", repo, "--json").stdout)
+        declared = {k: v for k, v in payload["flags"].items() if k != "notes"}
+        expected = set(RepoFlags().to_dict()) - {"notes"}
+        # The JSON payload is the gate in full.
+        self.assertEqual(set(declared), expected)
+        self.assertEqual(len(declared), 24)
+        # The text output names all of them, so a gate that is off is never absent.
+        self.assertIn(f"{len(declared)} flags measured", text.stdout)
+        off = 0
+        for name, value in sorted(declared.items()):
+            row = re.search(rf"^\s+{re.escape(name)}\s+(on|off)\b", text.stdout, re.M)
+            self.assertIsNotNone(row, f"stats never names the {name} flag")
+            self.assertEqual(row.group(1), "on" if value else "off", f"{name} disagrees with --json")
+            if value:
+                continue
+            off += 1
+            line = text.stdout[row.start() : text.stdout.find("\n", row.start())]
+            reason = line[line.index("off") + 3 :].strip()
+            self.assertTrue(
+                reason,
+                f"the {name} flag is off and says nothing about why: {line!r}",
+            )
+        self.assertGreaterEqual(off, 8, "the fixture must exercise the disabled-gate path")
+
+    def test_every_gate_knows_which_note_explains_it(self):
+        import zion
+        from analyzer.metrics import RepoFlags
+
+        table = zion.FLAG_NOTES
+        self.assertEqual(set(table), set(RepoFlags().to_dict()) - {"notes"})
+        for name, hints in table.items():
+            self.assertIsInstance(hints, tuple, name)
+            for hint in hints:
+                self.assertIsInstance(hint, str, name)
+                self.assertEqual(hint, hint.lower(), f"{name}: hints are matched against a lowercased note")
+
+
+class BuildTests(TempRepoCase):
+    def test_a_build_without_dash_o_writes_outside_the_repository(self):
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        elsewhere = self.scratch("elsewhere")
+        os.makedirs(elsewhere)
+        cache = os.path.join(self._tmp, "cache")
+        env = dict(os.environ, ZION_CACHE=cache)
+        with mock.patch.dict(os.environ, {"ZION_CACHE": cache}):
+            expected = zion.cache_dir_for(repo)
+        self.assertTrue(expected.startswith(cache), expected)
+
+        proc = run_zion("build", repo, cwd=elsewhere, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        printed = re.search(r"^\s+output\s+(\S+)", proc.stdout, re.M)
+        self.assertIsNotNone(printed, proc.stdout)
+        self.assertEqual(printed.group(1), expected)
+        self.assertTrue(os.path.exists(os.path.join(expected, "city.json")))
+        # Not the working directory either: the old default was $CWD/out.
+        self.assertFalse(os.path.exists(os.path.join(elsewhere, "out")))
+
+        # And running from inside the analyzed repo writes nothing into it.
+        before = sorted(os.listdir(repo))
+        inside = run_zion("build", repo, cwd=repo, env=env)
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        self.assertEqual(sorted(os.listdir(repo)), before)
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(status.stdout.strip(), "")
+
+    def test_dash_o_still_wins_and_is_the_only_thing_that_writes_into_it(self):
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("explicit")
+        proc = run_zion("build", repo, "-o", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        printed = re.search(r"^\s+output\s+(\S+)", proc.stdout, re.M)
+        self.assertIsNotNone(printed, proc.stdout)
+        self.assertEqual(printed.group(1), out)
+        self.assertTrue(os.path.exists(os.path.join(out, "city.json")))
+
+
+class ServeTests(TempRepoCase):
+    def test_serve_returns_a_url_and_serves_city_json(self):
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("city")
+        # --port 0 lets the OS pick a free port, so this test cannot collide with
+        # another agent's Playwright run or with a stale server.
+        server = ServeProcess(self, [repo, "-o", out, "--port", "0"])
+        url = server.wait_for_url()
+        self.assertIn(f"Zion serving {out}", server.stdout())
+        with urllib.request.urlopen(url + "city.json", timeout=60) as response:
+            self.assertEqual(response.status, 200)
+            served = response.read()
+        self.assertEqual(served, read_bytes(os.path.join(out, "city.json")))
+        self.assertTrue(json.loads(served)["districts"])
+
+        host, port = urlparse(url).netloc.rsplit(":", 1)
+        server.stop()
+        with self.assertRaises(OSError):
+            socket.create_connection((host, int(port)), timeout=2).close()
+
+    def test_a_failed_build_stops_before_the_server_binds(self):
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("city")
+        port = 8931  # high and unlikely; nothing else in the suite binds a port
+        server = ServeProcess(self, [repo, "-o", out, "--compare", "no-such-revision", "--port", str(port)])
+        try:
+            server.proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:  # pragma: no cover - only on the old code
+            server.stop()
+            raise AssertionError(
+                "serve kept running after the build failed\n"
+                f"--- stdout ---\n{server.stdout()}\n--- stderr ---\n{server.stderr()}"
+            )
+        self.assertEqual(server.proc.returncode, 2)
+        self.assertNotIn("Zion serving", server.stdout())
+        self.assertNotIn("http://", server.stdout())
+        self.assertIn("build failed", server.stderr())
+        self.assertIn("no-such-revision", server.stderr())
+        self.assertFalse(os.path.exists(os.path.join(out, "city.json")))
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+    def test_no_rebuild_without_a_city_says_so_instead_of_printing_a_url(self):
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("empty")
+        os.makedirs(out)
+        server = ServeProcess(self, [repo, "-o", out, "--no-rebuild", "--port", "0"])
+        try:
+            server.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:  # pragma: no cover - only on the old code
+            server.stop()
+            raise AssertionError(
+                "serve printed a URL for a directory with no city.json in it\n"
+                f"--- stdout ---\n{server.stdout()}"
+            )
+        self.assertEqual(server.proc.returncode, 2)
+        self.assertNotIn("http://", server.stdout())
+        self.assertIn("--no-rebuild", server.stderr())
+
+    def test_serve_can_build_an_encrypted_city_and_compares_with_the_same_key(self):
+        repo = make_repo(
+            self.scratch("tiny"),
+            authors=("Ada Lovelace", "Grace Hopper"),
+            dates=("2024-01-01T10:00:00+00:00",),
+        )
+        write_file(repo, "alpha/extra.py", "def extra():\n    return 1\n")
+        git_commit(repo, "add a file", author="Ada Lovelace", date="2024-02-01T10:00:00+00:00")
+        out = self.scratch("locked")
+        env = dict(os.environ, ZION_CACHE=os.path.join(self._tmp, "cache"), ZION_PASSPHRASE="correct horse")
+
+        server = ServeProcess(self, [repo, "-o", out, "--port", "0", "--encrypt", "--compare", "HEAD~1"], env=env)
+        url = server.wait_for_url()
+        with urllib.request.urlopen(url + "city.json", timeout=60) as response:
+            manifest = json.load(response)
+        self.assertTrue(manifest["meta"]["encrypted"])
+        self.assertTrue(manifest["stringTable"]["encrypted"])
+        # The baseline was keyed with the passphrase `build` uses.  An unkeyed
+        # baseline against an HMAC-keyed summary reads as every file removed and
+        # every file added.
+        self.assertEqual(json.loads(read_bytes(os.path.join(out, "summary.json")))["keying"], "hmac")
+        self.assertEqual(manifest["delta"]["removedCount"], 0)
+        self.assertEqual(len(manifest["delta"]["added"]), 1)
+
+        # Control: the same repository compared against a baseline keyed with a
+        # *different* passphrase does read every file as changed, so the
+        # assertion above is about the key and not about an empty delta.
+        stale = self.scratch("stale-key")
+        os.makedirs(stale)
+        shutil.copyfile(os.path.join(out, "summary.json"), os.path.join(stale, "summary.json"))
+        mismatched = run_zion(
+            "build", repo, "-o", stale, "--encrypt",
+            env=dict(os.environ, ZION_PASSPHRASE="a different passphrase"), timeout=600,
+        )
+        self.assertEqual(mismatched.returncode, 0, mismatched.stderr)
+        self.assertGreater(read_json(os.path.join(stale, "city.json"))["delta"]["removedCount"], 0)
+
+
+class BenchTests(TempRepoCase):
+    def test_bench_generate_writes_a_repository_and_bench_run_is_either_implemented_or_not_advertised(self):
+        target = self.scratch("bench-repo")
+        proc = run_zion("bench", "generate", "--files", "12", "--dir", target, timeout=900)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("generated 12 files", proc.stdout)
+        self.assertTrue(os.path.isdir(os.path.join(target, ".git")))
+        self.assertGreaterEqual(count_files(target), 12)
+
+        # Nothing the parser advertises may be a command that only says "not
+        # implemented yet" and exits 2.
+        help_text = run_zion("bench", "--help").stdout
+        self.assertRegex(help_text, r"\{generate\}")
+        self.assertNotRegex(help_text, r"\{generate,run\}")
+        self.assertNotIn("not implemented yet", run_zion("bench", "run").stderr)
+        ran = run_zion("bench", "run")
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("invalid choice", ran.stderr)
+
+
+class ReportBaselineTests(TempRepoCase):
+    def test_a_baseline_file_produces_a_delta_and_a_foreign_file_exits_two(self):
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("city")
+        built = run_zion("build", repo, "-o", out)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        baseline = self.scratch("baseline.json")
+        shutil.copyfile(os.path.join(out, "summary.json"), baseline)
+
+        os.remove(os.path.join(repo, "alpha", "main.py"))
+        write_file(repo, "alpha/extra.py", "def extra():\n    return 1\n")
+        git_commit(repo, "one file gone, one file new")
+
+        report = run_zion("report", repo, "--baseline", baseline)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("## Since", report.stdout)
+        self.assertIn("1 file(s) added, 1 removed", report.stdout)
+        payload = json.loads(run_zion("report", repo, "--baseline", baseline, "--format", "json").stdout)
+        self.assertEqual(payload["delta"]["added"], 1)
+        self.assertEqual(payload["delta"]["removed"], 1)
+        self.assertEqual(payload["delta"]["baseline"]["keying"], "path")
+
+        foreign = self.scratch("foreign.json")
+        with open(foreign, "w", encoding="utf-8") as fh:
+            json.dump({"format": "something-else", "files": {}}, fh)
+        bad = run_zion("report", repo, "--baseline", foreign)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("not a Zion summary", bad.stderr)
+        self.assertNotIn("# Architect's report", bad.stdout)
+
+
+class EncryptFlagTests(TempRepoCase):
+    def test_an_empty_passphrase_env_exits_two_and_a_set_one_builds_a_locked_city(self):
+        repo = make_repo(self.scratch("tiny"))
+
+        # 1. An empty ZION_PASSPHRASE is not a passphrase.  `start_new_session`
+        #    detaches the child from any controlling terminal so getpass falls
+        #    back to the closed stdin instead of blocking on a tty.
+        empty = dict(os.environ, ZION_PASSPHRASE="", ZION_CACHE=os.path.join(self._tmp, "cache"))
+        proc = run_zion(
+            "build", repo, "-o", self.scratch("empty"), "--encrypt",
+            env=empty, stdin=subprocess.DEVNULL, start_new_session=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("error: empty passphrase", proc.stderr)
+        self.assertNotIn("Zion built", proc.stdout)
+
+        # 2. A passphrase in the environment builds a locked city, and the
+        #    summary it writes is keyed rather than a table of paths.
+        locked = self.scratch("locked")
+        ok = run_zion(
+            "build", repo, "-o", locked, "--encrypt",
+            env=dict(os.environ, ZION_PASSPHRASE="from the environment"), timeout=600,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("encrypted     yes", ok.stdout)
+        manifest = read_json(os.path.join(locked, "city.json"))
+        self.assertTrue(manifest["meta"]["encrypted"])
+        self.assertTrue(manifest["stringTable"]["encrypted"])
+        summary = json.loads(read_bytes(os.path.join(locked, "summary.json")))
+        self.assertEqual(summary["keying"], "hmac")
+        for probe in (b"main.py", b"pipeline.py"):
+            self.assertNotIn(probe, read_bytes(os.path.join(locked, "summary.json")))
+
+        # 3. With no passphrase in the environment the CLI asks for one, and
+        #    builds with the answer rather than with an empty string.  In-process
+        #    because a subprocess cannot be made to answer a getpass prompt
+        #    without a pty, and this is the CLI's handling of the answer.
+        import zion
+
+        asked = self.scratch("asked")
+        without = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", return_value="typed at the prompt") as asked_for:
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(argparse.Namespace(
+                        repo=repo, output=asked, encrypt=True, single_file=False, no_source=False,
+                        include_noise=False, district_depth=None, max_buildings=None, compare=None,
+                    ))
+        self.assertEqual(code, 0, spoken.getvalue())
+        asked_for.assert_called_once()
+        self.assertTrue(read_json(os.path.join(asked, "city.json"))["meta"]["encrypted"])
+        self.assertEqual(json.loads(read_bytes(os.path.join(asked, "summary.json")))["keying"], "hmac")
+
+
+class SelfTestCountTests(unittest.TestCase):
+    """Z-211: the viewer's self-test total is derived from the tree, not retyped."""
+
+    SYNTHETIC = """
+async function runSelfTest() {
+  const results = [];
+  const check = (step, ok) => results.push({ step, ok });
+  check('vault-detected', true);
+  check('plain-one', true);
+  check(
+    'plain-two',
+    true
+  );
+  if (encrypted) {
+    check('vault-locked-initial', true);
+  }
+  results.push({ step: 'dom-probe', ok: true, detail: '' });
+  for (const id of ['zombie', 'reverts']) {
+    check(`legend-${id}`, true);
+  }
+}
+"""
+
+    def test_the_total_is_derived_from_the_tree_not_asserted(self):
+        import zion
+
+        synthetic = zion.derive_self_test(self.SYNTHETIC)
+        self.assertEqual(synthetic["distinct"], 4)  # vault-detected, plain-one, plain-two, vault-locked-initial
+        self.assertEqual(synthetic["sites"], 5)
+        self.assertEqual(synthetic["vault"], 2)
+        self.assertEqual(synthetic["encryptedOnly"], 1)
+        self.assertEqual(synthetic["pushed"], ["dom-probe"])
+        self.assertEqual(synthetic["looped"], ["legend-zombie", "legend-reverts"])
+        self.assertEqual(synthetic["plain"], 6)
+        self.assertEqual(synthetic["encrypted"], 7)
+
+        with open(VIEWER_MAIN, encoding="utf-8") as fh:
+            real = zion.derive_self_test(fh.read())
+        # The two totals are the two identities, not two remembered numbers.
+        self.assertEqual(real["plain"], real["distinct"] - real["encryptedOnly"] + len(real["pushed"]) + len(real["looped"]))
+        self.assertEqual(real["encrypted"], real["plain"] + real["encryptedOnly"])
+        # At least one `vault-*` runs on every city -- `vault-detected`, which
+        # asserts the viewer noticed whether it is locked at all, true in both
+        # directions. The exact count is data, not an invariant: checks guarded
+        # on a condition other than `if (encrypted)` are vault-named without
+        # being encrypted-only, and the count moves as those are added.
+        self.assertGreaterEqual(real["vault"], real["encryptedOnly"] + 1)
+        self.assertLessEqual(real["distinct"], real["sites"])
+
+    def test_a_brace_that_is_not_code_does_not_truncate_the_scan(self):
+        """A `}` inside a string, a comment, an interpolation or a regex is not
+        the end of the function.
+
+        This is the bug that made this document wrong once already. A bare brace
+        count closed `runSelfTest`'s span early, silently dropped the last two
+        checks from the derived total, and `zion.py selftest --check` then
+        passed against a number no run produced. Every construct below appears
+        in the real file, including `/[^;}]/i` in the focus-ring check.
+        """
+        import zion
+
+        hostile = """
+async function runSelfTest() {
+  const check = (step, ok) => {};
+  check('has-a-brace-in-a-string', /a } b/.test('x'));
+  // a lone closing brace in a comment }
+  /* and another } in a block comment */
+  const detail = `restored: ${obj.back}, open: ${obj.open }`;
+  const ring = getComputedStyle(node).outlineStyle !== 'none' && /[^;}]/i.test(css);
+  if (encrypted) {
+    check('vault-closed-brace', true);
+  }
+  check('last-in-the-function', true);
+}
+"""
+        derived = zion.derive_self_test(hostile)
+        # Three literal names, one of them encrypted-only. The point is that
+        # `last-in-the-function` is counted at all: a bare brace count closes
+        # the span at the `}` in the regex two lines earlier and this is 2.
+        self.assertEqual(derived["distinct"], 3, derived)
+        self.assertEqual(derived["encryptedOnly"], 1, derived)
+        self.assertEqual(derived["plain"], 2, derived)
+        self.assertEqual(derived["encrypted"], 3, derived)
+
+        with open(VIEWER_MAIN, encoding="utf-8") as fh:
+            source = fh.read()
+        start = source.index("async function runSelfTest()")
+        end = zion._brace_span(source, source.index("{", start))[1]
+        # The span must close AFTER the last `check(` in the file. Truncation is
+        # exactly this: the scanner stops early, so calls that live inside the
+        # function are left in the tail and never counted.
+        last_check = source.rindex("check('")
+        self.assertGreater(end, last_check, "the span closed before the last check")
+        # And nothing after the span may look like a step of the self-test.
+        self.assertNotIn("check('", source[end:].split("async function")[0])
+
+    def test_the_command_prints_the_derived_numbers_and_checks_the_documentation(self):
+        proc = run_zion("selftest")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        counts_text = proc.stdout.split("  documentation")[0]
+        numbers = {k: int(v) for k, v in re.findall(r"^\s+(\w[\w ]*?)\s+(\d+)$", counts_text, re.M)}
+        self.assertEqual(
+            set(numbers),
+            {"distinct", "call sites", "vault names", "encrypted only", "pushed directly",
+             "loop emitted", "plain city", "encrypted city"},
+        )
+        self.assertEqual(
+            numbers["plain city"],
+            numbers["distinct"] - numbers["encrypted only"] + numbers["pushed directly"] + numbers["loop emitted"],
+        )
+        self.assertEqual(numbers["encrypted city"], numbers["plain city"] + numbers["encrypted only"])
+
+        checked = run_zion("selftest", "--check")
+        flagged = re.findall(r"^\s*MISMATCH\s+(\S+:\d+)", checked.stdout, re.M)
+        for path in flagged:
+            self.assertTrue(os.path.exists(os.path.join(ROOT, path.split(":")[0])), path)
+        # The gate is 1 exactly when a documented number disagrees with the tree.
+        self.assertEqual(checked.returncode, 1 if flagged else 0, checked.stdout)
+        for name in ("README.md", "CLAUDE.md"):
+            self.assertIn(name, checked.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

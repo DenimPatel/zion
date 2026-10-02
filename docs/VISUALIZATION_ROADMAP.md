@@ -1,5 +1,45 @@
 # Visualization roadmap: reading more of a repo from the skyline alone
 
+> ## Status of this file, read this first
+>
+> **This is the archive, not the plan.** It was written before the work it
+> describes and is kept as written below, because a stale belief with a date on
+> it is more useful than a deleted one. The parts that are not history are the
+> per-item verdicts — the "Shipped in this layer" tables, the S1–S19
+> Implementation status table, and the **Status** annotations on individual
+> items — and those have been kept current.
+>
+> **The authoritative backlog is [`docs/FEATURES.md`](FEATURES.md)** (generation
+> two: 133 items `Z-200`…`Z-332` in seven tracks, each with the `file:line` it
+> touches, its emit-contract change, a size, and the exact test or `check()` that
+> has to exist before it can be called `done`).
+> [`docs/FEATURE_IMPROVEMENTS.md`](FEATURE_IMPROVEMENTS.md) is generation one:
+> 175 items, 80 `done`, 82 `todo`, 5 `blocked`, 8 `partial` — the shipped
+> history, kept as it was.
+>
+> **How much of this file shipped: substantially, and then some.** The whole of
+> the third layer (tracks F–K) shipped — blast radius, the fire record, written-down
+> debt, the main sequence, building codes, the harbour, the census and the ground
+> overlays. The whole of the "Next layer: architect insights" track (A–E) shipped,
+> all eighteen items. Every S1–S19 item shipped, six of them **revised** in ways
+> this file records (S6 co-change pairs became a named list rather than an arc,
+> S9 and S10 became data plus a secondary form, S11 became selection-only utility
+> lines, S7 became the History slider, S14 gained the focus fade the row above it
+> already claimed, S19 became a report rather than a second 3D render).
+>
+> What shipped *after* this file was last revised, and is now marked in place:
+> the **mid LOD tier** and the per-district LOD budget; the **demotion census**;
+> the **survey marks** (scale bar, north arrow, ground lens key); the **street-name
+> plates**; the **"What was cut"** caps audit; **three LOD tiers** where this file
+> and the README both assumed two; and the **Playwright verification harness**
+> (`tools/verify_city.mjs`), which is how any of the above is now looked at.
+>
+> Two numbers in the body of this file are stale on purpose and are not
+> restated: the in-page self-test total (derive it with `python3 zion.py selftest`
+> — never `grep -c "check('" viewer/js/main.js`, which lies) and the test-module
+> counts. The suite is now 458 tests in 20 modules; `tests/test_third_layer.py`
+> is 15 tests, not the 13 the third-layer section claims.
+
 ## Third layer: impact, conformance, trade and trend (tracks F–K)
 
 Tracks S and A–E taught the city what is wrong with a *file* and with the *parts*. The questions an architect
@@ -25,30 +65,43 @@ degeneration flag (`RepoFlags.defects`, `debt`, `externals`, `codes`; impact rid
 | I1 census: totals of the last 30 builds into the output directory (counts only, one per commit) | sparklines per signal in the Health tab | `history.py::census` |
 | R ground overlays lifted clear of the district plate with polygon offset — the co-change rings had been z-fighting into the pavement at range | co-change rings and flood discs visible from the air | `selection.js::GROUND_LIFT` |
 
-Verification: `tests/test_third_layer.py` (13 tests) pins each signal on a hand-built history -- parser counts,
+Verification: `tests/test_third_layer.py` (15 tests) pins each signal on a hand-built history -- parser counts,
 transitive impact without tests, fix/revert counting and the bug-prone cut, both main-sequence zones, per-path
 codes, codes-only rules keeping the majority rule, packages / undeclared / unused, no package name in any
 encrypted artefact, census rotation, and that `facets.js` and `LEGEND_KEYS` mirror the emitter. The headless
 self-test adds `impact-rings`, `impact-switch`, `third-lenses-recolour`, `query-third-layer`, `query-zone` and
 `health-third-cards`, and `new-props-drawn` now checks only buildings on the detailed tier (where props are drawn).
+The in-page totals in that paragraph are not restated: derive them with `python3 zion.py selftest`, which reads
+`viewer/js/main.js::runSelfTest` rather than grepping it.
 
 ### Suggested next, by theme
 
 > **Status of this section: superseded.** These 24 items (F4–F7, G3–G6, H2–H5,
 > I2–I5, J1–J5, K1–K3) have **no build order, no acceptance criteria and no
 > estimates**, unlike the S-items' nine-field template further down, and that gap
-> is the reason they rotted. `docs/FEATURE_IMPROVEMENTS.md` is now the
-> authoritative backlog: 175 items `Z-001`…`Z-175` in nine tracks, each with its
-> `file:line`, its emit-contract change, a size and the invariant at risk. The
+> is the reason they rotted. They have been re-specified in
+> `docs/FEATURES.md` — generation two of the backlog — each item there carrying a
+> `file:line`, its emit-contract change, a size, the invariant at risk and the
+> exact test or `check()` that has to exist before it can be called `done`. The
 > section is kept, not deleted, because it is where the *reasoning* for these
 > ideas lives and several of them are now the Z-items under a different name.
 >
-> Three of the 24 have shipped since this list was written and are marked below
-> with the evidence; the other 21 are open. Mapping onto the current backlog:
-> F4→Z-047 (shipped), G6→Z-075 (shipped), H2→Z-070 (shipped), I2→Z-088 (partial),
-> F6→Z-071, G3–G5→Z-067/Z-068/Z-077, H4→Z-076, I3→Z-069, J1→Z-119, J2→Z-141,
-> K1→Z-033, J4→Z-136, K2→declined (needs a hosted export), K3→declined (see §7 of
-> that file).
+> Three of the 24 had shipped when this note was first written and are marked
+> below with the evidence; the other 21 were open then. **Since then, three more
+> have landed under a `Z-NNN` name in the current tree**, so the mapping onto the
+> original `Z-001`…`Z-175` ids below is historical and is kept as it was:
+>
+> | this file's item | landed as | evidence |
+> |---|---|---|
+> | F5 *which floor is on fire* | Z-233 | `tests/test_health.py::RepoSignalTests::test_floor_payload_names_the_busiest_definition_not_only_the_longest` |
+> | G6 *package cohesion* (the draw half) | shipped earlier | `districts[].cohesion` → `district-cohesion-edges`; the **merge** half did not |
+> | H2 *the waterfront* | shipped earlier | `manifest.harbour` → `city.js::_addHarbour` |
+> | I2 *census in City Hall* (the colonnade half) | shipped earlier | `census-colonnade` on the plaza; the **report** and **slope** halves did not |
+> | I3 *ghost footprints* | **still open** | a grown/shrunk file has a wireframe ghost; a *removed* file has no plot left to stand on |
+> | the mid LOD tier and the per-district budget | Z-290, Z-291 | `check('lod-budgeted-per-district')`, `check('mid-tier-renders')` |
+> | "what was cut", the caps audit | Z-200, Z-201, Z-271 | `manifest.caps` + `city.propCaps` → `main.js::renderCapsAudit`; Z-200's own named `check('caps-disclosure-rendered')` is still missing |
+> | the survey marks (scale bar, north mark, lens key) | Z-289 | `check('ground-survey-marks')` — the landed name differs from the one Z-289 names, and Z-289's proposed `LEGEND_SPEC` row `survey_marks` was **not** added |
+> | the street-name plates | Z-277 | `check('street-name-plates')` vs Z-277's `street-plates-drawn`; likewise no `street_names` legend row |
 
 Each follows the same pattern -- one pass, one flag, one legend row, one prop or lens -- and names the city
 analogy that would carry it. Rough order of value per effort within each theme.
@@ -65,7 +118,7 @@ analogy that would carry it. Rough order of value per effort within each theme.
   release, not of one file. A natural `--fail-on impact-up`.
 - F7 *Temporal coupling strength* (support and confidence of co-change pairs, not just counts), so the rings grade
   "always changes with" apart from "sometimes". **Still open.** The rings are graded, but by *count* against the
-  busiest pair in the repository (`selection.js:297`, `sqrt(shared / busiest)`), which is a thickness, not a
+  busiest pair in the repository (`selection.js`, line 430, `sqrt(shared / busiest)`), which is a thickness, not a
   support-and-confidence measure. Nothing here says *how long* the coupling has held or whether it is decaying, so
   the distinction the item asks for is still unmade.
 
@@ -83,7 +136,7 @@ analogy that would carry it. Rough order of value per effort within each theme.
   **Shipped**, as `districts[].cohesion`: the share of a folder's *whole* import traffic — arriving, leaving and
   passing between its own files — that never crosses the district boundary, with `-1.0` for a folder that imports
   nothing at all. It is drawn as a kerb round the district plate whose dashes break up as the share falls
-  (`city.js::_addDistrictTreatments:2301`), counted in *districts* on its guide row, and queryable as `fanin>0`.
+  (`city.js::_addDistrictTreatments` (line 3411)), counted in *districts* on its guide row, and queryable as `fanin>0`.
   The **merge** half — a pair of districts that only talk to each other — did not ship.
 
 **H. External trade and infrastructure**
@@ -91,8 +144,8 @@ analogy that would carry it. Rough order of value per effort within each theme.
 - H2 *The waterfront.* A strip on the city frame with one crate stack per package, height = importing files, and
   a crane on stacks imported but undeclared. **Shipped**, and the geometry is the analyzer's, not the viewer's:
   `manifest.harbour` carries the edge, the slot centres, the heights and the declared flag
-  (`emit.py::_harbour:1095`, `HARBOUR_SLOT_LIMIT` 24, a 6 m slot on an 8 m pitch), and
-  `city.js::_addHarbour:1984` draws it — `harbour-crates` for the stacks, coloured wharf-grey or the same red
+  (`emit.py::_harbour`, line 1622; `HARBOUR_SLOT_LIMIT` 24, a 6 m slot on an 8 m pitch), and
+  `city.js::_addHarbour` (line 3080) draws it — `harbour-crates` for the stacks, coloured wharf-grey or the same red
   the no-entry sign uses, and `harbour-gantries` straddling every undeclared stack. Note the flag is a **gantry**,
   not a crane: a crane already means "top decile of recent change" in this city's vocabulary, and reusing it
   would have made one prop mean two things.
@@ -108,12 +161,12 @@ analogy that would carry it. Rough order of value per effort within each theme.
   that looks at the slope over N builds, not one step. **Half shipped.** The series is now physical rather than a
   sparkline: `census-colonnade` on the City Hall plaza is one column per signal per build, height ∝ that build's
   total, oldest row at the back and darkest, with a legend plate naming the columns
-  (`city.js::_addCensusColonnade:2087`). It is removed when the census holds fewer than two builds. Still open:
+  (`city.js::_addCensusColonnade` (line 3186)). It is removed when the census holds fewer than two builds. Still open:
   the **report** half (`analyzer/report.py` carries no census section) and the **slope** half — there is no
   `--fail-on` condition that reads a trend over N builds.
 - I3 *Ghost footprints* for files removed since the baseline, drawn where their folder still stands. **Still open,
   and easy to confuse with something that did ship.** The city does draw a ghost — a wireframe of a building's
-  old height, for a file that *grew or shrank* (`city.js:1027-1033`, `baselineHeight`). A *removed* file has no
+  old height, for a file that *grew or shrank* (the `baselineHeight` branch in `city.js`, line 1711). A *removed* file has no
   building, so nothing reserves its plot, and nothing currently carries a removed file's old rect to the ground
   layer. The delta carries `removed` and `removedCount`; the geometry does not follow.
 - I4 *Before/after split view* for `--compare REV`: two cities side by side, or a swipe.
@@ -180,10 +233,11 @@ Verification: `tests/test_insights.py` pins every analyzer signal on hand-built 
 numbers, the majority rule, a rules file, byte-identical `imports.json` under `--encrypt`, CODEOWNERS
 semantics and drift, recency-weighted experts, test linking, the delta across two builds and a `--compare`,
 that summaries of an encrypted city carry no path, the report and its gate, and that the analyzed repository
-is never written). The headless self-test adds eighteen interactive checks: the overlay appears, follows its
+is never written). The headless self-test adds a set of interactive checks: the overlay appears, follows its
 switch and clears; the folder fade; district arcs; every new lens recolours and its key counts; `OR`,
 `district:`, `imports:` and `owner:`; the History slider replays and restores; a view round-trips through the
-hash; a note pins a building; every new prop cluster is drawn where it should be.
+hash; a note pins a building; every new prop cluster is drawn where it should be. How many checks that is
+**now** is derived, not stated: `python3 zion.py selftest`.
 
 ### Suggestions not yet built
 
@@ -301,14 +355,21 @@ the sentence *"X looks like Y because Z"* with a real Z drawn from repo data.
 >   (`record.tested_floors`, `testmap.py`).
 > - **G9** (`install_viewer()` copies only three things; a new page needs the copy
 >   list changed) — **resolved and acted on**: `detail.html` is now copied
->   (`emit.py:1468`) and shipped in the tree.
+>   (`emit.py:2051`) and shipped in the tree.
 > - **G10** (every legend entry needs flag → `compute_flags` → `enable_map` →
 >   viewer gate) — **still true and now enforced**: `emit.py` has
 >   `ENABLE_MAP_FLAGS` + `ALWAYS_ON_LEGEND` and `tests/test_third_layer.py::MirrorTests`
 >   checks the legend side, so a forgotten row cannot be silently advertised.
 > - **G11** (test scaffolding; the self-test records via `check(step, ok, detail)`) —
->   **still true**, and the `file:line` has moved twice since. The harness now
->   reports **112 results** on a plain city, not 139 call sites.
+>   **still true**, and the `file:line` has moved twice since. The harness's total
+>   is **derived, never typed**: `python3 zion.py selftest` reads
+>   `viewer/js/main.js::runSelfTest` and reports the distinct names, the call
+>   sites, the `vault-*` subset and the two totals, and
+>   `python3 zion.py selftest --check` exits 1 if a number in `README.md` or
+>   `CLAUDE.md` has drifted from the tree. That check exists because this file's
+>   own prose was wrong about it four times, and because
+>   `grep -c "check('" viewer/js/main.js` undercounts — about a third of the
+>   invocations put the name on the next line.
 >
 > None of the 24 items in the F–K backlog below survived unexamined either: five
 > of them shipped (F7 partly, G6, H2, I2 partly, I3 did not) and are marked in

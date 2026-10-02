@@ -123,7 +123,7 @@ def _trade_repo(repo: str) -> str:
 # The columns the query words are named after, in the order they were appended.
 CARRIED_COLUMNS = (
     "doc", "own", "gini", "bus", "commits", "churn", "revert", "instab", "cyc", "zombie",
-    "testfloors", "flags2",
+    "testfloors", "flags2", "ageImpact",
 )
 # Everything that shipped before them, which the append-only contract freezes.
 FROZEN_COLUMNS = [
@@ -131,6 +131,197 @@ FROZEN_COLUMNS = [
     "owner", "cx", "fanin", "fanout", "delta",
     "impact", "fixes", "trend", "debt", "depth",
 ]
+
+
+class DistrictIdTests(TempRepoCase):
+    """`district_order.get(key, 0)` made a folder the layout never laid out
+    claim district 0 -- the *first* district's id -- so two such folders both
+    wrote `d/0000.json` and the second overwrote the first. An entire district
+    then vanished from the city with no error, no `caps` row, and an index that
+    disagreed with the chunk it claimed to describe. The id table is now a hard
+    edge that names the folder it cannot place."""
+
+    def _collide(self, analysis, layout, count: int = 2) -> list[tuple]:
+        """Point `count` files at `count` districts the layout never laid out.
+
+        Returns the (record, key) pairs, so a test can put the folder back
+        exactly where the layout had it.
+        """
+        known = {d.key for d in layout.districts}
+        carriers = [f for f in analysis.files if f.district in known]
+        strangers = []
+        for i in range(count):
+            key = f"unlaid-{i}"
+            self.assertNotIn(key, known)
+            carriers[i].district = key
+            strangers.append((carriers[i], key))
+        return strangers
+
+    def test_a_file_in_an_unlaid_district_raises_instead_of_writing_d0000_twice(self):
+        from analyzer import emit as emit_mod
+
+        analysis, layout, _result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        # The fixture has 4 districts, so id 0 is a real one with a real chunk:
+        # the collision is not a theoretical one, it destroys an existing
+        # district file.
+        self.assertEqual(len(layout.districts), 4)
+        self.assertTrue(os.path.exists(os.path.join(self._tmp, "city", "d", "0000.json")))
+        first_key = layout.districts[0].key
+        self.assertTrue([f for f in analysis.files if f.district == first_key])
+        strangers = self._collide(analysis, layout, count=2)
+
+        out_dir = os.path.join(self._tmp, "collided")
+        with self.assertRaises(KeyError) as caught:
+            emit_mod.emit_city(analysis, out_dir, emit_mod.EmitOptions(), layout=layout)
+        message = str(caught.exception)
+        for _record, key in strangers:
+            self.assertIn(key, message)
+        self.assertIn("2 of this city's 5 district keys have no id", message)
+        # A district is not lost silently, because there is no city left to be
+        # silent about: not one chunk, not one index row, nothing.
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "d")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "city.json")))
+
+    def test_one_unlaid_district_is_enough_to_destroy_a_real_one(self):
+        """The other half of the same bug: it never needed two. One unknown
+        key answered 0 and overwrote the first real district's chunk."""
+        from analyzer import emit as emit_mod
+
+        analysis, layout, _result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        options = emit_mod.EmitOptions()
+        [(stray_record, stray)] = self._collide(analysis, layout, count=1)
+        with self.assertRaises(KeyError) as caught:
+            emit_mod.emit_city(
+                analysis, os.path.join(self._tmp, "one"), options, layout=layout
+            )
+        self.assertIn(stray, str(caught.exception))
+        self.assertIn("1 of this city's 4 district keys have no id", str(caught.exception))
+
+        # With the folder put back where the layout put it, the same analysis
+        # builds and district 0's chunk holds exactly that district's files --
+        # so the raise is about the unlaid key, not about this repository.
+        stray_record.district = layout.districts[0].key
+        repaired = os.path.join(self._tmp, "repaired")
+        emit_mod.emit_city(analysis, repaired, options, layout=layout)
+        chunk = read_json(os.path.join(repaired, "d", "0000.json"))
+        self.assertEqual(chunk["district"], 0)
+        strings = read_string_table(os.path.join(repaired, "strings.bin"))
+        paths = sorted(strings[b["path"]] for b in chunk["buildings"])
+        self.assertEqual(
+            paths, sorted(f.rel for f in analysis.files if f.district == layout.districts[0].key)
+        )
+
+    def test_every_file_belongs_to_a_district_the_layout_laid_out(self):
+        from analyzer import emit as emit_mod
+
+        analysis, layout, result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        ids = emit_mod._district_ids(analysis, layout)
+        # Total over the analysis, and a bijection onto the chunk file names.
+        self.assertEqual(sorted(ids), sorted({d.key for d in layout.districts}))
+        self.assertEqual(sorted(ids.values()), list(range(len(layout.districts))))
+        self.assertEqual(len(ids), len(layout.districts), "two districts share one id")
+        for record in analysis.files:
+            self.assertIn(record.district, ids)
+        # And the index agrees with the chunk it describes, for every row.
+        columns = {name: i for i, name in enumerate(result.manifest["indexColumns"])}
+        chunks = {}
+        for district in result.manifest["districts"]:
+            for building in read_json(os.path.join(result.out_dir, district["chunk"]))["buildings"]:
+                chunks[building["id"]] = building["district"]
+        for row in read_json(os.path.join(result.out_dir, "index.json")):
+            self.assertEqual(row[columns["district"]], chunks[row[columns["id"]]])
+            self.assertTrue(0 <= row[columns["district"]] < len(layout.districts))
+
+
+class ManifestShapeTests(TempRepoCase):
+    """One shape, one function.
+
+    `build_manifest` is a public entry point over
+    `(analysis, layout, strings, options, crypto_meta, measured_caps)`, so a
+    caller that used it instead of `emit_city` used to get a manifest with one
+    key fewer than the file on disk: `emit_city` bolted `stringTable` on after
+    the call. Two shapes, no error, and the difference only shows up in a
+    viewer that reads the key the shorter shape is missing.
+    """
+
+    def _pair(self, repo: str):
+        return self.build_city(repo, district_depth=1)
+
+    def test_build_manifest_returns_the_key_set_emit_city_writes(self):
+        from analyzer import emit as emit_mod
+
+        analysis, layout, result = self._pair(_carry_repo(self.scratch()))
+        standalone = emit_mod.build_manifest(
+            analysis,
+            layout,
+            emit_mod.StringTable(),
+            emit_mod.EmitOptions(),
+            None,
+            result.manifest["caps"],
+        )
+        written = load_manifest(result.out_dir)
+        self.assertEqual(
+            set(standalone), set(written),
+            "build_manifest and emit_city return/write different key sets",
+        )
+        # And the key that was bolted on afterwards is now the function's own.
+        self.assertIn("stringTable", standalone)
+        self.assertEqual(set(standalone["stringTable"]), {"count", "bytes", "encrypted"})
+        self.assertEqual(sorted(standalone), sorted(written))
+        # `EmitResult.manifest` is the same object that was serialised, so a
+        # caller of `emit_city` sees the file's shape too.
+        self.assertEqual(set(result.manifest), set(written))
+
+    def test_the_reported_string_table_is_the_table_on_disk(self):
+        from analyzer import emit as emit_mod
+
+        analysis, layout, result = self._pair(_carry_repo(self.scratch()))
+        manifest = load_manifest(result.out_dir)
+        blob = read_bytes(os.path.join(result.out_dir, "strings.bin"))
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        self.assertEqual(manifest["stringTable"]["count"], len(strings))
+        self.assertEqual(manifest["stringTable"]["bytes"], len(blob))
+        self.assertFalse(manifest["stringTable"]["encrypted"])
+        # Not a plausible-looking number: the count is the real one.
+        self.assertGreater(manifest["stringTable"]["count"], 20)
+        # And `byte_size()` agrees with the encoding, on a table that is still
+        # being added to -- the cache cannot go stale.
+        table = emit_mod.StringTable()
+        self.assertEqual(table.byte_size(), 12)
+        for i in range(50):
+            table.add(f"name-{i}")
+        self.assertEqual(table.byte_size(), len(table.to_bytes()))
+        self.assertEqual(len(table), 50)
+
+    def test_an_encrypted_city_reports_a_locked_string_table(self):
+        repo = _carry_repo(self.scratch())
+        # The same repository twice, because `meta.name` is the folder's own
+        # basename and interned: two differently-named copies of the same tree
+        # are not a controlled comparison.
+        self.build_city(repo, district_depth=1, out_dir=os.path.join(self._tmp, "plain"))
+        _analysis, _layout, result = self.build_city(
+            repo,
+            district_depth=1,
+            out_dir=os.path.join(self._tmp, "locked"),
+            encrypt=True,
+            passphrase="correct horse battery staple",
+        )
+        manifest = load_manifest(result.out_dir)
+        plain = load_manifest(os.path.join(self._tmp, "plain"))
+        self.assertTrue(manifest["stringTable"]["encrypted"])
+        self.assertTrue(manifest["meta"]["encrypted"])
+        self.assertFalse(plain["stringTable"]["encrypted"])
+        # `encrypted` is a property of the build, and the two numbers describe
+        # the same table: geometry and schema, not data, so they cannot move.
+        self.assertEqual(plain["stringTable"]["count"], manifest["stringTable"]["count"])
+        self.assertEqual(plain["stringTable"]["bytes"], manifest["stringTable"]["bytes"])
+        self.assertEqual(plain["stringTable"], dict(manifest["stringTable"], encrypted=False))
 
 
 class EmitTests(TempRepoCase):
@@ -468,13 +659,22 @@ class IndexColumnTests(TempRepoCase):
         columns = {name: i for i, name in enumerate(result.manifest["indexColumns"])}
         rows = read_json(os.path.join(result.out_dir, "index.json"))
         for row in rows:
-            for name in ("doc", "own", "gini", "revert", "instab"):
+            for name in ("doc", "own", "gini", "revert", "instab", "ageImpact"):
                 self.assertIsInstance(row[columns[name]], float, name)
             for name in ("bus", "commits", "churn", "cyc", "zombie", "testfloors", "flags2"):
                 self.assertIsInstance(row[columns[name]], int, name)
             self.assertIn(row[columns["zombie"]], (0, 1))
             self.assertGreaterEqual(row[columns["testfloors"]], 0)
             self.assertGreaterEqual(row[columns["flags2"]], 0)
+            # `-1` is "the age lens was off, so this was not measured". It must
+            # never arrive as `0.0`, which would read as "born today and reached
+            # by nobody" -- a claim the build did not make.
+            self.assertEqual(
+                row[columns["ageImpact"]] >= 0.0
+                or row[columns["ageImpact"]] == -1.0,
+                True,
+                row[columns["ageImpact"]],
+            )
 
     def test_the_new_columns_agree_with_the_buildings_they_describe(self):
         _analysis, _layout, result = self._build()
@@ -551,6 +751,30 @@ class Flag2Tests(TempRepoCase):
             self.assertGreater(count, 0, bin(bit))
 
 
+def _many_authors_repo(repo: str, authors: int = 7) -> str:
+    """One file written by seven people, so `MAX_AUTHOR_SHARES` (5) has to cut.
+
+    Each author appends their own definition in their own commit, so all seven
+    have positive added lines and the ranked list is seven long.
+    """
+    _init(repo)
+    _write(repo, "README.md", "# Crowd\n\nA file with more authors than the bar lists.\n")
+    _write(repo, "crowd/__init__.py", "")
+    _write(repo, "crowd/shared.py", "def base():\n    return 0\n")
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+    for index in range(authors):
+        with open(os.path.join(repo, "crowd", "shared.py"), "a", encoding="utf-8") as fh:
+            fh.write(f"\n\ndef by_{index}():\n    return {index}\n")
+        git_commit(
+            repo,
+            f"add by_{index}",
+            author=f"Dev {index}",
+            email=f"dev{index}@example.com",
+            date=f"2024-02-{index + 1:02d}T10:00:00+00:00",
+        )
+    return repo
+
+
 class CarriedFieldTests(TempRepoCase):
     def _build(self):
         return self.build_city(_carry_repo(self.scratch()), district_depth=1)
@@ -588,6 +812,41 @@ class CarriedFieldTests(TempRepoCase):
         self.assertEqual(by["old/newest.py"].ownership_gini, 1.0)
         _columns, _rows, _by_id, by_path, _strings = _index_view(result)
         self.assertEqual(by_path[_rel_of(result, "old/newest.py")]["ownershipGini"], 1.0)
+
+    def test_the_author_list_publishes_what_the_five_author_cut_left_off(self):
+        """Z-223. `owners.MAX_AUTHOR_SHARES` cuts the bar at five and
+        `FileMetrics.author_rest_share` carries the remainder; nothing emitted
+        it, so a bar of five on a forty-author file presented five people as
+        the whole story. It is emitted beside `authorShares`, and the legend row
+        now says the list is cut and what the last line is."""
+        from analyzer import owners
+
+        description = next(e[4] for e in _LEGEND if e[0] == "author_tint")
+        self.assertIn("five", description)
+        self.assertIn("remainder", description)
+
+        analysis, _layout, result = self.build_city(
+            _many_authors_repo(self.scratch()), district_depth=1
+        )
+        _columns, _rows, _by_id, by_path, _strings = _index_view(result)
+        crowd = by_path[_rel_of(result, "crowd/shared.py")]
+        record = {f.rel: f for f in analysis.files}["crowd/shared.py"]
+        self.assertGreater(record.author_count, owners.MAX_AUTHOR_SHARES)
+        self.assertEqual(len(crowd["authorShares"]), owners.MAX_AUTHOR_SHARES)
+        self.assertEqual(crowd["authorRestShare"], round(record.author_rest_share, 4))
+        self.assertGreater(crowd["authorRestShare"], 0.0)
+        # The five plus the remainder is the whole file, to the rounding the
+        # analyzer published (four places on each share).
+        total = sum(share for _author, share in crowd["authorShares"]) + crowd["authorRestShare"]
+        self.assertAlmostEqual(total, 1.0, places=3)
+
+        # And exactly 0.0 when the cut did not bite, which is the difference
+        # between a complete bar and a cut one.
+        _analysis2, _layout2, small = self.build_city(
+            _carry_repo(self.scratch("carry")), district_depth=1
+        )
+        _c, _r, _i, small_by_path, _s = _index_view(small)
+        self.assertEqual(small_by_path[_rel_of(small, "old/used.py")]["authorRestShare"], 0.0)
 
     def test_floor_names_reach_the_chunk_and_the_index(self):
         _analysis, _layout, result = self._build()
@@ -665,6 +924,132 @@ class LegendRowTests(TempRepoCase):
         self.assertEqual(entry["group"], "Structure")
         self.assertEqual(entry["enabled"], analysis.flags.imports)
         self.assertTrue(entry["enabled"])
+
+    def test_import_depth_is_a_structure_row_in_hops_gated_on_imports(self):
+        analysis, _layout, result = self.build_city(
+            _structure_repo(self.scratch()), district_depth=1
+        )
+        entry = self._legend(result)["import_depth"]
+        self.assertEqual(entry["unit"], "hops")
+        self.assertEqual(entry["group"], "Structure")
+        # The number is a length over the *resolved* graph, so a repository that
+        # resolved no imports has nothing to measure: every building reads 0 and
+        # the row goes off rather than painting a city of foundations.
+        self.assertEqual(entry["enabled"], analysis.flags.imports)
+        self.assertTrue(entry["enabled"])
+
+    def test_import_depth_goes_off_with_the_resolved_graph(self):
+        from analyzer import emit
+        from analyzer.metrics import RepoFlags
+
+        self.assertFalse(emit._enable_map(_FakeAnalysis(RepoFlags()), None)["import_depth"])
+        self.assertTrue(
+            emit._enable_map(_FakeAnalysis(RepoFlags(imports=True)), None)["import_depth"]
+        )
+
+    def test_the_depth_lens_hub_band_is_the_hubs_signal_not_a_second_one(self):
+        """The row says the steel collar in this lens is a hub. That is only true
+        while the band reads `flags.hubs` -- the lens draws both depths and hubs
+        in one chain, so a hub band gated on anything else would be a second,
+        silently different measurement wearing the same collar."""
+        import re
+
+        from analyzer import emit
+        from analyzer.metrics import RepoFlags
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "viewer", "js", "city.js"), encoding="utf-8") as fh:
+            city = fh.read()
+        lens = city[city.index("  depth: [") : city.index("  coupling: [")]
+        self.assertRegex(lens, r"b\.isHub", "the depth lens no longer bands on isHub")
+        # ... and `isHub` is set under the hubs rule, which is `flags.hubs`.
+        self.assertEqual(
+            emit._enable_map(_FakeAnalysis(RepoFlags(hubs=True)), None)["hubs"], True
+        )
+        self.assertEqual(emit._enable_map(_FakeAnalysis(RepoFlags()), None)["hubs"], False)
+        # One query word, `is:deep`, and it already exists: no second word is
+        # registered for this row.
+        with open(os.path.join(root, "viewer", "js", "facets.js"), encoding="utf-8") as fh:
+            facets = fh.read()
+        self.assertRegex(facets, r"\bdeep: \{ column: 'depth'")
+        self.assertEqual(len(re.findall(r"^\s*deep: \{", facets, re.M)), 1)
+
+    def test_sole_tenant_names_the_yellow_flag_it_actually_draws(self):
+        """The row used to claim a colour change its own flag cannot make.
+
+        On screen the red corner is `knowledge` (health.py: gate 0.5 of one
+        author's lines over 1 commit, owner 180+ days away) and city.js picks
+        the two in one `else if` chain, so a reader can see a red flag with no
+        yellow beneath it and no explanation. The row has to name the signal it
+        carries -- the yellow -- and point at the one that replaces it, and it
+        must not add a flag to make the sentence true.
+        """
+        from analyzer import emit
+
+        description = next(e[4] for e in _LEGEND if e[0] == "sole_tenant")
+        self.assertNotIn("turns red", description)
+        self.assertIn("yellow", description)
+        self.assertIn("knowledge", description)
+        # No new flag was invented to make the old sentence true: the second
+        # mask still holds exactly its three bits.
+        self.assertEqual(
+            sorted(name for name in dir(emit) if name.startswith("FLAG2_")),
+            ["FLAG2_REVERT_HEAVY", "FLAG2_SOLE_FLOOR", "FLAG2_ZOMBIE"],
+        )
+
+        analysis, _layout, result = self.build_city(
+            _away_repo(self.scratch()), district_depth=1
+        )
+        by_rel = {f.rel: f for f in analysis.files}
+        lease = by_rel["old/lease.py"]
+        # Both flags really are set on this file, so the overlap is real and not
+        # a claim about a fixture that cannot produce it.
+        self.assertTrue(lease.sole_tenant)
+        self.assertTrue(lease.knowledge_risk)
+        self.assertGreaterEqual(lease.ownership_share, 0.9)
+        # And the viewer really does drop the yellow when the red is drawn, so
+        # the row's "replaces this one" is the geometry rather than a hope.
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "viewer", "js", "city.js"), encoding="utf-8") as fh:
+            city = fh.read()
+        chain = city[city.index("knowledgeEligible && building.knowledgeRisk") :]
+        chain = chain[: chain.index("hotspotEligible")]
+        self.assertIn("else if", chain)
+        self.assertIn("soleTenant", chain)
+
+    def test_the_descriptions_state_the_populations_and_rules_the_code_uses(self):
+        """Z-228 / Z-226 / Z-222. Four rows described a population or a threshold
+        the analyzer no longer uses. The rules are read out of the modules that
+        enforce them, so a constant that moves without a description update
+        fails here rather than in the reader's head."""
+        from analyzer import architecture, clones
+
+        def described(entry_id: str) -> str:
+            return next(e[4] for e in _LEGEND if e[0] == entry_id)
+
+        # Ca/Ce are the *design* population, with a wider "reach" population as
+        # the fallback and `None` for a folder nothing reaches either way.
+        for entry_id in ("main_sequence", "abstractness"):
+            text = described(entry_id)
+            self.assertIn("design dependencies only", text, entry_id)
+            self.assertIn("tests, vendored blobs and package re-exports", text, entry_id)
+            self.assertIn("unmeasured", text, entry_id)
+        self.assertEqual(architecture.RECENT_MONTHS, 3)  # the buckets the text names
+
+        # "many cooks": strictly more than five people, nobody above 40%.
+        teams = described("teams")
+        self.assertEqual(architecture.MANY_COOKS_AUTHORS, 5)
+        self.assertIn("strictly more than five people", teams)
+        self.assertEqual(architecture.MANY_COOKS_TOP_SHARE, 0.4)
+        self.assertIn(f"{architecture.MANY_COOKS_TOP_SHARE:.0%}", teams)
+        self.assertIn("30-day buckets", teams)
+
+        # "twins": half of the smaller file, or a long run outright.
+        twins = described("clones")
+        self.assertIn(f"{clones.SHARE_RATIO:.0%} of the smaller file's", twins)
+        self.assertIn("twelve shared fingerprints", twins)
+        self.assertEqual(clones.SHARE_RATIO, 0.5)
+        self.assertEqual(clones.SHARE_ABSOLUTE, 12)
 
     def test_every_description_states_the_reason_not_just_the_fact(self):
         for entry_id in ("zombie", "reverts", "cohesion"):
@@ -746,7 +1131,7 @@ class LegendDescriptionTests(unittest.TestCase):
                 "knowledge", "untested", "complexity", "imports", "instability", "cohesion",
                 "violations", "district_coupling", "codeowners", "experts", "delta", "impact",
                 "main_sequence", "externals", "bugprone", "debt", "codes", "defects", "reverts",
-                "hubs", "trend", "hidden_coupling", "clones", "abstractness", "teams", "grades",
+                "hubs", "import_depth", "trend", "hidden_coupling", "clones", "abstractness", "teams", "grades",
                 "plan_flows", "timeline",
             ],
         )
@@ -818,6 +1203,99 @@ class EnableMapTests(TempRepoCase):
 
 
 class ManifestExtensionTests(TempRepoCase):
+    def test_every_district_carries_both_folder_roll_ups(self):
+        """Z-205. `metrics.folder_rollup` measured `revertRatio` and
+        `ownershipGini` for every folder on every build and nothing read them:
+        `district_revert_ratio` had zero callers, so a folder's revert ratio was
+        computed and thrown away while the district record carried the same
+        question per file and nothing at folder scale."""
+        from analyzer.metrics import district_rollup
+
+        analysis, layout, result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        by_key = {}
+        for record in analysis.files:
+            by_key.setdefault(record.district, []).append(record)
+        self.assertTrue(result.manifest["districts"])
+        for district in result.manifest["districts"]:
+            self.assertIn("revertRatio", district)
+            self.assertIn("ownershipGini", district)
+            # The same numbers the analyzer's own roll-up produces over the same
+            # members, so the manifest is a carrier and not a second opinion.
+            members = by_key.get(_district_key(result, district["id"]), [])
+            expected = district_rollup(members)
+            self.assertEqual(district["revertRatio"], expected["revertRatio"], district["id"])
+            self.assertEqual(district["ownershipGini"], expected["ownershipGini"], district["id"])
+        # And the value is the measurement, not a default: `old/keep.py` was
+        # reverted twice, and `district_revert_ratio` weights the folder by
+        # *all* of its commits (10 in `old`, 2 of them reverts) rather than
+        # averaging per-file ratios.
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        old = next(d for d in result.manifest["districts"] if strings[d["key"]] == "old")
+        self.assertGreater(old["revertRatio"], 0.0)
+        self.assertEqual(old["revertRatio"], 0.2)
+
+    def test_a_missing_roll_up_field_is_named_not_defaulted_to_zero(self):
+        """The failure mode this item is about: a defaulted revert ratio is a
+        measurement the analyzer never made, and 0.0 is plausible enough to be
+        believed."""
+        from analyzer import emit
+
+        with self.assertRaises(AttributeError) as caught:
+            emit._folder_rollup(object(), "old", [])
+        message = str(caught.exception)
+        self.assertIn("folder_rollup", message)
+        self.assertIn("metrics.folder_rollup", message)
+        self.assertIn("emit._folder_rollup", message)
+
+    def test_the_harbour_reports_the_crates_the_analyzer_cut(self):
+        """`report.py` renders "the 15 heaviest are tabulated below, out of the
+        20 imported, of which 5 had already been cut by the analyzer" off
+        `externals["packagesTruncated"]`, and it was always `None` because
+        `emit._externals` never carried the key. Without it the manifest showed a
+        crate list with no way to know it was a prefix of the truth."""
+        from analyzer import deps
+
+        analysis, _layout, result = self.build_city(
+            _wide_trade_repo(self.scratch()), district_depth=1
+        )
+        ext = result.manifest["externals"]
+        self.assertIn("packagesTruncated", ext)
+        # The cap bit is on, so the key is present and it is the number the
+        # analyzer measured -- not 0, and not a re-derivation of the cap.
+        self.assertGreater(ext["packagesTruncated"], 0)
+        self.assertEqual(ext["packagesTruncated"], analysis.externals["packagesTruncated"])
+        self.assertEqual(ext["packagesTruncated"], 5)  # MAX_PACKAGES + 5 imported
+        self.assertEqual(len(ext["packages"]), deps.MAX_PACKAGES)
+        # The two halves are one total: kept + cut == the true population.
+        self.assertEqual(len(ext["packages"]) + ext["packagesTruncated"], ext["total"])
+
+    def test_an_uncut_crate_list_says_zero_and_a_missing_one_says_nothing(self):
+        from analyzer import emit
+        from analyzer.metrics import RepoFlags
+
+        # 0 is the analyzer's positive statement that the cap did not bite, and
+        # it is what reaches the manifest.
+        _analysis, _layout, result = self.build_city(
+            _trade_repo(self.scratch()), district_depth=1
+        )
+        ext = result.manifest["externals"]
+        self.assertIn("packagesTruncated", ext)
+        self.assertEqual(ext["packagesTruncated"], 0)
+        # kept + cut is the whole population, and the cut is nothing.
+        self.assertEqual(len(ext["packages"]) + ext["packagesTruncated"], ext["total"])
+
+        # A builder that has not published the number says nothing: `null`, which
+        # a renderer must not print as 0 (the convention `caps` uses for a tail
+        # whose size was never recorded).
+        from analyzer.emit import StringTable
+
+        stub = _StubExternalsAnalysis()
+        cut = emit._externals(stub, StringTable())
+        self.assertIn("packagesTruncated", cut)
+        self.assertIsNone(cut["packagesTruncated"])
+
     def test_orientation_is_a_brief_of_addresses_not_of_paths(self):
         analysis, _layout, result = self.build_city(
             _trade_repo(self.scratch()), district_depth=1
@@ -826,7 +1304,16 @@ class ManifestExtensionTests(TempRepoCase):
         brief = read_json(os.path.join(result.out_dir, "city.json"))["orientation"]
         self.assertEqual(set(brief), {
             "purpose", "entryPoints", "topRisks", "whoToAsk", "docCoverage", "heaviest", "blind",
+            "docDrift",
         })
+        # `docDrift` is the one key here that names a path rather than a
+        # building, so it is the one key that could leak a filename out of a
+        # locked city: `city.json` is plaintext in an encrypted build too. Both
+        # halves are string-table indices and nothing else.
+        for document, path in brief["docDrift"]:
+            self.assertIsInstance(document, int)
+            self.assertIsInstance(path, int)
+            self.assertTrue(strings[path].startswith("src/"), strings[path])
         # The first heading of the root README, through the string table.
         self.assertEqual(strings[brief["purpose"]], "Trade city")
         # Everything else is a building id or an index.
@@ -853,9 +1340,156 @@ class ManifestExtensionTests(TempRepoCase):
         disabled = [e["id"] for e in manifest["legend"] if not e["enabled"]]
         self.assertEqual(sorted(blind), sorted(disabled))
         self.assertIn("reverts", blind)
-        # The reason travels with the id when the analyzer had one to give.
+        # The reason travels with the id when the analyzer had one to give, and
+        # it is the reason for THAT row's own gate. `defects`, `bugprone` and
+        # `reverts` share the `flags.defects` gate, and the note says "bug-prone
+        # smoke disabled" -- so it belongs on the bugprone row, which is the one
+        # that names it. The old sweep handed the same sentence to all three,
+        # and named it after none.
         reasons = [strings[index] for index in manifest["orientation"]["blind"]]
-        self.assertTrue(any(r.startswith("reverts: Too little fix history") for r in reasons), reasons)
+        self.assertTrue(
+            any(r.startswith("bugprone: Too little fix history") for r in reasons), reasons
+        )
+        # No note appears twice: one cause, one row.
+        notes = [r.split(": ", 1)[1] for r in reasons if ": " in r]
+        self.assertEqual(sorted(notes), sorted(set(notes)), "a note was given to two rows")
+        self.assertEqual(reasons.count("reverts"), 1, "reverts is off but carries no reason of its own")
+
+    def test_every_blind_reason_names_its_own_flag_and_matches_no_other_rows_note(self):
+        """The reason a row carries must be the note its OWN gating flag
+        produced, and no two rows may carry the same note.
+
+        The old contract was `keyword in note.lower()`, swept once per row,
+        first match wins. Two things were wrong with it and both are pinned
+        here: a substring is not a word, so the `hubs` row's anchor `"hub"`
+        matched inside neighbouring prose; and the sweep was independent per
+        row, so one note was offered as the reason for up to NINE different
+        rows -- which reads as nine findings when it is one cause.
+        """
+        from analyzer import emit as emit_mod
+        from analyzer.metrics import RepoFlags
+
+        # ---- 1. Every gateable row declares the flag that can explain it.
+        legend_ids = [entry[0] for entry in _LEGEND]
+        gateable = set(legend_ids) - emit_mod.ALWAYS_ON_LEGEND
+        self.assertEqual(set(emit_mod.BLIND_REASON_FLAGS), gateable)
+        for legend_id, flags in emit_mod.BLIND_REASON_FLAGS.items():
+            self.assertIn(legend_id, legend_ids, legend_id)
+            for flag in flags:
+                self.assertIn(
+                    flag, {f.name for f in __import__("dataclasses").fields(RepoFlags())},
+                    f"{legend_id} names {flag!r}, which is not a RepoFlags field",
+                )
+
+        # ---- 2. A note belongs to exactly one flag, and a flag to one note.
+        notes = [
+            "No git history available - authorship, churn, recency and bridges are all disabled.",
+            "Single author - mayor system disabled.",
+            "Fewer than three active commit dates - weathering is uniform.",
+            "Too little churn history - cranes disabled.",
+            "All tracked files share one birth date - new-construction scaffolding disabled.",
+            "Co-change coupling disabled - too few commits.",
+            "No coupling data or resolvable imports - downtown disabled.",
+            "Every main owner has committed within the last six months - no knowledge-risk flags.",
+            "No TODO / FIXME / HACK / XXX markers in code comments - debt potholes disabled.",
+            "No imports resolved - orphan, import-cycle and import-depth checks disabled.",
+            "Too little fix history to judge defect-prone files (2 fix commit(s) in 9)"
+            " - bug-prone smoke disabled.",
+            "CODEOWNERS has no rules - ownership drift disabled.",
+            "No test files found - test coverage links disabled.",
+            "No third-party package imports found - the harbour is empty.",
+            "No building codes declared in .zion/rules.json - code notices disabled.",
+            "Only 2 importable file(s) to rank hubs over - hub collars disabled.",
+        ]
+        flags = RepoFlags()
+        flags.notes = list(notes)
+        reasons = emit_mod._blind_reasons(flags)
+        owned = list(reasons.values())
+        self.assertEqual(sorted(owned), sorted(set(owned)), "a note was owned by two flags")
+        self.assertEqual(reasons["imports"], "No imports resolved - orphan, import-cycle and import-depth checks disabled.")
+        self.assertEqual(reasons["externals"], "No third-party package imports found - the harbour is empty.")
+        self.assertEqual(reasons["hubs"], "Only 2 importable file(s) to rank hubs over - hub collars disabled.")
+        self.assertEqual(reasons["defects"], notes[10])
+        self.assertEqual(reasons["knowledge"], notes[7])
+
+        # ---- 3. The exact false positive the item names: `hubs` was offered the
+        # harbour's reason. `hub` is not a substring of `harbour`, so with only
+        # the real note list the old sweep happened to miss it -- the anchor was
+        # simply matching nothing. Pin the invariant that holds either way.
+        only_harbour = RepoFlags()
+        only_harbour.notes = ["No third-party package imports found - the harbour is empty."]
+        self.assertEqual(
+            emit_mod._blind_reasons(only_harbour)["externals"],
+            "No third-party package imports found - the harbour is empty.",
+        )
+        self.assertNotIn("hubs", emit_mod._blind_reasons(only_harbour))
+        self.assertFalse(emit_mod._anchor_matches("the harbour is empty", "hub"))
+        self.assertTrue(emit_mod._anchor_matches("hub collars disabled", "hub"))
+
+        # ---- 4. A neighbouring word must never satisfy an anchor. `test` was a
+        # bare substring, so "latest" and "greatest" both supplied the `untested`
+        # row's reason.
+        latest = RepoFlags()
+        latest.notes = ["Every file is up to date with the latest schema."]
+        self.assertEqual(emit_mod._blind_reasons(latest), {})
+        for anchor in ("single author", "birth date", "no imports resolved", "harbour is empty"):
+            self.assertFalse(
+                emit_mod._anchor_matches("every file is up to date with the latest schema", anchor),
+                anchor,
+            )
+        # And the anchors are matched as whole phrases, not fragments.
+        self.assertFalse(emit_mod._anchor_matches("no imports failed", "no imports resolved"))
+        self.assertTrue(
+            emit_mod._anchor_matches("No imports resolved - orphan checks disabled.", "no imports resolved")
+        )
+
+        # ---- 5. End to end: the card itself, on a real build.
+        analysis, _layout, result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        manifest = read_json(os.path.join(result.out_dir, "city.json"))
+        lines = [strings[index] for index in manifest["orientation"]["blind"]]
+        stated = [line.split(": ", 1)[1] for line in lines if ": " in line]
+        self.assertTrue(stated, "this fixture disables rows, so some must carry a reason")
+        self.assertEqual(sorted(stated), sorted(set(stated)), "one note served two rows")
+        # Every reason is the note of one of that row's own gating flags -- and
+        # that flag really is off here, so the sentence is not a reason for
+        # something this repository does support.
+        live = emit_mod._blind_reasons(analysis.flags)
+        for line in lines:
+            if ": " not in line:
+                continue
+            legend_id, note = line.split(": ", 1)
+            owners = [
+                flag for flag in emit_mod.BLIND_REASON_FLAGS[legend_id] if live.get(flag) == note
+            ]
+            self.assertTrue(owners, f"{legend_id}: {note!r} belongs to none of its own flags")
+            for flag in owners:
+                self.assertFalse(
+                    getattr(analysis.flags, flag),
+                    f"{legend_id} was given {flag!r}'s reason, but {flag} is on",
+                )
+
+    def test_a_declared_reason_mapping_on_the_flags_wins_over_the_prose_sweep(self):
+        """The keyed form this contract wants in the end: if the analyzer ever
+        sets `RepoFlags.reasons[flag]`, that is authoritative and the anchor
+        table is not consulted at all -- so a note can be attributed without any
+        prose-matching at all."""
+        from analyzer import emit as emit_mod
+        from analyzer.metrics import RepoFlags
+
+        flags = RepoFlags()
+        flags.notes = ["No imports resolved - orphan, import-cycle and import-depth checks disabled."]
+        flags.reasons = {"imports": "the import graph is empty in this repository"}
+        reasons = emit_mod._blind_reasons(flags)
+        self.assertEqual(reasons, {"imports": "the import graph is empty in this repository"})
+        # Empty and blank entries are dropped rather than rendered as a reason.
+        flags.reasons = {"imports": "", "debt": "   "}
+        self.assertEqual(emit_mod._blind_reasons(flags), {})
+        # A RepoFlags without the field is untouched.
+        self.assertNotIn("reasons", {f for f in vars(RepoFlags())})
+
 
     def test_orientation_has_no_purpose_when_no_top_level_readme_exists(self):
         repo = self.scratch()
@@ -947,9 +1581,57 @@ class ManifestExtensionTests(TempRepoCase):
         self.assertEqual(sorted(names), sorted(set(names)))
 
 
+def _away_repo(repo: str) -> str:
+    """One file whose owner has left, so the corner carries the red flag.
+
+    Ada writes `old/lease.py` in three commits at the start of 2024 and then
+    never again; Grace's unrelated commit at the end of the year is the newest,
+    so Ada is 335 days away and the file is 100% hers. That makes it both a
+    `sole_tenant` (>= 90% of the lines, 3+ commits) and a `knowledge_risk`
+    (owner away 180+ days) at the same time -- the exact overlap the legend row
+    used to describe as one flag turning red.
+    """
+    _init(repo)
+    _write(repo, "README.md", "# Away\n\nA city whose owner has left.\n")
+    _write(repo, "old/__init__.py", "")
+    for day, body in ((1, 1), (2, 2), (3, 3)):
+        _write(repo, "old/lease.py", f"def lease():\n    return {body}\n")
+        git_commit(repo, f"lease {day}", date=f"2024-01-{day:02d}T10:00:00+00:00")
+    _write(repo, "newcomer/hello.py", "def hello():\n    return 'hi'\n")
+    git_commit(
+        repo,
+        "a newcomer arrives",
+        author="Grace Hopper",
+        email="grace@example.com",
+        date="2024-12-01T10:00:00+00:00",
+    )
+    return repo
+
+
+def _wide_trade_repo(repo: str) -> str:
+    """More imported packages than `deps.MAX_PACKAGES` can hold, so the crate
+    list is genuinely cut rather than merely capable of being cut."""
+    from analyzer import deps
+
+    _init(repo)
+    _write(repo, "README.md", "# Wide trade\n\nMore crates than the quay has room for.\n")
+    count = deps.MAX_PACKAGES + 5
+    _write(repo, "quay/__init__.py", "")
+    for index in range(count):
+        _write(repo, f"quay/mod{index}.py", f"import zzpack{index:02d}\n\n\ndef m{index}():\n    return zzpack{index:02d}\n")
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+    return repo
+
+
 def _district_id(result, key: str) -> int:
     strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
     return next(d["id"] for d in result.manifest["districts"] if strings[d["key"]] == key)
+
+
+def _district_key(result, district_id: int) -> str:
+    """The manifest's district key, resolved out of the string table."""
+    strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+    return next(strings[d["key"]] for d in result.manifest["districts"] if d["id"] == district_id)
 
 
 def _eligible_pairs(analysis, out_dir: str) -> int:
@@ -1097,6 +1779,108 @@ class CapDisclosureTests(TempRepoCase):
         # field exists in this schema version.
         self.assertIn("caps", result.manifest)
 
+    def test_an_unknown_cap_id_is_reported_not_keyerrored(self):
+        """`CAP_ORDER` is the closed vocabulary of `manifest.caps` ids, and it
+        used to be enforced by nothing but a bare `KeyError` out of the sort --
+        a build crash that named a dictionary and neither the offending cap nor
+        the set it had to come from. It now raises its own `ValueError` naming
+        all three."""
+        from analyzer import emit as emit_mod
+
+        unknown = "cohnections"  # the kind of typo a cap id actually gets
+        # (a) At the factory, so a typo in a call site is reported there.
+        with self.assertRaises(ValueError) as at_factory:
+            emit_mod._cap(unknown, "Files that change together", 1, 2, "note")
+        # (b) At the sort, for any row that did not come from `_cap`.
+        with self.assertRaises(ValueError) as at_sort:
+            emit_mod._caps(
+                _StubAnalysis(),
+                [{"id": unknown, "label": "l", "kept": 1, "dropped": 2, "note": "n"}],
+            )
+        for caught in (at_factory, at_sort):
+            error = caught.exception
+            # A `KeyError` here would be the bug: it reads as a missing dict key
+            # and says nothing about the closed set the id failed to join.
+            self.assertNotIsInstance(error, KeyError)
+            self.assertIsInstance(error, ValueError)
+            message = str(error)
+            self.assertIn(unknown, message)
+            self.assertIn("CAP_ORDER", message)
+            for cap_id in emit_mod.CAP_ORDER:
+                self.assertIn(repr(cap_id), message)
+        # The known ids really are accepted -- a guard that refused everything
+        # would pass every test above.
+        self.assertEqual(emit_mod._caps(_StubAnalysis()), [])
+        for cap_id in emit_mod.CAP_ORDER:
+            emit_mod._cap(cap_id, "label", 0, 1, "note")
+            self.assertEqual(
+                emit_mod._caps(
+                    _StubAnalysis(),
+                    [{"id": cap_id, "label": "l", "kept": 0, "dropped": 1, "note": "n"}],
+                )[0]["id"],
+                cap_id,
+            )
+
+    def test_a_repeated_cap_id_is_refused_rather_than_merged(self):
+        from analyzer import emit as emit_mod
+
+        row = {"id": "bridges", "label": "l", "kept": 1, "dropped": 2, "note": "n"}
+        with self.assertRaises(ValueError) as caught:
+            emit_mod._caps(_StubAnalysis(), [row, dict(row)])
+        self.assertIn("'bridges' twice", str(caught.exception))
+
+    def test_a_duplicate_entry_in_the_order_itself_is_refused(self):
+        """The order is the schema; a repeated id in it would merge two caps
+        into one position and leave the list order at the mercy of the sort's
+        stability."""
+        from analyzer import emit as emit_mod
+
+        previous = emit_mod.CAP_ORDER
+        emit_mod.CAP_ORDER = previous + ("bridges",)
+        try:
+            with self.assertRaises(ValueError) as caught:
+                emit_mod._caps(_StubAnalysis())
+        finally:
+            emit_mod.CAP_ORDER = previous
+        self.assertIn("'bridges' twice", str(caught.exception))
+        self.assertEqual(emit_mod._caps(_StubAnalysis()), [])
+
+    def test_the_caps_surface_is_complete_for_a_renderer_that_owns_nothing(self):
+        """The HUD lives in `viewer/`, which this emitter does not own. What it
+        has to be given is a key that is always there, rows of exactly the five
+        fields, and a row order that is the same on every build -- so a renderer
+        needs no analyzer knowledge and no second source of truth."""
+        from analyzer import emit as emit_mod
+
+        with _Capped(self, MAX_BRIDGES=1):
+            _analysis, _layout, result = self.build_city(
+                _coupled_repo(self.scratch("surface"), files=4), district_depth=1
+            )
+        caps = result.manifest["caps"]
+        self.assertTrue(caps, "this build bit a cap, so there is a row to render")
+        for row in caps:
+            self.assertEqual(
+                set(row), {"id", "label", "kept", "dropped", "note"}, row["id"]
+            )
+        self.assertEqual([r["id"] for r in caps], [i for i in emit_mod.CAP_ORDER if i in
+                                                  {r["id"] for r in caps}])
+        # `dropped` is null exactly where the note admits the size is unknown, so
+        # a renderer can never print an invented zero.
+        for row in caps:
+            if row["dropped"] is None:
+                self.assertIn("does not count", row["note"], row["id"])
+            else:
+                self.assertGreater(row["dropped"], 0, row["id"])
+
+
+
+    """`manifest.caps`: every cap that actually bit, and what it cost.
+
+    A cap applied after a sort is a biased sample, so a row states the
+    number kept, the number dropped, which items the cap keeps, and -- where the
+    analyzer records the cap but never counted the tail -- that the size of the
+    cut is unknown rather than a number invented here.
+    """
     def test_a_capped_bridge_list_reports_what_it_kept_and_dropped(self):
         with _Capped(self, MAX_BRIDGES=2):
             analysis, _layout, result = self.build_city(
@@ -1319,6 +2103,120 @@ class CapDisclosureTests(TempRepoCase):
             self.assertNotIn(".py", row["note"])
 
 
+class TruncationDisclosureTests(TempRepoCase):
+    """`meta.truncated` says a list was cut and nothing about which half survived.
+
+    The cut is alphabetical -- `--max-buildings` keeps the first N files by
+    repository-relative path -- so a city can be missing a whole initial of the
+    alphabet and still answer to its own name. The disclosure states the cap, the
+    count actually delivered, and the rule that decided between them.
+    """
+
+    def _capped_city(self, repo_path: str, cap: int | None, out_dir: str):
+        """Build with a `--max-buildings` cap, carrying `walk.truncated` onto the
+        analysis the way `zion.py` does before it reaches the emitter.
+
+        `tests/support.py::build_city` does not, so `meta.truncated` reads
+        `False` for a capped build that goes through it -- which is exactly the
+        sort of thing this item exists to stop the reader having to work out for
+        themselves. Driving the pipeline here keeps the test honest about what
+        the emitter is actually handed.
+        """
+        from analyzer import emit as emit_mod
+        from analyzer.gitmeta import read_git_index
+        from analyzer.layout import build_layout
+        from analyzer.metrics import analyze
+        from analyzer.walk import FileWalker
+
+        walk = FileWalker(repo_path, include_noise=False, max_buildings=cap).walk()
+        git = read_git_index(os.path.abspath(repo_path), {e.rel for e in walk.files})
+        analysis = analyze(os.path.abspath(repo_path), walk.files, git, include_noise=False)
+        analysis.walk_source = walk.source
+        analysis.noise_excluded = walk.noise_excluded
+        analysis.truncated = walk.truncated
+        layout = build_layout(analysis, 1)
+        result = emit_mod.emit_city(analysis, out_dir, emit_mod.EmitOptions(), layout=layout)
+        return analysis, walk, result
+
+    def test_truncation_discloses_the_cap_the_kept_count_and_the_selection_rule(self):
+        cap = 3
+        analysis, walk, result = self._capped_city(
+            _carry_repo(self.scratch()), cap, os.path.join(self._tmp, "capped")
+        )
+        meta = load_manifest(result.out_dir)["meta"]
+        self.assertTrue(meta["truncated"])
+        self.assertTrue(walk.truncated and analysis.truncated)
+        # A stated cap is a promise, and a promise without a number is a
+        # decoration: `cap` is the number the promise was made at and `kept` is
+        # what was delivered. They are equal here because the walker only sets
+        # `truncated` when the set was strictly larger than the cap.
+        self.assertEqual(meta["truncation"]["cap"], cap)
+        self.assertEqual(meta["truncation"]["kept"], cap)
+        self.assertEqual(meta["truncation"]["kept"], meta["buildingCount"])
+        self.assertEqual(meta["truncation"]["kept"], len(analysis.files))
+        self.assertEqual(meta["truncation"]["kept"], read_json(os.path.join(result.out_dir, "city.json"))["stats"]["fileCount"])
+        # The size of the cut tail is genuinely not known to the manifest -- the
+        # walker discards it without counting it -- so it is the honest null,
+        # exactly as a `caps` row whose tail size was never recorded is.
+        self.assertIsNone(meta["truncation"]["dropped"])
+        # The rule, in words, because the effect is the whole point: the cut is
+        # alphabetical, so the city can be missing a whole initial of the
+        # repository and still call itself complete.
+        rule = meta["truncation"]["rule"]
+        for phrase in ("--max-buildings", "repository-relative path", "alphabetically first"):
+            self.assertIn(phrase, rule)
+
+        # And the rule is not a description, it is what happened: the three kept
+        # buildings are the three alphabetically first paths of the whole
+        # repository, not the three biggest or the three most changed.
+        _full_analysis, _full_layout, full = self.build_city(
+            _carry_repo(self.scratch("full")), district_depth=1,
+            out_dir=os.path.join(self._tmp, "full"),
+        )
+        every_path = sorted(f.rel for f in _full_analysis.files)
+        self.assertGreater(len(every_path), cap)
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        index = read_json(os.path.join(result.out_dir, "index.json"))
+        column = result.manifest["indexColumns"].index("path")
+        kept = sorted(strings[row[column]] for row in index)
+        self.assertEqual(kept, every_path[:cap])
+        # The dropped half is real and the manifest does not pretend otherwise.
+        self.assertNotIn(every_path[cap], kept)
+
+    def test_an_uncapped_city_states_the_rule_with_no_cap_promised(self):
+        analysis, walk, result = self._capped_city(
+            _carry_repo(self.scratch()), None, os.path.join(self._tmp, "whole")
+        )
+        meta = load_manifest(result.out_dir)["meta"]
+        self.assertFalse(walk.truncated)
+        self.assertFalse(meta["truncated"])
+        self.assertEqual(meta["buildingCount"], len(analysis.files))
+        self.assertEqual(meta["truncation"]["kept"], read_json(os.path.join(result.out_dir, "city.json"))["stats"]["fileCount"])
+        self.assertGreater(walk.total_bytes, 0)
+        # The key is always present, like `caps`: a consumer must not have to
+        # guess whether the field exists in this schema version. With no cut
+        # there is no cap to promise, so it is `None` -- not `0`, which would be
+        # a cap of zero buildings, and not `buildingCount`, which would promise
+        # a cut that never happened.
+        self.assertIsNone(meta["truncation"]["cap"])
+        self.assertEqual(meta["truncation"]["kept"], len(analysis.files))
+        self.assertIsNone(meta["truncation"]["dropped"])
+        self.assertEqual(set(meta["truncation"]), {"cap", "kept", "dropped", "rule"})
+        self.assertIn("--max-buildings", meta["truncation"]["rule"])
+
+    def test_the_truncation_disclosure_is_plaintext_schema_with_no_paths_in_it(self):
+        """`meta` is plaintext even under `--encrypt`, so the rule has to be
+        schema text: it names `--max-buildings` and the sort, never a path."""
+        _analysis, _layout, result = self._capped_city(
+            _carry_repo(self.scratch()), 3, os.path.join(self._tmp, "capped")
+        )
+        rule = load_manifest(result.out_dir)["meta"]["truncation"]["rule"]
+        for path in ("app/", "main.py", "analyzer", "vendor", ".gitignore"):
+            self.assertNotIn(path, rule)
+
+
+
+
 class AnalyzerContractTests(TempRepoCase):
     """A field the analyzer sets but the emitter cannot see is a broken
     contract, and the old `getattr(..., 0)` turned it into a false report of
@@ -1378,6 +2276,27 @@ class AnalyzerContractTests(TempRepoCase):
         analysis, result = self._analysis()
         self.assertEqual(emit._caps(analysis), [])
         self.assertIsNotNone(result.manifest["clones"]["oversizedSources"])
+
+
+class _StubExternalsAnalysis:
+    """An analysis whose externals builder has not published the cut size.
+
+    `deps.finalize_deps` sets `packagesTruncated` on every analysis today; this
+    is the state of a build whose analyzer predates that key, and the manifest
+    has to say "not reported" rather than guess 0.
+    """
+
+    def __init__(self):
+        from analyzer.metrics import RepoFlags
+
+        self.flags = RepoFlags(externals=True)
+        self.externals = {
+            "packages": [{"name": "requests", "ecosystem": "pypi", "files": 2, "folders": 1, "declared": True}],
+            "total": 1,
+            "undeclared": [],
+            "unused": [],
+            "manifests": ["requirements.txt"],
+        }
 
 
 class _StubAnalysis:

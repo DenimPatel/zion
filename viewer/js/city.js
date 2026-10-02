@@ -19,6 +19,7 @@ import {
   antennaGeometry,
   craneGeometry,
   farGeometry,
+  midGeometry,
   nearGeometry,
   roofPropGeometry,
   scaffoldingGeometry,
@@ -30,10 +31,13 @@ import {
 } from './parts/beacons.js';
 import {
   cyclePennantGeometry,
+  hazardBarrierFarGeometry,
   hazardBarrierGeometry,
   rakingShoreGeometry,
+  revertMarkFarGeometry,
   revertMarkGeometry,
   vacantBoardGeometry,
+  zombieMarkFarGeometry,
   zombieMarkGeometry,
 } from './parts/health.js';
 import {
@@ -45,12 +49,16 @@ import {
   kerbSegmentGeometry,
   noEntrySignGeometry,
   notePinGeometry,
+  ownerNoticeFarGeometry,
   potholeGeometry,
   smokePlumeGeometry,
   ownerNoticeGeometry,
+  surveyStakeFarGeometry,
   surveyStakeGeometry,
+  surveyPegGeometry,
   trafficConeGeometry,
   defectLampGeometry,
+  hubCollarFarGeometry,
   hubCollarGeometry,
   debtTagGeometry,
 } from './parts/structure.js';
@@ -59,13 +67,18 @@ import {
   gradeMastGeometry,
   harbourCrateGeometry,
   mainSequenceDotGeometry,
+  northArrowGeometry,
+  scaleBarGeometry,
+  streetNamePlateGeometry,
 } from './parts/civic.js';
 import { harbourGantryGeometry } from './parts/construction.js';
 import {
+  hash32,
   makeMassingDepthMaterial,
   patchFacade,
   patchRoofProps,
   seedFor,
+  stableHue,
   styleFor,
 } from './facade.js';
 
@@ -123,10 +136,7 @@ const ROOF_DECK = { tower: 0.73, slab: 0.91 };
  */
 const MAX_DETAILED = 6000;
 
-/** Rooftop clutter, tallest buildings first, in one extra draw call. */
-const MAX_ROOF_PROPS = 3000;
-const MAX_CRANES = 1500;
-const MAX_HEALTH_PROPS = 2000;
+/** Every prop cluster's budget and ordering now lives in `PROP_BUDGETS`. */
 
 /**
  * One total budget for the three beacon tiers, hottest first, not one per tier.
@@ -137,7 +147,6 @@ const MAX_HEALTH_PROPS = 2000;
  * it in: the tier split is what makes the three colours mean three things, so
  * the budget is spent across the tiers rather than inside each of them.
  */
-const MAX_BEACONS = 3000;
 
 /**
  * Legend ids the analyzer describes as numbers and that now have geometry.
@@ -168,11 +177,234 @@ export function plinthTop(level) {
 
 /**
  * How far above a surface something flat has to sit before it stops
- * z-fighting at range. The selection overlay owns the same number for the same
- * reason (see `selection.js::GROUND_LIFT`): a district plate is 3 cm over its
- * plinth, and with a 0.5 m near plane that is not a margin at all.
+ * z-fighting at range.
+ *
+ * This is the ONE declaration. `selection.js` used to carry a second copy of
+ * the same 0.3 m with a comment pointing here, and four different ground layers
+ * in this file used four different lifts for what is the same question --
+ * "how far off this surface does a flat mark need to be to survive depth
+ * precision at a few hundred metres with a 0.5 m near plane". A district plate
+ * lies 3 cm over its plinth, which is not a margin at that range.
  */
-const GROUND_LIFT = 0.3;
+export const GROUND_LIFT = 0.3;
+
+/**
+ * What sits on what, in one table, and the one constant above.
+ *
+ * Four different surfaces in this file each needed "a little above" and each
+ * had invented its own number, so "the ground" meant four things and a reader
+ * had to re-derive which one a given mark was on. The surfaces are genuinely
+ * different -- a plate is 3 cm over its plinth, the plaza is the landmark's own
+ * 0.09 units up, a plinth shadow has to be cast onto the level BELOW -- so the
+ * table keeps them distinct. What it removes is the re-derivation, and the
+ * literal `0.09` that `createCityHall` writes and `_addCivicGrounds` used to
+ * re-state as `0.09 * scale`.
+ *
+ * `lift` is a function of what the mark is standing on, so one call site can
+ * read its own height without a second number next to it.
+ */
+export const LIFT = {
+  /** The 3 cm a district plate lies above its region plinth (`_addDistricts`). */
+  plate: 0.03,
+  /** Survey furniture and any other flat decal laid on that plate. */
+  decal: GROUND_LIFT,
+  /** A survey mast, grade mast and kerb: a real object standing on the plate. */
+  standing: GROUND_LIFT,
+  /** A plinth's contact shadow falls on the plinth of the level *below* it. */
+  shadow: 0.035,
+  /** A fixture bolted to the ground beside a plot, off the plate's own face. */
+  groundProp: GROUND_LIFT,
+};
+
+/**
+ * One instance budget PER PROP CLUSTER, and the ordering that spends it.
+ *
+ * `MAX_HEALTH_PROPS = 2000` was shared by fourteen unrelated clusters and spent
+ * in candidate order -- district order, then the order the buildings happened to
+ * arrive in -- so which 2000 survived was arbitrary. A repository with two
+ * thousand zombies could use up the whole city's health-prop allowance before
+ * the first defect lamp was drawn, and nothing on screen said so: the question
+ * "there are two thousand hazard barriers and not one warning lamp -- what did
+ * the cap cut?" had no answer anywhere.
+ *
+ * So every cluster gets its own budget, ranked by its OWN signal, and the
+ * ranking is data rather than a comment: `by` is the number the mark already
+ * means. Hotspots by commit heat, defect lamps by fix ratio, debt tags by
+ * marker count, revert marks by revert ratio. A cluster that is not truncated
+ * records nothing, and `city.propCaps` carries one row per cluster that was --
+ * `kept`, `dropped`, and the `order` string naming the ranking that decided
+ * it, so the disclosure is a fact about this build rather than a claim.
+ *
+ * `budget` is instances, not buildings: a cluster that draws several instances
+ * per building (debt tags, survey-stake ghosts) is budgeted in the unit it
+ * actually spends.
+ */
+export const PROP_BUDGETS = {
+  'hazard-barriers': { budget: 2000, by: 'commit heat (descending)', rank: (p) => p.heat || 0 },
+  'raking-shores': { budget: 600, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  'vacant-boards': { budget: 1200, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'cycle-pennants': { budget: 800, by: 'cycle id (ascending)', rank: (p) => -(p.cycle || 0) },
+  'no-entry-signs': { budget: 1200, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'traffic-cones': { budget: 1500, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'owner-notices': { budget: 800, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  potholes: { budget: 2500, by: 'marker count (descending)', rank: (p) => p.debt || 0 },
+  'code-notices': { budget: 800, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'defect-lamps': { budget: 1200, by: 'fix ratio, then fix commits (descending)', rank: (p) => (p.fixRatio || 0) * 1000 + (p.fixCommits || 0) },
+  'hub-collars': { budget: 1500, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  'debt-tags': { budget: 3000, by: 'marker count (descending), then drawn height', rank: (p) => (p.count || 0) * 1000 + (p.height || 0) },
+  'debt-haze': { budget: 1500, by: 'marker count (descending)', rank: (p) => p.debt || 0 },
+  'zombie-marks': { budget: 800, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'revert-marks': { budget: 800, by: 'revert ratio (descending)', rank: (p) => p.ratio || 0 },
+  'cross-bracing': { budget: 2000, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  'smoke-plumes': { budget: 1200, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  'survey-stakes': { budget: 2500, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'survey-stakes-ghosts': { budget: 3000, by: 'baseline height (descending)', rank: (p) => p.height || 0 },
+  'sole-tenant-markers': { budget: 2500, by: 'ownership share (descending)', rank: (p) => (p.share || 0) },
+  'knowledge-flags': { budget: 2500, by: 'days since the owner left (descending)', rank: (p) => p.awayDays || 0 },
+  // Continuous clusters with their own documented budget, already ranked by
+  // their own number: roof plant by height, cranes by height, beacons by heat.
+  cohesion: { budget: 2400, by: 'folder perimeter (descending)', rank: (p) => p.perimeter || 0 },
+  'district-zone-rings': { budget: 1200, by: 'folder perimeter (descending)', rank: (p) => p.perimeter || 0 },
+  'roof-props': { budget: 3000, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  cranes: { budget: 1500, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  'heat-beacons': { budget: 3000, by: 'heat (descending)', rank: (p) => p.heat || 0 },
+  // The far tier's props. Same table, same rule, one row per cluster: a far
+  // cluster is a prop cluster and its cap is disclosed like any other (Z-271,
+  // Z-272).
+  'survey-stakes-far': { budget: 6000, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'hazard-barriers-far': { budget: 6000, by: 'commit heat (descending)', rank: (p) => p.heat || 0 },
+  'owner-notices-far': { budget: 4000, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'hub-collars-far': { budget: 6000, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+  'zombie-marks-far': { budget: 4000, by: 'footprint area (descending)', rank: (p) => (p.width || 0) * (p.depth || 0) },
+  'revert-marks-far': { budget: 4000, by: 'drawn height (descending)', rank: (p) => p.height || 0 },
+};
+
+/**
+ * The prop clusters that have a far-tier form, and the one that already did.
+ *
+ * `survey-stake-ghosts` and `note-pins` are the exceptions the old comment
+ * named: a baseline outline and a pin the reader placed themselves are both
+ * drawn at every tier, and both are far tier's reason for existing (Z-291).
+ * They are in this table with `far: true` so the census counts them as covered
+ * rather than as a cluster with nothing to draw -- an exception nobody can
+ * enumerate is not a rule.
+ *
+ * Every other row was detailed-tier only, so a building demoted to the far
+ * tier silently lost ALL of them. That is about twenty-four clusters and it was
+ * invisible: the `Hidden layers` check in the Keys panel reads `city.meshes`,
+ * and the mesh was never removed -- the instances were simply not written --
+ * so the panel said every layer was present while the city had quietly stopped
+ * drawing cranes, cones, barricades, defect lamps, hub collars, survey stakes,
+ * revert marks, road signs, code notices, potholes, smoke, bracing, the debt
+ * haze and tags, and the remaining owner flags.
+ */
+export const FAR_TIER_PROPS = {
+  'survey-stake-ghosts': true,
+  'note-pins': true,
+};
+
+/** Every prop cluster this file can draw, in one list, for the demotion census. */
+export const PROP_CLUSTERS = [
+  'roof-props', 'cranes', 'heat-beacons', 'antennas', 'scaffolding',
+  'cycle-pennants', 'defect-lamps', 'hub-collars', 'revert-marks',
+  'note-pins', 'no-entry-signs', 'traffic-cones', 'owner-notices', 'potholes',
+  'code-notices', 'debt-tags', 'debt-haze', 'cross-bracing', 'smoke-plumes',
+  'survey-stakes', 'survey-stake-ghosts', 'sole-tenant-markers',
+  'knowledge-flags', 'hazard-barriers', 'raking-shores', 'vacant-boards',
+  'zombie-marks', 'district-cohesion-edges', 'district-zone-rings',
+  'grade-masts', 'kerb-hazard', 'kerb-cohesion',
+];
+
+/**
+ * What the far tier cost, counted on the last build.
+ *
+ * A disclosure, not a decoration: the demotion markers on the ground are
+ * instanced from this count, and the HUD reads the same numbers. A city that
+ * drops 60,000 buildings to the far tier and then draws a stake beside every
+ * one of them would be lying about its own detail budget, and the count is what
+ * stops that.
+ */
+function recordDemotion(city, demoted, total) {
+  city.demoted = demoted;
+  city.demotion = {
+    demoted,
+    total,
+    // The twenty-four clusters that have no far-tier form and so simply do not
+    // exist on a demoted building. The two exceptions are named rather than
+    // implied, so a reader can see what DOES survive.
+    missingProps: PROP_CLUSTERS.filter((name) => !FAR_TIER_PROPS[name]),
+    keptProps: Object.keys(FAR_TIER_PROPS),
+  };
+}
+
+/**
+ * Spend one cluster's budget, ranked by that cluster's own signal, and record
+ * what the cap cost.
+ *
+ * Returns the kept candidates and, when anything was dropped, a cap row for
+ * `city.propCaps`. The row is the disclosure Z-271 asks for: `kept`, `dropped`
+ * and the `order` that decided which was which, so "two thousand barriers and
+ * no warning lamp" has an answer. The two halves of the same audit -- this
+ * viewer-side row and `manifest.caps` from the analyzer -- meet in the HUD, and
+ * `main.js` is where that happens.
+ *
+ * `city` is the `CityMesh`, so the record lands on the object the self-test
+ * reads; `costOf` is how many instances a candidate spends, for the clusters
+ * that draw more than one (debt tags, baseline ghosts).
+ */
+export function spendPropBudget(city, cluster, candidates, costOf) {
+  const rule = PROP_BUDGETS[cluster];
+  const cost = costOf || (() => 1);
+  if (!rule || !candidates || !candidates.length) return candidates || [];
+  const total = candidates.reduce((sum, c) => sum + cost(c), 0);
+  if (total <= rule.budget) return candidates;
+  // Highest `rank` first, and the candidate order only as the tie-break, so the
+  // ranking is TOTAL: every drawn instance outranks every dropped one, which is
+  // the implication `check('prop-caps-ranked')` asserts in both directions.
+  const ranked = candidates
+    .map((c, order) => ({ c, order, score: rule.rank(c) }))
+    .sort((a, b) => (b.score - a.score) || (a.order - b.order));
+  const kept = [];
+  let spent = 0;
+  for (const entry of ranked) {
+    const price = cost(entry.c);
+    // A candidate that does not fit is not "partly drawn": the budget is in
+    // instances, and half a tag is not a tag. Anything left is reported.
+    if (spent + price > rule.budget) continue;
+    kept.push(entry.c);
+    spent += price;
+  }
+  if (!city.propCaps) city.propCaps = [];
+  city.propCaps.push({
+    id: `props:${cluster}`,
+    cluster,
+    kept: spent,
+    dropped: total - spent,
+    candidates: total,
+    budget: rule.budget,
+    order: rule.by,
+  });
+  return kept;
+}
+
+/**
+ * The height of the reserved City Hall plaza, in world metres.
+ *
+ * `createCityHall` draws the plaza disc at `y = 0.09` in the hall's own local
+ * units and then scales the group, so the world height is `0.09 * scale` --
+ * which `_addCivicGrounds` used to re-derive from a literal the landmark and
+ * its consumer had to agree on by hand. `manifest.cityHall.plazaY` is where the
+ * analyzer says the same number (Z-275's contract, `analyzer/layout.py::
+ * CityLayout.city_hall`); until it ships, this reads the landmark's own
+ * constant through one named function so there is exactly one `0.09` left in
+ * the viewer, and the two agree by construction rather than by coincidence.
+ */
+const HALL_PLAZA_Y = 0.09;
+export function plazaTopY(hall) {
+  if (!hall) return 0;
+  if (typeof hall.plazaY === 'number') return hall.plazaY;
+  return HALL_PLAZA_Y * (hall.scale || 1);
+}
 
 /**
  * What a surface laid *on* something else wears: the lift above it, and the
@@ -187,7 +419,18 @@ const DECAL = {
   polygonOffsetUnits: -2,
 };
 
-/** One colour per import cycle, stable across rebuilds and far apart in hue. */
+/**
+ * One colour per import cycle, stable across rebuilds and far apart in hue.
+ *
+ * This one is a function of a *number* -- the cycle id -- rather than of a
+ * name, so it is not FNV-1a and must not pretend to be: a cycle has no string
+ * to hash, and hashing `"3"` would put it wherever cycle 37 lands. What it did
+ * share with the three FNV-1a copies was only its shape, which is exactly the
+ * thing a fourth contributor copies. It is now named for what it is -- a
+ * golden-ratio sequence, the standard way to spread consecutive integers around
+ * a hue wheel -- and `facade.js::hash32` is the one function that decides a
+ * colour from a name.
+ */
 export function cycleColour(THREE, cycleId) {
   const hue = ((cycleId || 0) * 0.61803398875) % 1;
   return new THREE.Color().setHSL(hue, 0.75, 0.55);
@@ -216,9 +459,27 @@ export const HEALTH_COLOURS = {
 export const DELTA_COLOURS = { added: 0x3ddc84, grown: 0x4da3ff, shrunk: 0x9aa3ad, unchanged: 0x30343c };
 
 /**
+ * The revert mark's cool-to-hot ramp, and `HEALTH_COLOURS.hotspot` next to it.
+ *
+ * `HEALTH_COLOURS.hotspot` was literally the `heat` ramp's hot end
+ * (0xff4d2e -> 0xff2d55 after a typo-free copy that is one value off), so a
+ * defect and the top of the heat lens were two different reds that both claimed
+ * to be "bad". Naming the pair here means the legend swatch, the mark on the
+ * roof and the `reverts` key chip can only be the same two numbers.
+ */
+export const REVERT_RAMP = { cool: 0x6b7280, hot: HEALTH_COLOURS.defect };
+
+/**
  * The colour ramps the Filter tab's lens key describes. Each lens is a
  * function of one building so the key can count how many resident buildings
  * fall in each band -- the key is the lens, not a second description of it.
+ *
+ * EVERY lens is here. `heat`, `era`, `territory` and `downtown` used to
+ * hand-roll a `lerp` (or a pick of three literals) that the key then described
+ * with a CSS gradient string typed out by hand beside it, so "stable to
+ * hottest" in the key and the ramp the buildings actually carried were two
+ * descriptions that could and did drift. A band here is the single statement:
+ * `lensColour` grades toward `to`, `lensBand` counts it, and the key prints it.
  */
 export const LENS_BANDS = {
   instability: [
@@ -281,6 +542,119 @@ export const LENS_BANDS = {
     { label: '8–14', colour: 0xd9c24a, test: (b) => (b.braceComplexity || 0) >= 8 },
     { label: 'under 8', colour: 0x4a6a5a, test: () => true },
   ],
+
+  // ---- The four that used to be a hand-rolled lerp beside a hand-typed
+  // gradient string in main.js::renderLensKey. Each `from`/`to` is the same
+  // pair the lerp was already reading, so a building's colour is unchanged;
+  // what changes is that the key can now COUNT the ramp instead of asserting it.
+
+  /**
+   * Heat: recent, decay-weighted churn, not lifetime totals (S4). The `value`
+   * is the building's own heat, and the `label` is the key's own sentence.
+   */
+  heat: [
+    {
+      label: 'hottest third — actively churned',
+      from: 0x4b5563,
+      // The health lens's `hotspot` is the same red, read by name rather than
+      // re-typed: the top of this ramp and a hotspot are the same judgement, and
+      // two literals a digit apart is how they stopped being.
+      to: HEALTH_COLOURS.hotspot,
+      grade: (b) => Math.max(0, Math.min(1, b.heat || 0)),
+      test: (b) => (b.heat || 0) >= 0.25,
+    },
+    {
+      label: 'cool to amber — some churn',
+      from: 0x4b5563,
+      to: HEALTH_COLOURS.hotspot,
+      grade: (b) => Math.max(0, Math.min(1, b.heat || 0)),
+      test: (b) => (b.heat || 0) > 0,
+    },
+    {
+      label: 'no recent churn',
+      from: 0x4b5563,
+      to: HEALTH_COLOURS.hotspot,
+      grade: () => 0,
+      test: () => true,
+    },
+  ],
+
+  /**
+   * Era: a tertile of the building's own age relative to the rest of the repo
+   * (S3). Brick (old) -> concrete (mid) -> glass (new), which is what the three
+   * literals were already picking from; the boundaries are the analyzer's own
+   * tertile cuts, so the key can say how much of the city is in each.
+   *
+   * The catch-all carries the MID literal as its swatch, not a new grey: a
+   * building the analyzer could not date is drawn in the middle tone (that is
+   * what `eraColour`'s fallback always did), and a key chip in a colour the
+   * city never paints is the exact drift this table exists to remove. The
+   * label says why, which is the other half of it.
+   */
+  era: [
+    { label: 'newest third', colour: 0xbfe3ef, test: (b) => b.era === 'new' },
+    { label: 'middle third', colour: 0x8f97a3, test: (b) => b.era === 'mid' },
+    { label: 'oldest third', colour: 0x8a5a44, test: (b) => b.era === 'old' },
+    { label: 'no date in this history — drawn as the middle tone', colour: 0x8f97a3, test: () => true },
+  ],
+
+  /**
+   * Territory: one author's share of a file's lines, brightened on the square
+   * root so a 25% share already reads as half-lit. `value` is a function of
+   * the author, because the lens carries one and the band has to follow the
+   * picker's choice rather than a number baked in at build time.
+   */
+  territory: [
+    {
+      label: 'everything they wrote',
+      from: 0x26282d,
+      to: 0xffc24a,
+      grade: (b, value) => Math.sqrt(Math.max(0, Math.min(1, value || 0))),
+      test: (b, value) => (value || 0) >= 0.5,
+    },
+    {
+      label: 'some of it',
+      from: 0x26282d,
+      to: 0xffc24a,
+      grade: (b, value) => Math.sqrt(Math.max(0, Math.min(1, value || 0))),
+      test: (b, value) => (value || 0) > 0,
+    },
+    {
+      label: 'none of it — ghost grey',
+      from: 0x26282d,
+      to: 0xffc24a,
+      grade: (b, value) => Math.sqrt(Math.max(0, Math.min(1, value || 0))),
+      test: () => true,
+    },
+  ],
+
+  /**
+   * Downtown: structural centrality, from the layout's own position in the
+   * import graph. Peripheral (dark) to most central (pale blue).
+   */
+  downtown: [
+    {
+      label: 'peripheral → most central',
+      from: 0x2a2c31,
+      to: 0x8fd6ff,
+      grade: (b) => Math.max(0, Math.min(1, b.centrality || 0)),
+      test: (b) => (b.centrality || 0) >= 0.5,
+    },
+    {
+      label: 'at the edge of the graph',
+      from: 0x2a2c31,
+      to: 0x8fd6ff,
+      grade: (b) => Math.max(0, Math.min(1, b.centrality || 0)),
+      test: (b) => (b.centrality || 0) > 0,
+    },
+    {
+      label: 'imports nothing and nothing imports it',
+      from: 0x2a2c31,
+      to: 0x8fd6ff,
+      grade: () => 0,
+      test: () => true,
+    },
+  ],
 };
 
 /**
@@ -337,12 +711,175 @@ const MAX_DEBT_PINS = 8;
  * the hazard one), so the whole city's kerb is one draw call and about
  * 100,000 triangles at the cap -- worth it for a layer that is the only thing
  * in the city showing a folder's cohesion, and bounded so it cannot become the
- * thing that costs a frame.
+ * thing that costs a frame. The two budgets themselves are the `district-
+ * zone-rings` and `district-cohesion-edges` rows of `PROP_BUDGETS`; what lives
+ * here is the PIECE GEOMETRY, which is the part that has to stay a constant.
  */
-const MAX_KERB_PIECES = 2400;
 const KERB_PIECES_PER_EDGE = 56;
 const KERB_MIN_PITCH = 2.6;
 const KERB_MAX_PITCH = 34;
+
+/**
+ * How many survey pegs the demotion census may put in the field (Z-272).
+ *
+ * Bounded, and one InstancedMesh, so saying the demotion out loud cannot become
+ * the thing that costs a frame. A repository that demotes more than this gets
+ * `demotionCensus.truncated` recorded alongside the field, so the bound is a
+ * disclosed one rather than a silent slice.
+ */
+const MAX_DEMOTION_PEGS = 4000;
+
+/**
+ * How much further out than its district's radius the mid tier reaches (Z-291).
+ *
+ * The mid tier exists because the near set was chosen by a HARD radius cut: one
+ * building inside the radius was a shaped tower with a crown, a roofline and a
+ * setback, and the next one out was a cube. Two tiers put that cliff at an
+ * arbitrary distance. A third puts a second edge at twice the radius, in a band
+ * where the buildings are still recognisably buildings -- which is the whole
+ * claim: a tower in the middle field is neither painted mass nor a box.
+ *
+ * Twice, not a large multiple: the mid massing is a real form and it costs real
+ * triangles, and a radius the city rarely fits inside is a mid tier that is
+ * really a near tier with extra steps. On a 378 m city with a 240 m district
+ * radius, twice that is 480 m -- past the far side of the city from one corner,
+ * short of it from the other, so the far box is a thing you see rather than a
+ * thing that never happens.
+ */
+const MID_TIER_FACTOR = 2;
+
+/** A building's district index, defensively: an unplaced building is district 0. */
+function buildingDistrict(manifest, building) {
+  return Number.isInteger(building.district) ? building.district : 0;
+}
+
+/**
+ * Each district's centre, in world metres -- the number the layout already had
+ * and the LOD budget had to re-guess.
+ *
+ * `districts[].cx/cy` is what `analyzer/emit.py` writes when it lays a folder
+ * out; when a manifest is older and does not carry it, the rect's own midpoint
+ * is the same number, so this never has to fall back to a guess about the
+ * layout as a whole.
+ */
+function districtCentroids(manifest) {
+  const out = [];
+  for (const district of manifest.districts || []) {
+    const [x, z, w, h] = district.rect;
+    out.push({
+      index: out.length,
+      key: district.key,
+      x: Number.isFinite(district.cx) ? district.cx : x + w / 2,
+      z: Number.isFinite(district.cy) ? district.cy : z + h / 2,
+      // The longest side of the rect, which is what "a size" means for a
+      // district: the distance you have to see across it to read it.
+      span: Math.max(w, h),
+      diagonal: Math.hypot(w, h),
+      // The layout's own count of what stands here -- the same number the
+      // district's plate area is, so the LOD budget is shared out against the
+      // data that already exists rather than a second count of the records.
+      buildings: Math.max(0, district.buildings || 0),
+    });
+  }
+  return out;
+}
+
+/**
+ * The per-district LOD radii and the shared-out detail budget (Z-290).
+ *
+ * A district's radius is derived from ITS OWN size -- a quarter of the way to
+ * see the whole of it -- clamped so a three-file folder does not get a 6 m
+ * radius that would detail it from across the city, and a giant one does not get
+ * 1800 m and take the whole frame's triangle budget on its own. The budget is
+ * then shared out in proportion to how many buildings each district holds, so
+ * every district is detailed at its own edge instead of the dense quarter of the
+ * city consuming the whole allowance and leaving a sparse one all boxes.
+ *
+ * Returns the three things the caller and the self-test read: `radius` (the
+ * largest district radius, which is what `refreshResident` compares travel
+ * against), `perDistrict` (index -> radius) and `budget` (the total).
+ */
+function districtLodRadii(manifest, centroids, [bx, bz, bw, bh]) {
+  const whole = Math.max(bw, bh) || 1;
+  // The floor and ceiling the old global formula used, kept as the bounds of
+  // the per-district one so nothing gets a radius the old code would have
+  // refused outright -- and so a repository that happened to satisfy the old
+  // formula district by district gets the same city, rather than a different
+  // one dressed up as a fix.
+  const floor = 240;
+  const ceiling = Math.min(1800, whole);
+  const radii = {};
+  const budgets = {};
+  let radius = 0;
+  let budget = 0;
+  let total = 0;
+  for (const district of centroids) total += Math.max(0, district.buildings || 0);
+  for (const district of centroids) {
+    const own = Math.min(ceiling, Math.max(floor, district.diagonal * LOD_SPAN_FRACTION));
+    radii[district.index] = own;
+    if (own > radius) radius = own;
+    // The count budget, shared out in proportion to how many buildings the
+    // district holds -- `districts[].buildings`, the layout's own count, not a
+    // second pass over the records. A district with no buildings gets nothing,
+    // which is the point: the budget is for buildings.
+    const share = total ? Math.round(((district.buildings || 0) / total) * MAX_DETAILED) : 0;
+    // Every district gets at least its own worth, so a folder with a handful of
+    // files is not rationed to zero by the arithmetic on a large repository.
+    budgets[district.index] = Math.max(share, Math.min(district.buildings || 0, LOD_MIN_DISTRICT_BUDGET));
+    budget += budgets[district.index];
+  }
+  if (!centroids.length) {
+    radius = Math.min(1800, Math.max(floor, whole * LOD_SPAN_FRACTION));
+    budget = MAX_DETAILED;
+  }
+  return { radius, radii, budgets, budget };
+}
+
+/** How far into a district the detail reaches, as a fraction of its diagonal. */
+const LOD_SPAN_FRACTION = 0.4;
+/** The floor on one district's share, so a small folder is never rationed away. */
+const LOD_MIN_DISTRICT_BUDGET = 64;
+
+/**
+ * How many chips the ground lens key is built with (Z-289).
+ *
+ * Four is the widest band list any lens has (`complexity` and `era` both), so
+ * one mesh serves every lens and a lens change is a recolour rather than a
+ * rebuild. A lens with fewer bands leaves the unused chips at the seeded
+ * near-black, and `lensKeyItems` returns only the live ones -- so the key
+ * cannot show a band the active lens does not have.
+ */
+const MAX_LENS_KEY_BANDS = 4;
+
+/**
+ * The lengths the ground scale bar may be drawn at (Z-289), in world metres.
+ *
+ * Six of these divide into six whole graduations, and each is a number a reader
+ * would choose: 60 m, 120 m, 180 m. The list is the whole point -- a bar whose
+ * length is a function of the city's size but not of a number a person would
+ * say is a ruler with no units on it.
+ */
+const SCALE_BAR_LENGTHS = [30, 60, 90, 120, 180, 240, 300, 360, 480, 600, 720, 960];
+
+/**
+ * The nesting level of the ground at a point: the innermost region containing
+ * it, not the first.
+ *
+ * Regions nest, so a point inside three of them stands on the highest plinth.
+ * Four different pieces of ground furniture had four copies of "search the
+ * regions, keep the deepest" and one of them (the streets) forgot the second
+ * clause; this is the one function, and it is what `plinthTop` needs in order
+ * for anything drawn on the ground to be on the ground.
+ */
+export function levelAtPoint(manifest, regions, x, z) {
+  let deepest = 0;
+  for (const region of regions || []) {
+    if ((region.level || 0) <= deepest) continue;
+    const [rx, rz, rw, rh] = region.rect;
+    if (x >= rx && x <= rx + rw && z >= rz && z <= rz + rh) deepest = region.level || 0;
+  }
+  return deepest;
+}
 
 /**
  * Whether one legend id means anything in this repository.
@@ -373,11 +910,18 @@ const PROP_EMISSIVE = {
   'note-pins': 0.3,
 };
 
-/** The first band a building falls in, for a banded lens. */
-export function lensBand(lens, building) {
+/**
+ * The first band a building falls in, for a banded lens.
+ *
+ * `value` is the one number a graded lens needs from outside the building --
+ * the territory lens's author share -- and a band that does not need it ignores
+ * it. A band is a test, so a lens whose bands are exhaustive counts every
+ * resident building exactly once, which is what `deeper-lenses-keyed` asserts.
+ */
+export function lensBand(lens, building, value) {
   const bands = LENS_BANDS[lens];
   if (!bands) return null;
-  return bands.find((band) => band.test(building)) || bands[bands.length - 1];
+  return bands.find((band) => band.test(building, value)) || bands[bands.length - 1];
 }
 
 // Everything that stands on or around a building rather than being one: the
@@ -654,25 +1198,19 @@ const LANGUAGE_COLOURS = {
 };
 const SPARE_COLOURS = [0x56b4e9, 0xe69f00, 0x009e73, 0xf0e442, 0xcc79a7, 0xd55e00, 0x0072b2, 0x9ad0ec, 0xc9a0dc, 0x8dd3c7, 0xfb8072, 0xbebada];
 
-/** A stable, well-separated colour for any category name (a language, an author). */
+/**
+ * A stable, well-separated colour for any category name (a language, an author).
+ *
+ * The two call sites -- a language's category colour and an author's spare-
+ * palette pick -- used to carry their own copies of the FNV-1a loop, and an
+ * author tint in `tintFor` used a third copy to get a hue. They are the same
+ * hash of the same string, so they are now one function (`facade.js::hash32`)
+ * and cannot disagree; the values are byte-identical to what they were.
+ */
 export function categoryColour(text, table = LANGUAGE_COLOURS) {
   if (!text) return 0x777777;
   if (table && table[text] !== undefined) return table[text];
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return SPARE_COLOURS[(hash >>> 0) % SPARE_COLOURS.length];
-}
-
-function hueFor(text) {
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return ((hash >>> 0) % 360) / 360;
+  return SPARE_COLOURS[hash32(text) % SPARE_COLOURS.length];
 }
 
 /**
@@ -684,7 +1222,7 @@ function hueFor(text) {
 function tintFor(THREE, baseHex, author, strength) {
   const base = new THREE.Color(baseHex);
   if (!author) return base;
-  const authorColor = new THREE.Color().setHSL(hueFor(author), 0.42, 0.55);
+  const authorColor = new THREE.Color().setHSL(stableHue(author), 0.42, 0.55);
   return base.clone().lerp(authorColor, strength);
 }
 
@@ -702,38 +1240,97 @@ export function lensColour(THREE, source, lens, building, archetype, territoryAu
     const author = authorTint ? source.s(building.author) : '';
     return out.set(author ? categoryColour(author, null) : 0x777777);
   }
-  if (lens === 'era') {
-    // Brick (old) -> concrete (mid) -> glass (new), a tertile of the
-    // building's own age relative to the rest of the repo (S3).
-    const ERA_COLOURS = { old: 0x8a5a44, mid: 0x8f97a3, new: 0xbfe3ef };
-    return out.set(ERA_COLOURS[building.era] || ERA_COLOURS.mid);
-  }
-  if (lens === 'heat') {
-    // Cool grey (stable) through amber to red (hottest): recent,
-    // decay-weighted churn, not lifetime totals (S4).
-    const value = Math.max(0, Math.min(1, building.heat || 0));
-    return out.set(0x4b5563).lerp(new THREE.Color(0xff4d2e), value);
-  }
-  if (lens === 'health') return out.set(HEALTH_COLOURS[healthSignal(building, manifest.flags || {})]);
   if (lens === 'mainsequence') return out.set(mainSequenceBand(manifest.districts && manifest.districts[building.district]).colour);
-  if (LENS_BANDS[lens]) return out.set(lensBand(lens, building).colour);
+  // Every remaining lens is a table row. `heat`, `era`, `territory` and
+  // `downtown` were four hand-rolled lerps that the key described with three
+  // hand-typed CSS gradients; they are bands now, and the lerp below is the one
+  // place a graded ramp is evaluated -- so the swatch the key prints is the ramp
+  // the building carries, read from the same object.
   if (lens === 'territory') {
-    // One author's territory: brightness is their share of the file's
-    // lines, so where they wrote everything glows and where they wrote
-    // nothing is ghost grey.
+    // One author's territory: brightness is their share of the file's lines, so
+    // where they wrote everything glows and where they wrote nothing is ghost
+    // grey. The share is the one number the band cannot derive for itself,
+    // because which author the lens is about is the reader's pick.
     const share = (building.authorShares || []).find(([name]) => source.s(name) === territoryAuthor);
-    const value = share ? share[1] : 0;
-    return out.set(0x26282d).lerp(new THREE.Color(0xffc24a), Math.sqrt(value));
+    return gradeBand(THREE, out, lensBand('territory', building, share ? share[1] : 0), building, share ? share[1] : 0);
   }
-  if (lens === 'downtown') {
-    const centrality = Math.max(0, Math.min(1, building.centrality || 0));
-    return out.set(0x2a2c31).lerp(new THREE.Color(0x8fd6ff), centrality);
-  }
+  if (lens === 'era') return out.set(eraColour(building.era));
+  if (LENS_BANDS[lens]) return gradeBand(THREE, out, lensBand(lens, building, 0), building, 0);
+  if (lens === 'health') return out.set(HEALTH_COLOURS[healthSignal(building, manifest.flags || {})]);
   const author = authorTint ? source.s(building.author) : '';
   out.copy(tintFor(THREE, ARCHETYPE_COLORS[archetype] || 0x777777, author, author ? 0.45 : 0));
   const downtownEligible = Boolean(manifest.flags && manifest.flags.downtown);
   if (downtownEligible && building.downtown) out.lerp(new THREE.Color(0x8fd6ff), 0.4);
   return out;
+}
+
+/**
+ * The colour a band grades to: one `lerp` for every ramp in `LENS_BANDS`.
+ *
+ * A flat band is its own colour; a graded one is `from` toward `to` by the
+ * band's own `grade`, which is the number its label describes. There is no
+ * fourth copy of this expression: `lensColour` and the lens key both land here,
+ * which is the whole reason the four hand-rolled lerps went away.
+ */
+function gradeBand(THREE, out, band, building, value) {
+  if (!band) return out.set(0x777777);
+  if (band.colour !== undefined) return out.set(band.colour);
+  return out.set(band.from).lerp(new THREE.Color(band.to), band.grade ? band.grade(building, value) : 0);
+}
+
+/** `#rrggbb` for one band colour -- the lens key's chip, and nothing else. */
+function bandHex(colour) {
+  return `#${(colour === undefined ? 0x777777 : colour).toString(16).padStart(6, '0')}`;
+}
+
+/**
+ * The swatch one band prints as.
+ *
+ * A flat band is its colour; a ramp is a CSS gradient built FROM the band, so
+ * the key's "stable to hottest" chip is the two colours the buildings are
+ * actually graded between. This is what `main.js::renderLensKey` calls instead
+ * of typing `linear-gradient(90deg,#4b5563,#ff4d2e)` beside the lerp it
+ * describes -- the gradient is now derived from `LENS_BANDS`, so it cannot
+ * drift from the ramp.
+ */
+export function lensBandSwatch(band) {
+  if (!band) return bandHex(0x777777);
+  if (band.colour !== undefined) return bandHex(band.colour);
+  return `linear-gradient(90deg,${bandHex(band.from)},${bandHex(band.to)})`;
+}
+
+/**
+ * The one author's share of one file's lines, as `lensColour` reads it.
+ *
+ * The territory lens is the only lens whose band cannot derive its own number:
+ * which author the lens is about is the reader's pick, made in a dropdown, not
+ * anything on the record. So the share is resolved here, once, and both the
+ * colour and the key's count read it from this function.
+ */
+export function territoryShare(source, building, territoryAuthor) {
+  if (!territoryAuthor) return 0;
+  const share = (building.authorShares || []).find(([name]) => source.s(name) === territoryAuthor);
+  return share ? share[1] : 0;
+}
+
+/**
+ * The band a building falls in for any lens, with the outside numbers supplied.
+ *
+ * `main.js::renderLensKey` calls this rather than `lensBand` directly, so the
+ * key and `lensColour` cannot disagree about which band a building is in --
+ * which is the whole claim of `LENS_BANDS` being the one table.
+ */
+export function lensBandFor(lens, source, building, territoryAuthor) {
+  if (lens === 'territory') {
+    return lensBand(lens, building, territoryShare(source, building, territoryAuthor));
+  }
+  return lensBand(lens, building, 0);
+}
+
+/** The three era literals, named once so `LENS_BANDS.era` can list them. */
+const ERA_COLOURS = { old: 0x8a5a44, mid: 0x8f97a3, new: 0xbfe3ef };
+function eraColour(era) {
+  return ERA_COLOURS[era] || ERA_COLOURS.mid;
 }
 
 export class CityMesh {
@@ -745,6 +1342,15 @@ export class CityMesh {
     this.records = new Map(); // instanced mesh uuid -> building records
     this.meshes = new Map();  // instanced mesh uuid -> the mesh itself
     this.maxHeight = 1;
+    // What each per-cluster cap actually cost on the last build: one row per
+    // TRUNCATED cluster, `{ id, cluster, kept, dropped, candidates, budget,
+    // order }`. Empty on a repository small enough that no cap bit, which is
+    // the honest answer for that repository rather than a missing disclosure.
+    // `main.js` renders it; nothing in here reads it back (Z-271).
+    this.propCaps = [];
+    // The far-tier demotion record (Z-272): how many of this build's buildings
+    // fell to the far tier, and the marker cluster that says so on the ground.
+    this.demoted = 0;
   }
 
   /**
@@ -772,39 +1378,76 @@ export class CityMesh {
     const multicolour = this.multicolour;
     const litCap = options.litCap === undefined ? 1 : options.litCap;
 
-    // Level of detail: one instanced mesh per archetype per tier, so draw calls
-    // scale with archetypes, never with building count. Distant buildings keep
-    // their facade and their glow -- the metaphor must survive at range, and
-    // the shader averages the window grid rather than dropping it -- but fall
-    // back to box massing, which is where the triangles actually go.
+    // Level of detail, budgeted PER DISTRICT against the centroids the layout
+    // already computed (Z-290).
+    //
+    // It used to be two global guesses over a layout that already knows where
+    // every district's centre is: `clamp(span * 0.75, 240, 1800)` and
+    // `MAX_DETAILED = 6000`. Both guess wrong in the same direction. The
+    // radius guesses from the WHOLE bounding square, so a repository whose
+    // districts cluster in one corner gets a radius big enough to detail
+    // everything and never exercises the far tier -- and `main.js`'s existing
+    // "city fits inside one LOD radius" case proves that, which is a degenerate
+    // repository being reported as a feature. The count is flat, so a
+    // thousand-building district in the middle of a lake of impostors spends its
+    // whole share on empty ground.
+    //
+    // A district's own size is the honest radius for it, and the budget is
+    // shared out in proportion to how many buildings each district has, so
+    // every district is detailed at ITS OWN edge. `lodRadius` is reported as the
+    // largest of them: `main.js::refreshResident` compares the camera's travel
+    // against it, and the old contract was "the radius" -- this keeps that
+    // meaning while saying which districts it came from.
+    const centroids = districtCentroids(manifest);
+    const budgeted = districtLodRadii(manifest, centroids, [bx, bz, bw, bh]);
+    // A single viewer-wide radius still wins when one is given, because a
+    // self-test and a saved view both set it on purpose; the per-district
+    // budgets stay in place, since an override of the RADIUS was never an
+    // override of the count.
     const lodNear = options.lodNear !== undefined
-      ? options.lodNear
-      : Math.min(1800, Math.max(240, Math.max(bw, bh) * 0.75));
-    // Remembered so the caller can tell when the camera has travelled far
-    // enough that the near/far split is stale: detail is a function of where
-    // the camera is, and nothing else recomputes it when the whole city is
-    // resident (see `refreshResident` in main.js).
-    this.lodRadius = lodNear;
+      ? { radius: options.lodNear, radii: budgeted.radii, budgets: budgeted.budgets, budget: budgeted.budget }
+      : budgeted;
+    this.lodRadius = lodNear.radius;
+    this.lodRadii = lodNear.radii;
+    this.lodBudget = lodNear.budget;
+    const detailBudget = options.lodNear !== undefined ? MAX_DETAILED : lodNear.budget;
     const cameraXZ = options.cameraXZ || null;
+    const { radii, budgets } = lodNear;
+    // An explicit radius override replaces every district's radius with that
+    // one number -- that is what "one radius" means, and it is what a self-test
+    // and a saved view mean when they set it.
+    if (options.lodNear !== undefined) {
+      for (const key of Object.keys(radii)) radii[key] = options.lodNear;
+    }
 
     // Detail is budgeted twice: by radius, and then by count. The radius alone
     // is not enough -- a dense repository can put ten thousand buildings inside
-    // it -- so the nearest MAX_DETAILED win the detailed massing and the rest
-    // are demoted to boxes. Nothing disappears; only its triangle count does.
+    // it -- so the nearest share of the budget wins the detailed massing and the
+    // rest fall to the mid tier or the far one. Nothing disappears; only its
+    // triangle count does.
     const ranked = [];
     for (const building of buildings) {
       const dx = (building.x || 0) - (cameraXZ ? cameraXZ.x : 0);
       const dz = (building.y || 0) - (cameraXZ ? cameraXZ.z : 0);
       ranked.push({ building, distance: cameraXZ ? Math.hypot(dx, dz) : 0 });
     }
-    if (cameraXZ && ranked.length > MAX_DETAILED) ranked.sort((a, b) => a.distance - b.distance);
+    if (cameraXZ && ranked.length > detailBudget) ranked.sort((a, b) => a.distance - b.distance);
 
     const byArchetype = new Map();
     ranked.forEach((entry, rank) => {
       const key = entry.building.archetype || 'warehouse';
-      if (!byArchetype.has(key)) byArchetype.set(key, { near: [], far: [] });
-      const detailed = rank < MAX_DETAILED && (!cameraXZ || entry.distance <= lodNear);
-      byArchetype.get(key)[detailed ? 'near' : 'far'].push(entry.building);
+      if (!byArchetype.has(key)) byArchetype.set(key, { near: [], mid: [], far: [] });
+      const index = buildingDistrict(manifest, entry.building);
+      // The three tests, in order, and each one has to be stated: this district's
+      // OWN radius and this district's OWN share of the count budget (Z-290),
+      // then the mid tier's wider reach (Z-291). A building inside both budget
+      // and radius is near; a building past the radius but inside twice it is
+      // MID; past that it is the far box. Before the mid tier, that second
+      // boundary was the cliff -- one building a shaped tower, the next a cube,
+      // with nothing between.
+      if (rank < budgets[index] && entry.distance <= radii[index]) byArchetype.get(key).near.push(entry.building);
+      else if (entry.distance <= radii[index] * MID_TIER_FACTOR) byArchetype.get(key).mid.push(entry.building);
+      else byArchetype.get(key).far.push(entry.building);
     });
 
     const far = farGeometry(THREE);
@@ -839,6 +1482,16 @@ export class CityMesh {
     const hazeCandidates = [];
     const zombieCandidates = [];
     const revertCandidates = [];
+    // The far tier's own props, and the demotion census that counts them
+    // (Z-272). Six lists, six instanced clusters, one draw call each: the
+    // far-tier prop count is a function of the FEATURE SET and not of how many
+    // buildings fell over the horizon.
+    const farStakeCandidates = [];
+    const farBarrierCandidates = [];
+    const farNoticeCandidates = [];
+    const farCollarCandidates = [];
+    const farZombieCandidates = [];
+    const farRevertCandidates = [];
     const notes = options.notes || null;
     const defectEligible = option('defects', flag('defects'));
     const hubEligible = option('hubs', flag('hubs'));
@@ -866,12 +1519,22 @@ export class CityMesh {
     const zombieEligible = option('zombie', legendEnabled(manifest, 'zombie'));
     const revertEligible = option('reverts', legendEnabled(manifest, 'reverts'));
     const glass = new THREE.Color(0x8fd6ff);
+    // Z-272: what the far tier is about to cost, counted as it is decided
+    // rather than inferred afterwards. `demoted` is how many buildings take the
+    // plain box; every one of them loses all but two of the thirty-plus prop
+    // clusters, and that is the number the disclosure is made of.
+    let demotedCount = 0;
 
     for (const [archetype, tiers] of byArchetype) {
-      for (const tier of ['near', 'far']) {
+      // Three tiers, three instanced meshes, one per archetype per tier. The
+      // draw-call count is still a function of the feature set and not of the
+      // building count -- a mid tier is three more meshes for a city that has
+      // buildings in the mid band and none at all for a city that does not.
+      for (const tier of ['near', 'mid', 'far']) {
       const members = tiers[tier];
       if (!members.length) continue;
       const detailed = tier === 'near';
+      if (tier === 'far') demotedCount += members.length;
       const material = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         roughness: archetype === 'park' ? 0.95 : archetype === 'monument' ? 0.32 : archetype === 'town_hall' ? 0.68 : 0.72,
@@ -887,11 +1550,19 @@ export class CityMesh {
       });
       patchFacade(material, { hasWindows: WINDOWED.has(archetype), detail: detailed });
 
+      // The mid tier's massing (Z-291): a real form -- a shaft, a setback and
+      // a crown, which is what makes a tower read as a TOWER -- built with a
+      // count per part small enough to stay cheap at a distance where a detailed
+      // form is a dozen pixels wide. `mid:true` asks `shapes.js` for the
+      // low-count part rather than the detailed one, so it is a LOD question
+      // answered where the geometry is defined.
       const geometry = detailed
         ? nearGeometry(THREE, archetype, MASSING_CACHE).clone()
-        : far.clone();
+        : tier === 'mid'
+          ? midGeometry(THREE, archetype, MASSING_CACHE).clone()
+          : far.clone();
       const mesh = new THREE.InstancedMesh(geometry, material, members.length);
-      mesh.name = `buildings-${archetype}${detailed ? '' : '-far'}`;
+      mesh.name = `buildings-${archetype}${detailed ? '' : tier === 'mid' ? '-mid' : '-far'}`;
       mesh.castShadow = detailed && archetype !== 'park';
       mesh.receiveShadow = detailed;
       // The displaced crowns and setbacks have to reach the shadow map too.
@@ -907,7 +1578,15 @@ export class CityMesh {
       const lit = new Float32Array(members.length);
 
       members.forEach((building, index) => {
-        // Ground props stand on the district's plinth, not inside it.
+        // The building stands on its district's plinth, and so does every prop
+        // on it. `base` is the ground this building's own surface begins at: the
+        // plinth of the region its district plate is laid on, which is up to
+        // PLINTH_STEP * PLINTH_LEVELS = 0.42 m above the world datum. It used to
+        // be computed and then thrown away -- the matrix said `y = 0` -- so in
+        // every nested folder the first 0.42 m of every building was inside its
+        // own plate, and the plinth shadow drew a step the buildings did not
+        // stand on. `height` stays the drawn height above `base`, so every
+        // rooftop prop below adds `base` back rather than re-deriving it.
         const districtRecord = manifest.districts && manifest.districts[building.district];
         const base = plinthTop(districtRecord ? districtRecord.level : 0);
         const x = (building.x || 0) + (building.width || 4) / 2;
@@ -928,7 +1607,7 @@ export class CityMesh {
         const depth = (building.depth || 4) * landmark;
         const height = (building.height || 3) * landmark;
         matrix.makeScale(width, height, depth);
-        matrix.setPosition(x, 0, z);
+        matrix.setPosition(x, base, z);
         mesh.setMatrixAt(index, matrix);
 
         const author = authorTint ? this.source.s(building.author) : '';
@@ -966,19 +1645,19 @@ export class CityMesh {
         // roofline or be buried inside it -- and at that range it is a pixel.
         const deck = ROOF_DECK[archetype];
         if (detailed && deck !== undefined && height > 9) {
-          roofCandidates.push({ x, z, width, depth, height, deck, seed });
+          roofCandidates.push({ x, z, width, depth, height, deck, seed, base });
         }
 
         // Cranes mark the top decile of churn -- "this file is under active
         // construction" -- and only when the repo has enough commit history
         // for churn to mean anything (the same rule the legend already states).
         if (detailed && churnEligible && building.topChurn) {
-          craneCandidates.push({ x, z, width, depth, height, seed });
+          craneCandidates.push({ x, z, width, depth, height, seed, base });
         } else if (detailed && churnEligible && building.heat > 0) {
           // Below the crane's top-decile cutoff: a graded rooftop beacon
           // instead, so "somewhat active" is still visible and distinct from
           // "quiet". Bucketed by tier rather than a continuous shader.
-          beaconCandidates.push({ x, z, width, depth, height, heat: building.heat });
+          beaconCandidates.push({ x, z, width, depth, height, heat: building.heat, base });
         }
 
         // Scaffolding wraps the building's own exact footprint and height, so
@@ -989,28 +1668,28 @@ export class CityMesh {
         }
 
         if (detailed && downtownEligible && building.downtown) {
-          antennaCandidates.push({ x, z, width, depth, height });
+          antennaCandidates.push({ x, z, width, depth, height, base });
         }
 
         // The owner has moved out: a red flag replaces the sole-tenant one, so
         // one corner never carries two flags that say nearly the same thing.
         if (detailed && knowledgeEligible && building.knowledgeRisk) {
-          knowledgeCandidates.push({ x, z, width, depth, base });
+          knowledgeCandidates.push({ x, z, width, depth, base, awayDays: building.ownerAwayDays || 0 });
         } else if (detailed && authorTint && building.soleTenant) {
-          soleTenantCandidates.push({ x, z, width, depth, base });
+          soleTenantCandidates.push({ x, z, width, depth, base, share: building.ownership || 0 });
         }
 
         if (detailed && hotspotEligible && building.isHotspot) {
-          barrierCandidates.push({ x, z, width, depth, height, base });
+          barrierCandidates.push({ x, z, width, depth, height, base, heat: building.heat || 0 });
         }
         if (detailed && oversizedEligible && building.oversized) {
-          shoreCandidates.push({ x, z, width, depth, height });
+          shoreCandidates.push({ x, z, width, depth, height, base });
         }
         if (detailed && vacant) {
           vacantCandidates.push({ x, z, width, depth, height, base });
         }
         if (detailed && cycleEligible && building.cycle) {
-          pennantCandidates.push({ x, z, width, depth, height, cycle: building.cycle });
+          pennantCandidates.push({ x, z, width, depth, height, cycle: building.cycle, base });
         }
         if (detailed && violationEligible && building.violations) {
           signCandidates.push({ x, z, width, depth, base });
@@ -1019,7 +1698,7 @@ export class CityMesh {
           coneCandidates.push({ x, z, width, depth, base });
         }
         if (detailed && complexityEligible && building.braced) {
-          braceCandidates.push({ x, z, width, depth, height });
+          braceCandidates.push({ x, z, width, depth, height, base });
         }
         if (detailed && deltaEligible && building.delta) {
           stakeCandidates.push({ x, z, width, depth, base, delta: building.delta });
@@ -1035,6 +1714,29 @@ export class CityMesh {
         if (detailed && codeownersEligible && building.ownerDrift) {
           noticeCandidates.push({ x, z, width, depth, base });
         }
+        // ---- The far tier's own props (Z-272). Each of these is a cluster the
+        // detailed tier draws in full and the far tier had NO form for at all,
+        // so a demoted building lost the signal entirely. They are pushed
+        // unconditionally and filtered by tier below, so which clusters have a
+        // far form is one `if` and not a judgement repeated per signal.
+        if (!detailed && deltaEligible && building.delta) {
+          farStakeCandidates.push({ x, z, width, depth, base });
+        }
+        if (!detailed && hotspotEligible && building.isHotspot) {
+          farBarrierCandidates.push({ x, z, width, depth, height, base });
+        }
+        if (!detailed && codeownersEligible && building.ownerDrift) {
+          farNoticeCandidates.push({ x, z, width, depth, base });
+        }
+        if (!detailed && hubEligible && building.isHub && height > 6) {
+          farCollarCandidates.push({ x, z, width, depth, height, base });
+        }
+        if (!detailed && zombieEligible && building.zombie) {
+          farZombieCandidates.push({ x, z, width, depth, height, base });
+        }
+        if (!detailed && revertEligible && building.revertRatio > 0.2) {
+          farRevertCandidates.push({ x, z, width, depth, height, base });
+        }
         if (detailed && bugproneEligible && building.bugprone) {
           smokeCandidates.push({ x, z, width, depth, height, base });
         }
@@ -1045,10 +1747,14 @@ export class CityMesh {
           codeCandidates.push({ x, z, width, depth, base });
         }
         if (detailed && defectEligible && building.isDefect) {
-          lampCandidates.push({ x, z, width, depth, height });
+          lampCandidates.push({
+            x, z, width, depth, height, base,
+            fixRatio: building.fixRatio || 0,
+            fixCommits: building.fixCommits || 0,
+          });
         }
         if (detailed && hubEligible && building.isHub && height > 6) {
-          collarCandidates.push({ x, z, width, depth, height });
+          collarCandidates.push({ x, z, width, depth, height, base });
         }
         if (detailed && debtEligible && building.debtMarkers && building.debtMarkers.length) {
           tagCandidates.push({ x, z, width, depth, height, base, count: Math.min(5, building.debtMarkers.length) });
@@ -1066,12 +1772,12 @@ export class CityMesh {
         // The other half of the fire record: this much of its history was
         // taken back.
         if (detailed && revertEligible && building.revertRatio > 0.2) {
-          revertCandidates.push({ x, z, width, depth, height, ratio: building.revertRatio });
+          revertCandidates.push({ x, z, width, depth, height, ratio: building.revertRatio, base });
         }
         // A note is the reader's own, so it is drawn at any tier: a pin you
         // placed should not vanish because you flew away from it.
         if (notes && notes.has(building.id)) {
-          pinCandidates.push({ x, z, width, depth, height });
+          pinCandidates.push({ x, z, width, depth, height, base });
         }
       });
 
@@ -1126,6 +1832,20 @@ export class CityMesh {
     this._addDebtHaze(hazeCandidates);
     this._addZombieMarks(zombieCandidates);
     this._addRevertMarks(revertCandidates);
+    this._addFarProps({
+      'survey-stakes-far': farStakeCandidates,
+      'hazard-barriers-far': farBarrierCandidates,
+      'owner-notices-far': farNoticeCandidates,
+      'hub-collars-far': farCollarCandidates,
+      'zombie-marks-far': farZombieCandidates,
+      'revert-marks-far': farRevertCandidates,
+    });
+    // What the far tier cost, said out loud. `recordDemotion` writes the counts
+    // onto the city object AND puts a grid of survey pegs in the field beyond
+    // the plate, so the demotion is a number and a thing on the ground rather
+    // than twenty-four clusters quietly not being drawn.
+    recordDemotion(this, demotedCount, buildings.length);
+    this._addDemotionCensus(manifest, demotedCount);
     this._addGradeMasts(manifest.districts || []);
     this._addGround(bx, bz, bw, bh, buildings);
     this._addRegions(manifest.regions || []);
@@ -1139,13 +1859,318 @@ export class CityMesh {
     // the History slider the way a crane is.
     this._addHarbour(manifest.harbour, manifest.regions || []);
     this._addCivicGrounds(manifest);
+    this._addStreetNamePlates(manifest);
+    this._addSurveyMarks(manifest);
     return this.group;
+  }
+
+  /**
+   * The far tier's own prop clusters -- the signals a demoted building would
+   * otherwise have lost (Z-272).
+   *
+   * Six instanced meshes, one per signal, each a four-to-six-box form instead
+   * of the detailed tier's forty triangles. A cluster with no candidates is not
+   * built at all, in either direction: no empty `InstancedMesh` for a signal
+   * this repository has none of, and no far cluster for a signal that has
+   * candidates but no far geometry.
+   *
+   * The far tier's material is a plain coloured box -- no vertex colours, no
+   * `instanceColor`, no per-instance attributes -- which is the same path the
+   * far buildings take. That is why each geometry here paints its own steel
+   * rather than asking for a per-building colour: a far-tier signal says WHAT it
+   * is, and the per-building detail is the thing the reader is no longer close
+   * enough to read.
+   */
+  _addFarProps(groups) {
+    const THREE = this.THREE;
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, metalness: 0.06 });
+    const matrix = new THREE.Matrix4();
+    const builders = {
+      // X/Z in [-0.5, 0.5] on the footprint, Y in metres: a kerb-side object
+      // that is the same size beside a kiosk and a tower.
+      'survey-stakes-far': { geometry: surveyStakeFarGeometry, place: (p) => {
+        const size = Math.min(10, Math.max(2.2, Math.min(p.width, p.depth) * 0.5));
+        return matrix.clone().makeScale(size, size * 0.9, size).setPosition(p.x, p.base || 0, p.z);
+      } },
+      'hazard-barriers-far': { geometry: hazardBarrierFarGeometry, place: (p) => {
+        const spread = Math.min(p.width, p.depth) * 0.5;
+        return matrix.clone().makeScale(spread * 2, Math.min(3.4, 1.6 + p.height * 0.05), spread * 2)
+          .setPosition(p.x, p.base || 0, p.z);
+      } },
+      'owner-notices-far': { geometry: ownerNoticeFarGeometry, place: (p) =>
+        matrix.clone().makeTranslation(p.x + p.width / 2 + 1, p.base || 0, p.z + p.depth / 2 + 0.9) },
+      // Y in [0, 1] scaled by the building, so the band sits on the shaft at the
+      // same height the detailed collar uses.
+      'hub-collars-far': { geometry: hubCollarFarGeometry, place: (p) => {
+        const band = Math.min(5, Math.max(1.6, p.height * 0.03));
+        return matrix.clone().makeScale(p.width, band, p.depth)
+          .setPosition(p.x, (p.base || 0) + p.height * 0.66, p.z);
+      } },
+      'zombie-marks-far': { geometry: zombieMarkFarGeometry, place: (p) =>
+        matrix.clone().makeScale(p.width, Math.min(4, 0.6 + p.height * 0.2), p.depth)
+          .setPosition(p.x, p.base || 0, p.z) },
+      'revert-marks-far': { geometry: revertMarkFarGeometry, place: (p) => {
+        const size = Math.min(20, Math.max(4, Math.min(p.width, p.depth) * 0.7));
+        return matrix.clone().makeScale(size, size, size)
+          .setPosition(p.x, (p.base || 0) + p.height, p.z);
+      } },
+    };
+    for (const [name, candidates] of Object.entries(groups)) {
+      const rule = builders[name];
+      // `spendPropBudget` returns the list unchanged for a cluster with no row
+      // in the table, and an empty list builds nothing -- which is the
+      // implication the Keys-panel `hidden` check reads in both directions.
+      const list = spendPropBudget(this, name, candidates || []);
+      if (!rule || !list.length) continue;
+      const mesh = new THREE.InstancedMesh(rule.geometry(THREE), material, list.length);
+      mesh.name = name;
+      mesh.raycast = () => {};
+      list.forEach((plot, index) => mesh.setMatrixAt(index, rule.place(plot)));
+      mesh.instanceMatrix.needsUpdate = true;
+      this.group.add(mesh);
+    }
+  }
+
+  /**
+   * The road names, as plates standing on the road (Z-277).
+   *
+   * `manifest.streetNames` is `[[streetIndex, nameIdx]]` and the name is a
+   * string-table index, so a locked city resolves to nothing and the streets are
+   * simply unplated -- the same degradation the district names have, and
+   * deliberately quieter: inventing "Street 4" would be a name the analyzer
+   * never gave.
+   *
+   * Every plate sits on the road it names, and "on" is the part that was getting
+   * it wrong: `streetLabelItems` in `labels.js` already reads the same array and
+   * puts a DOM label at `plinthTop(deepest) + 1.2`, so a street inside a nested
+   * folder had its name floating a metre above a plate it was not standing on.
+   * The plate's own height comes from the same lookup, so the label and the
+   * thing it names are on the same surface -- which is the invariant this whole
+   * pass is about, and the reason the lookup is written once and shared.
+   *
+   * One InstancedMesh for every named road, oriented along each road's own long
+   * axis, so the whole network costs one draw call whatever its length.
+   */
+  _addStreetNamePlates(manifest) {
+    const pairs = manifest.streetNames || [];
+    if (!pairs.length) return;
+    const THREE = this.THREE;
+    const source = this.source;
+    const regions = manifest.regions || [];
+    const list = [];
+    for (const [index, nameIdx] of pairs) {
+      const street = (manifest.streets || [])[index];
+      if (!street) continue;
+      const text = source && source.s ? source.s(nameIdx) : '';
+      if (!text) continue;
+      const [x, z, w, h] = street;
+      const cx = x + w / 2;
+      const cz = z + h / 2;
+      list.push({ x: cx, z: cz, along: w >= h, span: Math.max(w, h), level: levelAtPoint(manifest, regions, cx, cz) });
+    }
+    if (!list.length) return;
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.15 });
+    const mesh = new THREE.InstancedMesh(streetNamePlateGeometry(THREE), material, list.length);
+    mesh.name = 'street-name-plates';
+    mesh.raycast = () => {};
+    const matrix = new THREE.Matrix4();
+    const quarter = new THREE.Matrix4().makeRotationY(Math.PI / 2);
+    list.forEach((plate, index) => {
+      // The panel is as wide as the carriageway it names, bounded so a highway
+      // does not put a 40 m sign across a 14 m road, and at least a sign wide
+      // so an alley still gets one.
+      const length = Math.max(3.5, Math.min(12, plate.span * 0.72));
+      matrix.makeScale(length, Math.min(5, Math.max(3, plate.span * 0.5)), 1);
+      // A road running along Z has its long axis across the unit geometry's X.
+      if (!plate.along) matrix.premultiply(quarter);
+      matrix.setPosition(plate.x, plinthTop(plate.level) + LIFT.decal, plate.z);
+      mesh.setMatrixAt(index, matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    this.group.add(mesh);
+    // The plates' own anchors, so the DOM labels can sit ON the panel rather
+    // than beside it: the panel's centre is at `y = 0.8` of the scaled height.
+    this.streetPlates = pairs
+      .map(([index, nameIdx]) => {
+        const street = (manifest.streets || [])[index];
+        if (!street) return null;
+        const text = source && source.s ? source.s(nameIdx) : '';
+        if (!text) return null;
+        const [x, z, w, h] = street;
+        const cx = x + w / 2;
+        const cz = z + h / 2;
+        const level = levelAtPoint(manifest, regions, cx, cz);
+        const span = Math.max(w, h);
+        const height = Math.min(5, Math.max(3, span * 0.5));
+        return {
+          text,
+          x: cx,
+          z: cz,
+          y: plinthTop(level) + LIFT.decal + height * 0.8,
+          level,
+          kind: 'street',
+        };
+      })
+      .filter(Boolean);
+  }
+
+  /**
+   * The three marks a reader needs to measure the city and trust the view: a
+   * scale bar, a north mark, and the live lens key (Z-289).
+   *
+   * All three are on the ground plane at the city's edge, in the frame band
+   * rather than on the plate, and all three are instanced, so the most useful
+   * thing in the viewer and the cheapest: three draw calls, bounded counts.
+   *
+   * The lens key is built from `LENS_BANDS` and re-coloured by `recolour` when
+   * the lens changes, so the chips on the ground are the same bands the HUD key
+   * counts and the same ramp `lensColour` grades with. A hand-typed gradient
+   * here would drift from both within a week, and the whole point of a key on
+   * the ground is that it cannot be out of date.
+   */
+  _addSurveyMarks(manifest) {
+    const THREE = this.THREE;
+    const [bx, bz, bw, bh] = manifest.bounds;
+    const span = Math.max(bw, bh) || 1;
+    // The band south of the plate, placed from the GROUND's own margin rather
+    // than from a number of its own: `_addGround` pads the plate by
+    // `max(40, span * 0.18)` on every side, and a mark placed 30 m out is on the
+    // plate for a 40 m pad and hanging in the void for a 12 m one. Half the pad
+    // in, which is on the ground for every pad the ground itself uses.
+    //
+    // The demotion census sits further out in the same strip when it exists, so
+    // this is one pad further in and the two cannot overlap.
+    const pad = Math.max(40, span * 0.18);
+    const y = LIFT.plate;
+    const z = bz + bh + pad * 0.55;
+    const x0 = bx + bw / 2 - span * 0.42;
+
+    // ---- The scale bar. Its length is a ROUND number of metres, chosen from
+    // the city, so the reader can measure with it: a bar of 3/7 of the city is
+    // not a scale bar, it is a decoration.
+    // A round length that also divides into six whole segments, because the
+    // bar's own graduations are six of them -- a bar labelled "100 m" with five
+    // segments and a bit is a bar the reader has to do arithmetic on.
+    const target = span / 5;
+    const nice = SCALE_BAR_LENGTHS.find((n) => n >= target) || SCALE_BAR_LENGTHS[SCALE_BAR_LENGTHS.length - 1];
+    const barLength = Math.min(span * 0.5, nice);
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, metalness: 0.02 });
+    const bar = new THREE.InstancedMesh(scaleBarGeometry(THREE), material, 1);
+    bar.name = 'scale-bar';
+    bar.raycast = () => {};
+    // Six equal segments over `barLength` world metres, so one segment is
+    // `barLength / 6` metres and the whole bar is `barLength` metres: the number
+    // in the label is the number of metres between the two end posts.
+    const segment = barLength / 6;
+    bar.setMatrixAt(0, new THREE.Matrix4().makeScale(barLength, 1, 3.5).setPosition(x0, y, z));
+    bar.instanceMatrix.needsUpdate = true;
+    this.group.add(bar);
+
+    // ---- The north mark. The layout has no north, so the arrow points along
+    // -Z and the label beside it says so; an unexplained compass is worse than
+    // none.
+    const arrow = new THREE.InstancedMesh(northArrowGeometry(THREE), material, 1);
+    arrow.name = 'north-mark';
+    arrow.raycast = () => {};
+    const arrowSize = Math.max(9, Math.min(span * 0.06, 26));
+    arrow.setMatrixAt(0, new THREE.Matrix4().makeScale(arrowSize, 1, arrowSize).setPosition(x0 + barLength + arrowSize, y, z));
+    arrow.instanceMatrix.needsUpdate = true;
+    this.group.add(arrow);
+
+    // ---- The live lens key: one chip per band of the active lens, on the
+    // ground, coloured from `LENS_BANDS` by `recolour`.
+    const bands = MAX_LENS_KEY_BANDS;
+    const chip = Math.max(4, Math.min(span * 0.03, 11));
+    const key = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ toneMapped: false }),
+      bands
+    );
+    key.name = 'lens-key';
+    key.raycast = () => {};
+    for (let i = 0; i < bands; i++) {
+      key.setMatrixAt(i, new THREE.Matrix4().makeScale(chip, 1, chip * 0.6)
+        .setPosition(x0 + (i + 0.5) * chip * 1.5, y + GROUND_LIFT, z + chip * 1.4));
+      // Seeded to the near-black a key chip should be until a lens is chosen:
+      // an unlit chip is a chip that has not been given a ramp yet, and the
+      // legend says so rather than drawing a colour nobody asked for.
+      key.setColorAt(i, new THREE.Color(0x2a2c31));
+    }
+    key.instanceMatrix.needsUpdate = true;
+    key.instanceColor.needsUpdate = true;
+    this.group.add(key);
+
+    this.surveyMarks = {
+      // The two numbers a reader needs: the whole bar in metres, and one
+      // graduation. Both are read off the drawn geometry, not restated.
+      bar: { x: x0, z, metres: barLength, segment, length: barLength },
+      arrow: { x: x0 + barLength + arrowSize, z, size: arrowSize },
+      key: { x: x0, z: z + chip * 1.4, chip, bands },
+    };
+  }
+
+  /**
+   * The demotion census on the ground: one survey peg per demoted building,
+   * in a grid beyond the city's plate (Z-272).
+   *
+   * A peg is the city's own surveying vocabulary, and here it means the only
+   * thing it can honestly mean: this corner is a data point, not a building.
+   * The field is bounded (`MAX_DEMOTION_PEGS`) and instanced, so the cost of
+   * saying this out loud is one draw call and at most a few thousand boxes --
+   * and a repository that demoted nothing gets NO field at all, which is the
+   * right thing to show rather than an empty one.
+   *
+   * It is drawn on the ground band, not on the plate: it describes the city's
+   * detail budget, not any one folder's, and the frame band already belongs to
+   * the things that describe the city.
+   */
+  _addDemotionCensus(manifest, demoted) {
+    // Cleared first, unconditionally: a rebuild that demotes nothing must not
+    // leave the previous build's field of pegs standing, claiming a loss that
+    // is no longer happening.
+    this.demotionCensus = null;
+    if (!demoted) return;
+    const THREE = this.THREE;
+    const pegs = Math.min(MAX_DEMOTION_PEGS, demoted);
+    const [bx, bz, bw, bh] = manifest.bounds;
+    const pad = Math.max(40, Math.max(bw, bh) * 0.18);
+    // On the WEST margin, in the same band of ground `_addGround` lays down and
+    // sized to FIT that band: a census that hung over the edge of the world
+    // would be a census you could not see the end of. The margin is the field
+    // and the count decides the pitch, so the two readings agree -- a margin
+    // packed with pegs is a repository that demoted nearly everything, and a
+    // margin with four pegs in it is a repository that demoted four.
+    const field = pad * 0.85;
+    const columns = Math.max(1, Math.ceil(Math.sqrt(pegs)));
+    const rows = Math.max(1, Math.ceil(pegs / columns));
+    const pitchX = field / columns;
+    const pitchZ = field / rows;
+    const originX = bx - pad + field / 2;
+    const originZ = bz + bh / 2 - field / 2;
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.2 });
+    const mesh = new THREE.InstancedMesh(surveyPegGeometry(THREE), material, pegs);
+    mesh.name = 'demotion-census';
+    mesh.raycast = () => {};
+    const matrix = new THREE.Matrix4();
+    for (let i = 0; i < pegs; i++) {
+      const column = i % columns;
+      const row = Math.floor(i / columns);
+      matrix.makeScale(1, 1, 1);
+      matrix.setPosition(originX + (column + 0.5) * pitchX - field / 2, LIFT.plate, originZ + (row + 0.5) * pitchZ);
+      mesh.setMatrixAt(i, matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    this.group.add(mesh);
+    this.demotionCensus = {
+      pegs,
+      truncated: demoted - pegs,
+      field: { x: originX, z: originZ, w: field, h: field, columns, rows, pitch: pitchX },
+    };
   }
 
   /**
    * Rooftop plant, tanks and masts, for every detailed building tall enough to
    * have a roof worth looking at.
-   *
    * One instanced cluster, so the whole city's roofs are a single draw call, and
    * which pieces of the cluster survive is the same per-instance seed that
    * shaped the crown -- a building's roof and its roofline agree. Aerial is the
@@ -1156,10 +2181,9 @@ export class CityMesh {
     if (!candidates.length) return;
     const THREE = this.THREE;
     // Tallest first: on a crowded roofline the tall roofs are the ones in view.
-    if (candidates.length > MAX_ROOF_PROPS) {
-      candidates.sort((a, b) => b.height - a.height);
-      candidates.length = MAX_ROOF_PROPS;
-    }
+    // The budget and that ordering are one table row now (Z-271), so a cap here
+    // is recorded like every other rather than being a silent slice.
+    const list = spendPropBudget(this, 'roof-props', candidates);
 
     const material = new THREE.MeshStandardMaterial({
       color: 0x6a7280,
@@ -1168,7 +2192,7 @@ export class CityMesh {
     });
     patchRoofProps(material);
 
-    const mesh = new THREE.InstancedMesh(roofPropGeometry(THREE), material, candidates.length);
+    const mesh = new THREE.InstancedMesh(roofPropGeometry(THREE), material, list.length);
     mesh.name = 'roof-props';
     mesh.castShadow = true;
     mesh.customDepthMaterial = makeMassingDepthMaterial(THREE);
@@ -1177,8 +2201,8 @@ export class CityMesh {
     mesh.raycast = () => {};
 
     const matrix = new THREE.Matrix4();
-    const seeds = new Float32Array(candidates.length);
-    candidates.forEach((roof, index) => {
+    const seeds = new Float32Array(list.length);
+    list.forEach((roof, index) => {
       // Sized off the smaller footprint dimension so clutter never overhangs,
       // and kept within a storey or two so it reads as equipment rather than as
       // another floor.
@@ -1186,10 +2210,11 @@ export class CityMesh {
       const tall = Math.min(9, Math.max(2.5, spread * 1.15));
       matrix.makeScale(spread, tall, spread);
       // Sunk very slightly into the deck, so no gap opens under a tank when the
-      // instance scale stretches a footprint.
+      // instance scale stretches a footprint. The roof is the building's drawn
+      // height above the plinth it stands on, so the plinth goes back in.
       matrix.setPosition(
         roof.x + (roof.seed - 0.5) * roof.width * 0.16,
-        roof.height * roof.deck - tall * 0.04,
+        (roof.base || 0) + roof.height * roof.deck - tall * 0.04,
         roof.z + (seedOffset(roof.seed) - 0.5) * roof.depth * 0.16
       );
       mesh.setMatrixAt(index, matrix);
@@ -1208,10 +2233,7 @@ export class CityMesh {
   _addCranes(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    if (candidates.length > MAX_CRANES) {
-      candidates.sort((a, b) => b.height - a.height);
-      candidates.length = MAX_CRANES;
-    }
+    const list = spendPropBudget(this, 'cranes', candidates);
 
     const material = new THREE.MeshStandardMaterial({
       color: 0xd9a531,
@@ -1219,7 +2241,7 @@ export class CityMesh {
       metalness: 0.4,
     });
 
-    const mesh = new THREE.InstancedMesh(craneGeometry(THREE), material, candidates.length);
+    const mesh = new THREE.InstancedMesh(craneGeometry(THREE), material, list.length);
     mesh.name = 'cranes';
     mesh.castShadow = true;
     mesh.customDepthMaterial = makeMassingDepthMaterial(THREE);
@@ -1227,14 +2249,14 @@ export class CityMesh {
     mesh.raycast = () => {};
 
     const matrix = new THREE.Matrix4();
-    candidates.forEach((crane, index) => {
+    list.forEach((crane, index) => {
       const spread = Math.min(crane.width, crane.depth) * 0.6;
       const rotation = new THREE.Matrix4().makeRotationY(seedOffset(crane.seed) * Math.PI * 2);
       matrix.makeScale(spread, spread * 2.2, spread);
       matrix.premultiply(rotation);
       matrix.setPosition(
         crane.x + (crane.seed - 0.5) * crane.width * 0.5,
-        crane.height,
+        (crane.base || 0) + crane.height,
         crane.z + (seedOffset(crane.seed) - 0.5) * crane.depth * 0.5
       );
       mesh.setMatrixAt(index, matrix);
@@ -1265,9 +2287,7 @@ export class CityMesh {
     // grey. That is the honest reading of that repository -- every one of its
     // busiest roofs is in the warning band -- and it costs a third of what the
     // per-tier caps did to say the same thing.
-    const budget = candidates.length > MAX_BEACONS
-      ? candidates.slice().sort((a, b) => b.heat - a.heat).slice(0, MAX_BEACONS)
-      : candidates;
+    const budget = spendPropBudget(this, 'heat-beacons', candidates);
     const buckets = TIERS.map(() => []);
     for (const candidate of budget) {
       const tier = TIERS.findIndex((t) => candidate.heat <= t.max);
@@ -1311,12 +2331,12 @@ export class CityMesh {
         const x = beacon.x + beacon.width * 0.18;
         const z = beacon.z + beacon.depth * 0.18;
         matrix.makeScale(spread, spread, spread);
-        matrix.setPosition(x, beacon.height, z);
+        matrix.setPosition(x, (beacon.base || 0) + beacon.height, z);
         mesh.setMatrixAt(index, matrix);
         // The lamp sits at y = 0.915 in the beacon's own unit space.
         const target = tierIndex === 0 ? steady : warning;
         glowColour.set(tier.emissive);
-        target.positions.push(x, beacon.height + 0.915 * spread, z);
+        target.positions.push(x, (beacon.base || 0) + beacon.height + 0.915 * spread, z);
         target.colours.push(glowColour.r, glowColour.g, glowColour.b);
       });
       mesh.instanceMatrix.needsUpdate = true;
@@ -1388,8 +2408,8 @@ export class CityMesh {
     for (const [uuid, members] of this.records) {
       const mesh = this.meshes.get(uuid);
       if (!mesh || !mesh.userData.baseColors) continue;
-      const archetype = mesh.name.replace(/^buildings-/, '').replace(/-far$/, '');
-      const detailed = !mesh.name.endsWith('-far');
+      const archetype = mesh.name.replace(/^buildings-/, '').replace(/-(far|mid)$/, '');
+      const detailed = !/-mid$|-far$/.test(mesh.name);
       const painted = detailed && PAINTED.has(archetype) && Boolean(mesh.geometry.attributes.color);
       if (painted && mesh.material.vertexColors !== multicolour) {
         mesh.material.vertexColors = multicolour;
@@ -1405,6 +2425,7 @@ export class CityMesh {
       });
       mesh.instanceColor.needsUpdate = true;
     }
+    this._recolourLensKey(lens);
     // A filter's ghosting is relative to baseColors; redraw it against the
     // lens that just changed underneath it, rather than losing it.
     if (this._filtered) this.applyFilter(this._filtered.matchingIds);
@@ -1444,6 +2465,64 @@ export class CityMesh {
       if (any) mesh.instanceColor.needsUpdate = true;
     }
     this._filtered = { matchingIds, touched };
+  }
+
+  /**
+   * Repaint the ground lens key for the lens just chosen (Z-289).
+   *
+   * The chips are built once, four of them, and this is where they take their
+   * colours -- from `LENS_BANDS`, the same table `lensColour` grades with and
+   * the same table the HUD key counts. So the ramp printed on the ground is the
+   * ramp the buildings carry, and it changes when the lens changes instead of
+   * being right once and wrong afterwards.
+   *
+   * A flat band paints its own colour. A graded one cannot be a single colour
+   * and this does not pretend otherwise: the chip shows the band's `from` end
+   * and `lensKeyItems` -- which the HUD reads -- carries the gradient, so the
+   * ground chip and the HUD chip describe the same ramp in the two forms each
+   * is good at. Unused chips stay near-black rather than being painted with a
+   * band no lens has.
+   */
+  _recolourLensKey(lens) {
+    const key = this.group.getObjectByName('lens-key');
+    if (!key || !key.instanceColor) return;
+    const THREE = this.THREE;
+    const bands = LENS_BANDS[lens] || [];
+    const colour = new THREE.Color();
+    for (let i = 0; i < key.count; i++) {
+      const band = bands[i];
+      if (!band) colour.set(0x2a2c31);
+      else if (band.colour !== undefined) colour.set(band.colour);
+      else colour.set(band.from);
+      key.setColorAt(i, colour);
+    }
+    key.instanceColor.needsUpdate = true;
+    this.lensKeyBands = bands.length;
+  }
+
+  /**
+   * The ground lens key's band labels, in world metres (Z-289).
+   *
+   * Returned rather than drawn, because a word on the ground is text and text on
+   * a quad is unreadable at every distance but one -- the same reason the map
+   * labels are DOM. `main.js` folds these into `context.labels.setItems`, which
+   * is one line, and each band carries `lensBandSwatch`, so a chip in the HUD and
+   * a chip on the ground cannot be different colours.
+   */
+  lensKeyItems(lens) {
+    const marks = this.surveyMarks;
+    if (!marks) return [];
+    const bands = (LENS_BANDS[lens] || []).slice(0, marks.key.bands);
+    return bands.map((band, i) => ({
+      text: band.label,
+      x: marks.key.x + (i + 0.5) * marks.key.chip * 1.5,
+      z: marks.key.z + marks.key.chip * 1.4,
+      y: GROUND_LIFT + LIFT.plate,
+      level: 0,
+      kind: 'district',
+      swatch: lensBandSwatch(band),
+      weight: 10,
+    }));
   }
 
   clearFilter() {
@@ -1515,7 +2594,7 @@ export class CityMesh {
     candidates.forEach((tower, index) => {
       const spread = Math.min(tower.width, tower.depth) * 0.5;
       matrix.makeScale(spread, Math.max(4, spread * 3), spread);
-      matrix.setPosition(tower.x, tower.height, tower.z);
+      matrix.setPosition(tower.x, (tower.base || 0) + tower.height, tower.z);
       mesh.setMatrixAt(index, matrix);
     });
     mesh.instanceMatrix.needsUpdate = true;
@@ -1582,7 +2661,7 @@ export class CityMesh {
   _addBarriers(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'hazard-barriers', candidates);
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.05 });
     const mesh = new THREE.InstancedMesh(hazardBarrierGeometry(THREE), material, list.length);
     mesh.name = 'hazard-barriers';
@@ -1607,9 +2686,9 @@ export class CityMesh {
     if (!candidates.length) return;
     const THREE = this.THREE;
     const matrix = new THREE.Matrix4();
-    const list = candidates.slice(0, MAX_HEALTH_PROPS).map((plot) => {
+    const list = spendPropBudget(this, 'raking-shores', candidates).map((plot) => {
       const tall = Math.min(plot.height, 14 + Math.min(plot.width, plot.depth) * 1.2);
-      return matrix.clone().makeScale(plot.width, tall, plot.depth).setPosition(plot.x, 0, plot.z);
+      return matrix.clone().makeScale(plot.width, tall, plot.depth).setPosition(plot.x, plot.base || 0, plot.z);
     });
     const material = new THREE.MeshStandardMaterial({ color: 0x8a6a45, roughness: 0.8, metalness: 0.15 });
     const mesh = new THREE.InstancedMesh(rakingShoreGeometry(THREE), material, list.length);
@@ -1625,7 +2704,7 @@ export class CityMesh {
   _addVacantBoards(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'vacant-boards', candidates);
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0 });
     const mesh = new THREE.InstancedMesh(vacantBoardGeometry(THREE), material, list.length);
     mesh.name = 'vacant-boards';
@@ -1649,7 +2728,7 @@ export class CityMesh {
   _addCyclePennants(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'cycle-pennants', candidates);
     const material = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.6,
@@ -1667,7 +2746,7 @@ export class CityMesh {
       matrix.makeScale(size, size, size);
       rotation.makeRotationY(seedOffset(roof.cycle * 7.13) * Math.PI * 2);
       matrix.premultiply(rotation);
-      matrix.setPosition(roof.x - roof.width * 0.2, roof.height, roof.z - roof.depth * 0.2);
+      matrix.setPosition(roof.x - roof.width * 0.2, (roof.base || 0) + roof.height, roof.z - roof.depth * 0.2);
       mesh.setMatrixAt(index, matrix);
       mesh.setColorAt(index, cycleColour(THREE, roof.cycle));
     });
@@ -1686,7 +2765,12 @@ export class CityMesh {
   _addPlotProps(candidates, name, geometryFor, corner, scaleOf = null) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    // The budget is looked up by the MESH NAME, so the shared helper spends the
+    // right per-cluster allowance for whichever signal called it rather than
+    // one shared number -- and a caller that invents a name falls through
+    // unbudgeted, which is the same "an unbudgeted cluster is a new layer"
+    // question the draw-call gate asks.
+    const list = spendPropBudget(this, name, candidates);
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.1 });
     const mesh = new THREE.InstancedMesh(geometryFor(THREE), material, list.length);
     mesh.name = name;
@@ -1718,7 +2802,7 @@ export class CityMesh {
   _addBaselineGhosts(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS * 2);
+    const list = spendPropBudget(this, 'survey-stakes-ghosts', candidates);
     const geometry = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
     const material = new THREE.MeshBasicMaterial({
       color: 0xffffff,
@@ -1748,7 +2832,7 @@ export class CityMesh {
   _addDefectLamps(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'defect-lamps', candidates);
     const material = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.4,
@@ -1762,7 +2846,7 @@ export class CityMesh {
       const size = Math.min(7, Math.max(2.4, Math.min(roof.width, roof.depth) * 0.4));
       matrix.makeScale(size, size, size);
       // The opposite corner from the cycle pennant, so a file with both shows both.
-      matrix.setPosition(roof.x + roof.width * 0.22, roof.height, roof.z + roof.depth * 0.22);
+      matrix.setPosition(roof.x + roof.width * 0.22, (roof.base || 0) + roof.height, roof.z + roof.depth * 0.22);
       mesh.setMatrixAt(index, matrix);
     });
     mesh.instanceMatrix.needsUpdate = true;
@@ -1773,7 +2857,7 @@ export class CityMesh {
   _addHubCollars(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'hub-collars', candidates);
     const material = new THREE.MeshStandardMaterial({
       color: HEALTH_COLOURS.hub,
       roughness: 0.35,
@@ -1787,29 +2871,38 @@ export class CityMesh {
     list.forEach((plot, index) => {
       const band = Math.min(3.2, Math.max(1.2, plot.height * 0.04));
       matrix.makeScale(plot.width, band, plot.depth);
-      matrix.setPosition(plot.x, plot.height * 0.66, plot.z);
+      matrix.setPosition(plot.x, (plot.base || 0) + plot.height * 0.66, plot.z);
       mesh.setMatrixAt(index, matrix);
     });
     mesh.instanceMatrix.needsUpdate = true;
     this.group.add(mesh);
   }
 
-  /** One yellow tag per debt marker (up to five), hung across the south facade. */
+  /**
+   * One yellow tag per debt marker (up to five a building), hung across the
+   * south facade.
+   *
+   * This cluster spends its budget in TAGS, not in buildings, and it is ranked
+   * by the marker count that decided how many tags a building gets -- the
+   * budget used to be by summed marker count across a candidate list cut in
+   * district order, so a building with five markers in a late district lost to
+   * a building with one marker in an early one.
+   */
   _addDebtTags(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const total = candidates.reduce((sum, c) => sum + c.count, 0);
-    const count = Math.min(MAX_HEALTH_PROPS, total);
+    const kept = spendPropBudget(this, 'debt-tags', candidates, (c) => c.count);
+    const total = kept.reduce((sum, c) => sum + c.count, 0);
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7 });
-    const mesh = new THREE.InstancedMesh(debtTagGeometry(THREE), material, count);
+    const mesh = new THREE.InstancedMesh(debtTagGeometry(THREE), material, total);
     mesh.name = 'debt-tags';
     mesh.raycast = () => {};
     const matrix = new THREE.Matrix4();
     let index = 0;
-    for (const plot of candidates) {
+    for (const plot of kept) {
       const size = Math.min(2.4, Math.max(1.1, plot.width * 0.16));
       const row = Math.min(plot.height * 0.5, 6 + size);
-      for (let i = 0; i < plot.count && index < count; i++) {
+      for (let i = 0; i < plot.count && index < total; i++) {
         const along = plot.count === 1 ? 0 : (i / (plot.count - 1) - 0.5) * plot.width * 0.7;
         matrix.makeScale(size, size, size);
         matrix.setPosition(plot.x + along, Math.max(plot.base + 1.5, row - (i % 2) * size * 0.4), plot.z + plot.depth / 2 + 0.06);
@@ -1834,7 +2927,7 @@ export class CityMesh {
   _addDebtHaze(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'debt-haze', candidates);
     const material = new THREE.MeshStandardMaterial({
       vertexColors: true,
       color: 0xffffff,
@@ -1869,7 +2962,7 @@ export class CityMesh {
   _addZombieMarks(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'zombie-marks', candidates);
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.05 });
     const mesh = new THREE.InstancedMesh(zombieMarkGeometry(THREE), material, list.length);
     mesh.name = 'zombie-marks';
@@ -1896,7 +2989,7 @@ export class CityMesh {
   _addRevertMarks(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'revert-marks', candidates);
     const material = new THREE.MeshStandardMaterial({
       vertexColors: true,
       color: 0xffffff,
@@ -1909,13 +3002,16 @@ export class CityMesh {
     const matrix = new THREE.Matrix4();
     const colour = new THREE.Color();
     // The same fire record `cycleColour` uses for imports, read the other way
-    // round: heavy reverts go hot, a couple of them stay cool iron.
-    const cool = new THREE.Color(0x6b7280);
-    const hot = new THREE.Color(0xff2d55);
+    // round: heavy reverts go hot, a couple of them stay cool iron. The ramp is
+    // `_addRevertMarks`'s own because it is a PROP's colour, not a lens's -- but
+    // it is one named pair rather than two inline colours, so the swatch the
+    // legend shows and the iron a mark wears are the same two numbers.
+    const cool = new THREE.Color(REVERT_RAMP.cool);
+    const hot = new THREE.Color(REVERT_RAMP.hot);
     list.forEach((plot, index) => {
       const size = Math.min(9, Math.max(3, Math.min(plot.width, plot.depth) * 0.5));
       matrix.makeScale(size, size, size);
-      matrix.setPosition(plot.x - plot.width * 0.2, plot.height, plot.z - plot.depth * 0.2);
+      matrix.setPosition(plot.x - plot.width * 0.2, (plot.base || 0) + plot.height, plot.z - plot.depth * 0.2);
       mesh.setMatrixAt(index, matrix);
       mesh.setColorAt(index, colour.copy(cool).lerp(hot, Math.min(1, Math.max(0, plot.ratio) * 2.4)));
     });
@@ -1959,7 +3055,7 @@ export class CityMesh {
       const inset = Math.min(w, h) * 0.12;
       const shaft = Math.max(2, height * 0.075);
       matrix.makeScale(shaft, Math.max(4, height), shaft);
-      matrix.setPosition(x + inset, plinthTop(district.level) + 0.03, z + inset);
+      matrix.setPosition(x + inset, plinthTop(district.level) + LIFT.plate, z + inset);
       mesh.setMatrixAt(index, matrix);
       mesh.setColorAt(index, colour.set(gradeColour(district.grade)));
     });
@@ -2058,7 +3154,10 @@ export class CityMesh {
     if (!hall || !hall.centre) return;
     const scale = hall.scale || 1;
     const radius = hall.plazaRadius || 26 * scale;
-    const plazaY = 0.09 * scale;
+    // The hall's own ground height, from the one place that knows it: the
+    // landmark draws the plaza disc at `HALL_PLAZA_Y` in its local units and
+    // scales the group, and `plazaTopY` is the same number read once (Z-275).
+    const plazaY = plazaTopY(hall);
     // The reserved footprint is the hall's real extent, so the strips beside it
     // are the ground the analyzer actually left clear.
     const hw = (hall.footprint && hall.footprint[2]) || 30 * scale;
@@ -2153,7 +3252,7 @@ export class CityMesh {
       })
     );
     legend.rotation.x = -Math.PI / 2;
-    legend.position.set(centre[0] + half + 2.5 + legendWidth / 2, plazaY + GROUND_LIFT, z0 - row * 0.85);
+    legend.position.set(centre[0] + half + 2.5 + legendWidth / 2, plazaY + LIFT.decal, z0 - row * 0.85);
     legend.name = 'census-legend';
     legend.raycast = () => {};
     this.group.add(legend);
@@ -2184,7 +3283,7 @@ export class CityMesh {
       new THREE.MeshStandardMaterial({ ...DECAL, map: makeMainSequenceTexture(THREE) })
     );
     plane.rotation.x = -Math.PI / 2;
-    plane.position.set(cx, plazaY + GROUND_LIFT, cz);
+    plane.position.set(cx, plazaY + LIFT.decal, cz);
     plane.name = 'main-sequence-plane';
     plane.receiveShadow = true;
     this.group.add(plane);
@@ -2205,7 +3304,7 @@ export class CityMesh {
       // I across, A up the plane: the axis the plane's texture already draws.
       matrix.setPosition(
         cx - side / 2 + instability * side,
-        plazaY + GROUND_LIFT,
+        plazaY + LIFT.decal,
         cz + side / 2 - abstractness * side
       );
       mesh.setMatrixAt(index, matrix);
@@ -2303,11 +3402,12 @@ export class CityMesh {
    * by it comes out five times as thick on its long edges. Real thickness, one
    * draw call, and a dash length that means something.
    *
-   * Both sit on the plate with real clearance above it. The plate lies 3 cm over
-   * the plinth and the selection overlay uses GROUND_LIFT = 0.3 m plus a
-   * polygon offset, because with a 0.5 m near plane a few centimetres z-fights
-   * at range; the kerb is 20 cm tall and starts at that same lift.
-   */
+    * Both sit on the plate with real clearance above it. The plate lies
+    * `LIFT.plate` (3 cm) over the plinth and the selection overlay uses
+    * `LIFT.decal` (0.3 m) plus a polygon offset, because with a 0.5 m near
+    * plane a few centimetres z-fights at range; the kerb is 20 cm tall and
+    * starts at that same lift.
+    */
   _addDistrictTreatments(districts, cohesionEligible) {
     const pain = [];
     const wired = [];
@@ -2315,7 +3415,7 @@ export class CityMesh {
     for (const district of districts) {
       const [x, z, w, h] = district.rect;
       if (w < 4 || h < 4) continue;
-      const plot = { x, z, w, h, base: plinthTop(district.level) + GROUND_LIFT };
+      const plot = { x, z, w, h, base: plinthTop(district.level) + LIFT.decal };
       if (district.zone === 'pain') pain.push(plot);
       // -1.0 is an island, not a stranger: the folder imports nothing at all, so
       // there is no traffic to be a share of. Drawing a "stranger" kerb there
@@ -2389,11 +3489,20 @@ export class CityMesh {
             across: edge.across,
             base: plot.base,
             plot,
+            // The rank a kerb piece spends its share of the budget on: the
+            // perimeter of the folder it rings. A big borough's kerb is the one
+            // worth having when there is only room for some of them.
+            perimeter: 2 * (w + h),
           });
         }
       }
     }
-    const capped = pieces.slice(0, MAX_KERB_PIECES);
+    // Largest district first, so what a very large repository loses is the kerb
+    // on its smallest folders and not on its biggest -- the ranking the comment
+    // above promised, which `pieces.slice(0, MAX_KERB_PIECES)` in build order
+    // did not actually do. A per-cluster budget, spent on this cluster's own
+    // signal, and the cost of the cap recorded like every other (Z-271).
+    const capped = spendPropBudget(this, name, pieces, () => 1);
     if (!capped.length) return;
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.02 });
     const mesh = new THREE.InstancedMesh(geometryFor(THREE), material, capped.length);
@@ -2425,7 +3534,7 @@ export class CityMesh {
   _addBracing(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'cross-bracing', candidates);
     const material = new THREE.MeshStandardMaterial({ color: 0xb8c2cc, roughness: 0.45, metalness: 0.7 });
     const mesh = new THREE.InstancedMesh(crossBracingGeometry(THREE), material, list.length);
     mesh.name = 'cross-bracing';
@@ -2434,7 +3543,7 @@ export class CityMesh {
     list.forEach((plot, index) => {
       // Bracing stops below the crown: it braces the shaft, not the ornament.
       matrix.makeScale(plot.width, plot.height * 0.72, plot.depth);
-      matrix.setPosition(plot.x, 0, plot.z);
+      matrix.setPosition(plot.x, plot.base || 0, plot.z);
       mesh.setMatrixAt(index, matrix);
     });
     mesh.instanceMatrix.needsUpdate = true;
@@ -2448,7 +3557,7 @@ export class CityMesh {
   _addSmoke(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'smoke-plumes', candidates);
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0, flatShading: true });
     const mesh = new THREE.InstancedMesh(smokePlumeGeometry(THREE), material, list.length);
     mesh.name = 'smoke-plumes';
@@ -2468,7 +3577,7 @@ export class CityMesh {
   _addSurveyStakes(candidates) {
     if (!candidates.length) return;
     const THREE = this.THREE;
-    const list = candidates.slice(0, MAX_HEALTH_PROPS);
+    const list = spendPropBudget(this, 'survey-stakes', candidates);
     const material = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.6,
@@ -2509,7 +3618,7 @@ export class CityMesh {
     candidates.forEach((roof, index) => {
       const size = Math.min(14, Math.max(5, Math.min(roof.width, roof.depth) * 0.9));
       matrix.makeScale(size, size, size);
-      matrix.setPosition(roof.x, roof.height + 1, roof.z);
+      matrix.setPosition(roof.x, (roof.base || 0) + roof.height + 1, roof.z);
       mesh.setMatrixAt(index, matrix);
     });
     mesh.instanceMatrix.needsUpdate = true;
@@ -2544,7 +3653,7 @@ export class CityMesh {
       const [x, z, w, h] = region.rect;
       const spread = Math.min(3.5, Math.max(1.2, Math.min(w, h) * 0.02));
       matrix.makeScale(w + spread * 2, 1, h + spread * 2);
-      matrix.setPosition(x + w / 2, plinthTop((region.level || 1) - 1) + 0.035, z + h / 2);
+      matrix.setPosition(x + w / 2, plinthTop((region.level || 1) - 1) + LIFT.shadow, z + h / 2);
       mesh.setMatrixAt(index, matrix);
     });
     mesh.instanceMatrix.needsUpdate = true;
@@ -2788,7 +3897,7 @@ export class CityMesh {
       const [x, z, w, h] = district.rect;
       matrix.makeScale(w, 1, h);
       // On top of the plinth of the region it stands in.
-      matrix.setPosition(x + w / 2, plinthTop(district.level) + 0.03, z + h / 2);
+      matrix.setPosition(x + w / 2, plinthTop(district.level) + LIFT.plate, z + h / 2);
       mesh.setMatrixAt(index, matrix);
       colour.copy(white);
       if (churnEligible && district.heat) {
@@ -3192,9 +4301,10 @@ export function createCityHall(THREE, bounds, maxHeight, hall = null) {
   const centre = hall && hall.centre ? hall.centre : [bx + bw / 2, bz + bh / 2];
   const cx = centre[0];
   const cz = centre[1];
-  const scale = hall && hall.scale
-    ? hall.scale
-    : Math.max(1.6, Math.min(4.5, maxHeight / 34));
+    const scale = hall && hall.scale
+      ? hall.scale
+      : Math.max(1.6, Math.min(4.5, maxHeight / 34));
+  const plazaY = plazaTopY(hall && hall.centre ? hall : null);
 
   const stone = new THREE.MeshStandardMaterial({ color: 0xd8c9a4, roughness: 0.75, metalness: 0.05 });
   const trim = new THREE.MeshStandardMaterial({ color: 0xb99f6b, roughness: 0.6, metalness: 0.15 });
@@ -3385,7 +4495,9 @@ export function createCityHall(THREE, bounds, maxHeight, hall = null) {
     new THREE.MeshStandardMaterial({ map: makePlazaTexture(THREE), roughness: 0.95 })
   );
   plaza.rotation.x = -Math.PI / 2;
-  plaza.position.set(0, 0.09, 0);
+  // In the hall's own local units, scaled to the world by `group.scale` below;
+  // `plazaTopY` reads the same number for anything the city lays on the plaza.
+  plaza.position.set(0, plazaY / scale, 0);
   plaza.raycast = () => {};
   group.add(plaza);
 
@@ -3436,6 +4548,10 @@ export function createCityHall(THREE, bounds, maxHeight, hall = null) {
 
   group.userData = {
     centre: new THREE.Vector3(cx, 0, cz),
+    // The plaza's height in WORLD metres, so a check can read the drawn surface
+    // rather than re-deriving it from `scale` (Z-275: one number, not two).
+    plazaY,
+    scale,
     radius: hall && hall.plazaRadius ? hall.plazaRadius : 30 * scale,
     // Occupies the plan so walk mode cannot stand inside it.
     box: {
@@ -3485,7 +4601,11 @@ export function createImpostors(THREE, manifest, residentIds) {
     const depth = Math.max(8, Math.min(h * 0.7, envelope[1] * 3));
     const height = Math.max(6, district.skyline.maxHeight * 0.85);
     matrix.makeScale(width, height, depth);
-    matrix.setPosition(x + w / 2, 0, z + h / 2);
+    // On the district's own plinth, like the buildings it stands in for: an
+    // impostor at `y = 0` was up to 0.42 m inside the plate of a nested folder,
+    // which is exactly the step the reader was meant to be able to see from the
+    // moment the chunk stream had not caught up.
+    matrix.setPosition(x + w / 2, plinthTop(district.level), z + h / 2);
     mesh.setMatrixAt(index, matrix);
     mesh.setColorAt(index, white);
   });
@@ -3547,10 +4667,18 @@ export function createDistrictMarker(THREE) {
   return group;
 }
 
-/** Place a district marker over a district rect, raised just above the plate. */
-export function placeDistrictMarker(marker, rect, y = 0.16) {
+/**
+ * Place a district marker over a district rect, raised just above the plate.
+ *
+ * `level` is the region's nesting level, so a marker drawn round a level-3
+ * folder's plate lands on that plate rather than on the world datum: the plate
+ * is `plinthTop(level) + 0.03`, and an outline 16 cm over the datum would be
+ * inside it. Callers that pass a region rect must pass its level for the same
+ * reason -- the marker is a ground mark and the ground is the plinth.
+ */
+export function placeDistrictMarker(marker, rect, y = 0.16, level = 0) {
   const [x, z, w, h] = rect;
-  marker.position.set(x, y, z);
+  marker.position.set(x, plinthTop(level) + y, z);
   marker.userData.outline.scale.set(w, 1, h);
   marker.userData.fill.scale.set(w, 1, h);
   marker.userData.fill.position.set(w / 2, 0, h / 2);

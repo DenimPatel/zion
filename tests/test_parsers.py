@@ -113,6 +113,84 @@ class PythonParserTests(unittest.TestCase):
         result = parse_text("s.py", source)
         self.assertEqual(result.comment_lines, 1)
 
+    # -- Z-254 ------------------------------------------------------------
+    def test_a_match_statement_is_reported_not_silently_flattened(self):
+        """A 3.10 `match` is a SyntaxError on 3.9.
+
+        Either branch is honest: floors whose complexity reflects the case
+        count, or `confidence == "low"` with a note naming `match`.  What is
+        not honest -- and not acceptable here -- is the generic fallback's
+        answer: `high` confidence, no floors, and no imports, which makes the
+        module an import-graph leaf, an orphan and a pass-through at once.
+        """
+        source = (
+            "import os\n"
+            "\n"
+            "\n"
+            "def dispatch(cmd):\n"
+            "    match cmd:\n"
+            '        case "go":\n'
+            "            return 1\n"
+            '        case "stop":\n'
+            "            return 0\n"
+            "        case _:\n"
+            "            raise ValueError(cmd)\n"
+        )
+        result = parse_text("dispatch.py", source)
+        names = [f.name for f in result.floors]
+        self.assertIn("dispatch", names, "a match must not delete the floor plan")
+        self.assertNotEqual(result.confidence, "high")
+        self.assertIn("match", result.parse_error)
+        if result.floors:
+            by_name = {f.name: f for f in result.floors}
+            # Three arms plus the statement itself: at least one decision point
+            # per arm, whether they came from ast.match_case or the rewrite.
+            self.assertGreaterEqual(by_name["dispatch"].complexity, 3)
+        # The re-read keeps the plan real: the import survived.
+        self.assertIn("os", result.imports)
+
+    def test_a_match_statement_keeps_the_floor_spans_it_declares(self):
+        """The rewrite is line-for-line, so `dispatch` still brackets its own
+        `match` -- a re-reading that moved the line numbers would be a lie."""
+        source = (
+            "def dispatch(cmd):\n"
+            "    match cmd:\n"
+            '        case "go":\n'
+            "            return 1\n"
+            "        case _:\n"
+            "            return 0\n"
+        )
+        result = parse_text("dispatch.py", source)
+        floor = next(f for f in result.floors if f.name == "dispatch")
+        self.assertEqual(floor.line, 1)
+        self.assertEqual(floor.end_line, 6)
+        self.assertEqual(floor.loc, 6)
+
+    def test_a_broken_file_that_is_not_a_match_still_degrades(self):
+        """The fallback must not claim to have read a file it could not."""
+        result = parse_text("broken.py", "def f(:\n  pass\n")
+        self.assertEqual(result.confidence, "low")
+        self.assertTrue(result.parse_error)
+        self.assertEqual(result.floors, [])
+
+    def test_a_match_inside_a_docstring_is_left_alone(self):
+        """A module that *documents* a match statement is not one."""
+        source = (
+            '"""\n'
+            "match cmd:\n"
+            '    case "go":\n'
+            "        pass\n"
+            '"""\n'
+            "\n"
+            "\n"
+            "def plain():\n"
+            "    return 1\n"
+        )
+        result = parse_text("doc.py", source)
+        self.assertEqual([f.name for f in result.floors], ["plain"])
+        self.assertEqual(result.confidence, "high")
+        self.assertEqual(result.parse_error, "")
+
 
 class NotebookTests(unittest.TestCase):
     def test_cell_source_sets_height_and_outputs_are_ignored(self):
@@ -308,8 +386,8 @@ class BraceScannerTests(unittest.TestCase):
 
     def test_unbalanced_braces_bound_the_floor_scan_and_drop_confidence(self):
         """Braces that never balance: the extent search must not run to EOF
-        for every floor, and a floor it could not close is not reported at
-        medium confidence."""
+        for every floor, and a file where nothing could be bounded is not
+        reported at medium confidence."""
         tail = "  doWork();\n" * (FLOOR_SPAN_CAP + 500)
         source = "function huge() {\n" + tail  # no closing brace at all
         started = time.time()
@@ -318,8 +396,11 @@ class BraceScannerTests(unittest.TestCase):
 
         self.assertEqual([f.name for f in result.floors], ["huge"])
         self.assertEqual(result.confidence, "low")
-        # The walk stopped at the cap instead of at the end of the file.
+        # The walk stopped at the cap instead of at the end of the file, so the
+        # end_line is the last line read and the floor says it is a bound.
+        self.assertTrue(result.floors[0].truncated)
         self.assertEqual(result.floors[0].end_line, 1 + FLOOR_SPAN_CAP)
+        self.assertIn("1 of 1 floors", result.parse_error)
         self.assertLess(elapsed, 5.0)
 
     def test_a_bounded_floor_keeps_medium_confidence(self):
@@ -335,8 +416,350 @@ class BraceScannerTests(unittest.TestCase):
         )
         result = parse_text("x.js", source)
         self.assertEqual(result.confidence, "medium")
+        # `end_line` is the last line of the floor, inclusive: `small` is lines
+        # 1-5 and `after` is lines 6-8, closing brace included in both.
         self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
-                         [("small", 1, 6), ("after", 6, 9)])
+                         [("small", 1, 5), ("after", 6, 8)])
+        self.assertEqual([f.loc for f in result.floors], [5, 3])
+        self.assertEqual(result.parse_error, "")
+
+    # -- Z-246 ------------------------------------------------------------
+    def test_an_unterminated_block_comment_does_not_silently_delete_floors(self):
+        """One `/*` with no `*/` masks the rest of the file.
+
+        The declarations after it really are inside a comment, so the parser
+        cannot see them -- but the report must not read as though the file has
+        one function and a `medium` rating.  The rating drops and the note names
+        the construct.
+        """
+        source = (
+            "function first() {\n"
+            "  return 1;\n"
+            "}\n"
+            "/* a comment that never closes\n"
+            "function second() {\n"
+            "  return 2;\n"
+            "}\n"
+        )
+        result = parse_text("x.js", source)
+        self.assertEqual([f.name for f in result.floors], ["first"])
+        self.assertFalse(result.balanced)
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("unterminated block comment", result.parse_error)
+        # The file was not read to its end, which is what `balanced` says.
+        self.assertNotIn("truncated", result.parse_error)
+
+    def test_a_nested_backtick_does_not_move_the_depth(self):
+        """`` `a ${`b{`} c` `` used to close the outer template on the inner
+        backtick, read `} c` as code, and leave the depth one too high for the
+        rest of the file -- which deleted every declaration after it."""
+        source = (
+            "const label = `a ${`b{`} c`;\n"
+            "function first() {\n"
+            "  return label;\n"
+            "}\n"
+            "function second() {\n"
+            "  return 2;\n"
+            "}\n"
+        )
+        result = parse_text("x.js", source)
+        self.assertEqual([f.name for f in result.floors], ["first", "second"])
+        self.assertTrue(result.balanced)
+        self.assertEqual(result.confidence, "medium")
+
+    def test_an_escaped_brace_in_a_regex_after_a_paren_is_masked(self):
+        """`if (x) /\\{/.test(s)` is a statement, not a division.
+
+        The `/` after a control header's `)` opens a regex literal, and its
+        escaped brace is masked with it.  Read as division, that one `\\{` moved
+        the depth, `after` sat one level too deep and every declaration after it
+        was dropped from the floor plan.  Only the `\\{` case is used: a `\\}` in
+        the next line would have cancelled the depth by accident and the test
+        would pass on the bug it is about.
+        """
+        source = (
+            "function checks(x, s) {\n"
+            "  if (x) /\\{/.test(s);\n"
+            "  return s;\n"
+            "}\n"
+            "function after(x) {\n"
+            "  return x + 1;\n"
+            "}\n"
+        )
+        result = parse_text("x.js", source)
+        self.assertEqual([f.name for f in result.floors], ["checks", "after"])
+        self.assertEqual(result.confidence, "medium")
+        # Seven non-blank, non-comment lines: the regex literal is code.
+        self.assertEqual(result.logical_loc, 7)
+
+    def test_every_control_header_may_be_followed_by_a_regex(self):
+        """The rule is about the header, not about `if` in particular."""
+        for keyword, header in (
+            ("if", "if (x)"), ("while", "while (x)"),
+            ("for", "for (const v of x)"), ("switch", "switch (x)"),
+        ):
+            source = (
+                f"function {keyword}Case(x, s) {{\n"
+                f"  {header} /\\{{/.test(s);\n"
+                "  return s;\n"
+                "}\n"
+                "function after(x) {\n"
+                "  return x + 1;\n"
+                "}\n"
+            )
+            with self.subTest(keyword=keyword):
+                result = parse_text("x.js", source)
+                self.assertEqual(
+                    [f.name for f in result.floors], [f"{keyword}Case", "after"]
+                )
+
+    def test_a_division_after_a_paren_is_still_division(self):
+        """The control-header rule must not turn every `) /` into a regex."""
+        source = (
+            "function ratio(a, b) {\n"
+            "  return (a + b) / 2;\n"
+            "}\n"
+            "function other() {\n"
+            "  return 1;\n"
+            "}\n"
+        )
+        result = parse_text("x.js", source)
+        self.assertEqual([f.name for f in result.floors], ["ratio", "other"])
+        self.assertEqual(result.logical_loc, 6)
+
+    # -- Z-247 ------------------------------------------------------------
+    def test_one_capped_floor_does_not_demote_the_others(self):
+        """A condemned balcony is not a condemned building.
+
+        One floor that runs past FLOOR_SPAN_CAP used to set the rating for the
+        whole file, so a 200-function file was "low" because of one of them.
+        The floor carries `truncated`; the file keeps its rating and names how
+        many floors it could not bound.
+        """
+        bounded = "function ok() {\n  return 1;\n}\n"
+        tail = "  doWork();\n" * (FLOOR_SPAN_CAP + 10)
+        source = (
+            bounded
+            + "function firstOk() {\n  return 2;\n}\n"
+            + "function unclosed() {\n" + tail
+        )
+        result = parse_brace(source, "javascript")
+        by_name = {floor.name: floor for floor in result.floors}
+
+        self.assertEqual(sorted(by_name), ["firstOk", "ok", "unclosed"])
+        self.assertFalse(by_name["ok"].truncated)
+        self.assertEqual(by_name["ok"].end_line, 3)
+        self.assertFalse(by_name["firstOk"].truncated)
+        self.assertEqual(by_name["firstOk"].end_line, 6)
+        self.assertTrue(by_name["unclosed"].truncated)
+        # One of three floors was cut, and two of three were read exactly, so
+        # the file is not condemned.
+        self.assertEqual(result.confidence, "medium")
+        self.assertIn("1 of 3 floors", result.parse_error)
+        self.assertIn(str(FLOOR_SPAN_CAP), result.parse_error)
+
+
+class FloorSpanTests(unittest.TestCase):
+    """Z-253: one span convention, every parser, stated in one place.
+
+    `Floor.line` is the first line a floor occupies and `Floor.end_line` is the
+    last, both 1-based and both inclusive, so a floor's source is
+    ``lines[line - 1 : end_line]`` and `loc` is that span's length.  The field
+    used to mean two things -- half-open in the Python and brace readers, and
+    "one past the heading" in the markup reader -- so no consumer could compute
+    a floor's own source from it without knowing which parser produced it.
+    """
+
+    def test_a_floor_end_line_is_the_last_line_of_the_floor(self):
+        python = parse_text("m.py", "def a():\n    return 1\n\n\nclass C:\n    pass\n")
+        by_name = {f.name: f for f in python.floors}
+        self.assertEqual((by_name["a"].line, by_name["a"].end_line, by_name["a"].loc), (1, 2, 2))
+        self.assertEqual((by_name["C"].line, by_name["C"].end_line, by_name["C"].loc), (5, 6, 2))
+
+        brace = parse_text("m.js", "function a() {\n  return 1;\n}\n")
+        floor = brace.floors[0]
+        self.assertEqual((floor.line, floor.end_line, floor.loc), (1, 3, 3))
+
+        # A one-line floor is the case the two conventions disagreed about most.
+        one = parse_text("m.js", "function a() { return 1; }\nfunction b() { return 2; }\n")
+        self.assertEqual(
+            [(f.name, f.line, f.end_line, f.loc) for f in one.floors],
+            [("a", 1, 1, 1), ("b", 2, 2, 1)],
+        )
+
+        markup = parse_text("m.md", "# Title\n\n## Sub\n")
+        self.assertEqual(
+            [(f.name, f.line, f.end_line, f.loc) for f in markup.floors],
+            [("Title", 1, 1, 1), ("Sub", 3, 3, 1)],
+        )
+
+    def test_every_floor_span_agrees_across_the_parsers(self):
+        """The invariant over real files: ``loc`` is the span, in every parse."""
+        paths = [
+            ("main.py", os.path.join(TINY_TEMPLATE, "alpha", "main.py")),
+            ("thing.js", os.path.join(TINY_TEMPLATE, "delta gamma", "thing.js")),
+        ]
+        for name, path in paths:
+            with open(path, encoding="utf-8") as fh:
+                result = parse_text(name, fh.read())
+            self.assertTrue(result.floors, name)
+            for floor in result.floors:
+                if floor.line <= 0:
+                    continue  # a notebook cell has no line in its wrapper
+                self.assertEqual(
+                    floor.loc, floor.end_line - floor.line + 1,
+                    f"{name}:{floor.name}",
+                )
+                self.assertGreaterEqual(floor.end_line, floor.line, f"{name}:{floor.name}")
+
+    def test_a_floor_span_is_the_lines_between_line_and_end_line(self):
+        """The span is pinned by *content*, not by arithmetic.
+
+        Z-253 changed the convention, not the lines a floor occupies, so this
+        reads the floor's own source back out of the file and compares it.  A
+        half-open span and an inclusive span describe the same lines; if this
+        fails, the span really did move.
+        """
+        source = (
+            "def documented(a, b):\n"
+            '    """Add two numbers."""\n'
+            "    return a + b\n"
+            "\n"
+            "\n"
+            "class Alpha:\n"
+            '    """A class."""\n'
+            "\n"
+            "    def bare(self):\n"
+            "        return 1\n"
+        )
+        lines = source.splitlines()
+        result = parse_text("m.py", source)
+        for floor in result.floors:
+            with self.subTest(floor=floor.name):
+                span = lines[floor.line - 1 : floor.end_line]
+                self.assertEqual(len(span), floor.loc)
+                self.assertIn(floor.name, span[0])
+                self.assertTrue(span[0].lstrip().startswith(("def ", "class ")), span[0])
+                # The span ends on the floor's own last line, and that line is
+                # code rather than the start of whatever comes next.
+                self.assertTrue(span[-1].strip().endswith(("a + b", "1")), span[-1])
+
+    def test_a_decorated_function_span_did_not_move(self):
+        """`node.lineno` is the `def` line, not the decorator line.
+
+        That is long-standing behaviour and Z-253 did not change it, so it is
+        pinned here: a decorated floor starts at its `def`, and the decorator
+        line above it is not part of the span.  Stated rather than assumed,
+        because changing it would move every decorated floor's source by a line
+        and the same line has to be carried into a `match`/decorator mix.
+        """
+        source = (
+            "import functools\n"
+            "\n"
+            "\n"
+            "@functools.cache\n"
+            "def cached(a):\n"
+            '    """Docstring."""\n'
+            "    return a\n"
+        )
+        lines = source.splitlines()
+        result = parse_text("m.py", source)
+        floor = next(f for f in result.floors if f.name == "cached")
+        self.assertEqual(floor.line, 5)  # the `def` line (5), not the `@` line (4)
+        self.assertEqual(floor.end_line, 7)
+        self.assertEqual(floor.loc, 3)
+        self.assertEqual(lines[floor.line - 1 : floor.end_line],
+                         ["def cached(a):", '    """Docstring."""', "    return a"])
+
+
+class StylesheetTests(unittest.TestCase):
+    """Z-240: a stylesheet is read as a stylesheet, not as a text file."""
+
+    def test_block_comments_are_comments_and_id_selectors_are_not(self):
+        """`#header` is a rule head and `/* … */` is a comment.
+
+        The generic reader had those two exactly swapped, so a stylesheet's
+        documentation ratio was its id selectors and its height was its
+        comments -- both of which are back to front.
+        """
+        source = "/* note */\n#header { color: red; }\n#main { margin: 0; }\n#footer { padding: 1em; }\n"
+        result = parse_text("s.css", source)
+        self.assertEqual(result.language, "css")
+        self.assertEqual(result.comment_lines, 1)
+        self.assertEqual(result.doc_lines, 1)
+        # Height is logical source lines: four non-blank lines less the one the
+        # block comment occupies.
+        self.assertEqual(result.logical_loc, 3)
+        # The selectors are code, so they are in the height and not in the
+        # documentation ratio.
+        self.assertGreater(result.logical_loc, result.doc_lines)
+
+    def test_top_level_rules_become_floors(self):
+        """One floor per top-level rule: the unit a stylesheet is written in."""
+        source = (
+            "/* banner */\n"
+            "#header { color: red; }\n"
+            ".panel {\n"
+            "  margin: 0;\n"
+            "}\n"
+            "@media (min-width: 600px) {\n"
+            "  .panel { color: red; }\n"
+            "}\n"
+        )
+        result = parse_text("s.css", source)
+        # `line`/`end_line` are the rule's own lines, inclusive of its braces.
+        self.assertEqual(
+            [(f.name, f.kind, f.line, f.end_line) for f in result.floors],
+            [("header", "rule", 2, 2), ("panel", "rule", 3, 5), ("@media (min-width: 600px)", "rule", 6, 8)],
+        )
+        self.assertEqual([f.loc for f in result.floors], [1, 3, 3])
+        # A rule nested inside an @media is part of its parent's plate, not a
+        # plate of its own; the brace scan is honest rather than exhaustive.
+        self.assertEqual(len(result.floors), 3)
+        self.assertEqual(result.confidence, "medium")
+
+    def test_a_broken_stylesheet_does_not_claim_a_whole_reading(self):
+        """An unterminated comment and an unclosed rule are both announced."""
+        masked = parse_text("a.css", "/* open\n#a { color: red; }\n")
+        self.assertEqual(masked.floors, [])
+        self.assertFalse(masked.balanced)
+        self.assertEqual(masked.confidence, "low")
+        self.assertIn("unterminated block comment", masked.parse_error)
+
+        unclosed = parse_text("b.css", "#a {\n  color: red;\n")
+        self.assertEqual([f.name for f in unclosed.floors], ["a"])
+        self.assertTrue(unclosed.floors[0].truncated)
+        self.assertEqual(unclosed.confidence, "low")
+        self.assertIn("never closed", unclosed.parse_error)
+
+    def test_the_real_stylesheet_fixture_is_measured_as_code(self):
+        """A committed fixture, not a string written for the assertion."""
+        path = os.path.join(TINY_TEMPLATE, "delta gamma", "styles.css")
+        with open(path, encoding="utf-8") as fh:
+            result = parse_text("styles.css", fh.read())
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors], [("thing", 3, 5)])
+        # Two lines of banner comment, three of rule: height is the three.
+        self.assertEqual(result.comment_lines, 2)
+        self.assertEqual(result.logical_loc, 3)
+
+    def test_a_sass_line_comment_and_a_url_are_not_the_same_thing(self):
+        """`//` opens a comment in sass/scss/less and nowhere else.
+
+        `url(http://…)` is a value: reading its `//` as a comment would mask the
+        `}` that closes the rule, and every rule after it would then read as
+        nested and disappear from the floor plan.
+        """
+        source = (
+            "// a sass comment\n"
+            ".a { background: url(http://x.test/a.png); }\n"
+            ".b { color: red; }\n"
+        )
+        result = parse_text("s.scss", source)
+        self.assertEqual(result.language, "css")
+        self.assertEqual(result.comment_lines, 1)
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("a", 2, 2), ("b", 3, 3)])
 
 
 class DataParserTests(unittest.TestCase):
@@ -473,6 +896,88 @@ class GenericFallbackTests(unittest.TestCase):
         self.assertEqual(result.confidence, "low")
         self.assertEqual(result.logical_loc, 3)
         self.assertEqual(result.comment_lines, 1)
+
+
+class CloneFingerprintTests(unittest.TestCase):
+    """Z-250: the fingerprint is taken with the language's own keywords."""
+
+    # A block written with only words every keyword table agrees about -- so
+    # no table has a reason to fold any of them differently.
+    SHARED = (
+        "function run(items) {\n"
+        "    let total = 0;\n"
+        "    for (const x of items) {\n"
+        "        total += weight(x);\n"
+        "    }\n"
+        "    if (total > 0) {\n"
+        "        total -= 1;\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n"
+    )
+    # The same block with Go's own `range` builtin in the loop head, which is
+    # a keyword in Go and an ordinary identifier everywhere else.
+    GO_RANGE = SHARED.replace("for (const x of items)", "for (range of items)")
+
+    def test_a_block_fingerprints_the_same_in_two_languages(self):
+        """One keyword table per language, and only the differences count.
+
+        A block with no language-specific keyword in it normalises the same
+        way under every table -- that is the whole basis of pairing two files
+        at all.  The moment a word is a keyword in the language that owns it,
+        it is *kept* there and folded elsewhere, so the Go `for range items` and
+        the plain `for (const x of items)` are no longer the same block.  With
+        one shared table for everything they would have been.
+        """
+        from analyzer.clones import fingerprint, keywords_for
+
+        for language in ("go", "csharp", "javascript", "rust"):
+            self.assertEqual(
+                fingerprint(self.SHARED, keywords_for(language)),
+                fingerprint(self.SHARED, keywords_for("go")),
+                f"a shared-word block must agree in {language}",
+            )
+        # `range` belongs to Go, so the tables genuinely disagree about it.
+        self.assertNotEqual(
+            fingerprint(self.GO_RANGE, keywords_for("go")),
+            fingerprint(self.GO_RANGE, keywords_for("csharp")),
+        )
+        # A language with no table of its own gets the shared one.
+        self.assertEqual(
+            fingerprint(self.GO_RANGE, keywords_for("css")),
+            fingerprint(self.GO_RANGE, keywords_for("unknown")),
+        )
+
+    def test_a_language_keeps_its_own_keywords_in_a_parsed_file(self):
+        """`parse_text` names the language, so the table it used is the right one."""
+        from analyzer.clones import fingerprint, keywords_for
+
+        result = parse_text("run.go", self.GO_RANGE)
+        self.assertEqual(result.language, "go")
+        # Exactly the Go table, not the shared one it used to fall back on.
+        self.assertEqual(result.fingerprints, fingerprint(self.GO_RANGE, keywords_for("go")))
+        self.assertNotEqual(
+            result.fingerprints, fingerprint(self.GO_RANGE, keywords_for("javascript"))
+        )
+
+    def test_an_oversized_source_says_it_was_not_fingerprinted(self):
+        """A building with no twins and a building never measured look the same.
+
+        `MAX_SOURCE_BYTES` is a cut, and a cut the reader cannot see is the same
+        as a measurement that found nothing.  The note names the reason.
+        """
+        from analyzer.clones import MAX_SOURCE_BYTES
+
+        body = "def a():\n    return 1\n\n\n" * 20_000
+        self.assertGreater(len(body), MAX_SOURCE_BYTES)
+        result = parse_text("big.py", body)
+        self.assertEqual(result.fingerprints, [])
+        self.assertIn("MAX_SOURCE_BYTES", result.parse_error)
+        # The floor plan is unaffected: the cut is about clones, not about
+        # measuring the file.
+        self.assertGreater(len(result.floors), 100)
+        # A small file says nothing, so a clean parse reads clean.
+        self.assertEqual(parse_text("s.py", "def a():\n    return 1\n").parse_error, "")
 
 
 if __name__ == "__main__":

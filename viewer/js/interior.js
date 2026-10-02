@@ -93,6 +93,67 @@ function makeTextTexture(THREE, text, options = {}) {
   return texture;
 }
 
+/**
+ * How many characters of a file the cut takes, and the shortest first.
+ *
+ * The four caps below used to be a chain of literal numbers -- 14 plates, 18
+ * floors, 12000 characters -- with no order between them, so lowering one could
+ * change what the other two did and nothing said which bound bit. One named
+ * limit per bound, in the order they are applied, with the honest consequence
+ * of each written down beside it (Z-286).
+ */
+export const ROOM_LIMITS = {
+  /** Source characters laid out as walls. The consequence is stated on the wall. */
+  source: 12000,
+  /** Floor plates in the corner model. Each is one rectangle. */
+  floors: 18,
+  /** Floors named on the metadata wall. Over this the list is cut and says so. */
+  plates: 14,
+};
+
+/**
+ * What the interior did not build, as a sentence a reader can check.
+ *
+ * A room that quietly dropped half a file's characters was a room that looked
+ * like the whole file, which is the failure mode this is for: you cannot tell a
+ * faithful interior from a truncated one by looking at it. So the cut is not
+ * silent. The bound that bit is named, the number it was cut to and the number
+ * it was cut from are both in the sentence, and the sentence is on the wall as
+ * its own plate -- not a line on the metadata wall, which is the one place a
+ * reader is already looking at something else.
+ *
+ * `null` when nothing was cut, which is the common case, and `null` prints no
+ * plate: an empty disclosure is noise.
+ */
+export function cutReport(counts) {
+  const parts = [];
+  if (counts.sourceWanted > counts.source) {
+    parts.push(`source stops at ${counts.source} of ${counts.sourceWanted} characters`);
+  }
+  if (counts.platesWanted > ROOM_LIMITS.plates) {
+    parts.push(`${ROOM_LIMITS.plates} of ${counts.platesWanted} floors in the corner model`);
+  }
+  if (counts.namesWanted > ROOM_LIMITS.floors) {
+    parts.push(`${ROOM_LIMITS.floors} of ${counts.namesWanted} floors named`);
+  }
+  if (counts.floorsWanted > counts.floors) {
+    parts.push(`${counts.floors} storeys of ${counts.floorsWanted}`);
+  }
+  // Which sizing clamp bound, when one did. A room whose ceiling is the clamp
+  // rather than the building's own storey height is not a scaled room, and the
+  // sentence has to say which of the two it is.
+  const bound = [];
+  if (counts.clamped) {
+    if (counts.clamped.half) bound.push('plan widened to the walkable minimum');
+    if (counts.clamped.deep) bound.push('room deepened to the walkable minimum');
+    if (counts.clamped.storey) {
+      bound.push(`ceiling at the storey clamp, not ${counts.rawStoreyHeight.toFixed(1)} m`);
+    }
+  }
+  if (bound.length) parts.push(bound.join('; '));
+  return parts.length ? parts.join('  ·  ') : null;
+}
+
 export class Interior {
   constructor(THREE, source, renderer) {
     this.THREE = THREE;
@@ -106,7 +167,15 @@ export class Interior {
     this.sourceText = '';
     this.cache = new Map();
     this.walk = null;
-    this.room = { width: 34, depth: 26, height: 6.4 };
+    // Replaced per building by `_sizeRoom` -- the room is the building's own
+    // footprint and storey height (Z-286). These are the clamp values, kept so
+    // `this.room` is a real object before the first room is built and so a
+    // reader of the class can see what the floor of it is.
+    this.room = { width: 14, depth: 20, height: 3.2, floors: 2 };
+    // The four bounds and what they cost on the last build. `null` when nothing
+    // was cut, which is the honest answer for a small file.
+    this.notBuilt = null;
+    this.cut = null;
   }
 
   get active() {
@@ -121,6 +190,19 @@ export class Interior {
     this.sourceText = blob;
     this.floorIndex = 0;
     this.walk = walkCamera;
+    // Sized FIRST, so `_buildRoom` can hang the disclosure plate on a wall it is
+    // about to build, and so `this.notBuilt` describes the room being built
+    // rather than the previous one. Getting this order wrong is exactly how the
+    // tallest file's room ended up carrying the shortest file's disclosure.
+    const [bx, bz, bw, bh] = this.source.manifest.bounds;
+    this._sizeRoom(building, Math.max(bw, bh) || 1000);
+    this.notBuilt = cutReport(this.cut);
+    this.room.fromBuilding = {
+      width: building.width,
+      depth: building.depth,
+      height: building.height,
+      floors: building.floors,
+    };
     this._buildRoom(building);
     this.cache.set(building.id, { detail, blob });
     while (this.cache.size > CACHE_LIMIT) {
@@ -130,9 +212,73 @@ export class Interior {
     return detail;
   }
 
+  /**
+   * Size the room from the BUILDING (Z-286).
+   *
+   * One fixed room -- 34 x 26 x 6.4 m -- was drawn whatever the file, so a
+   * nine-storey 190 m tower and a single-storey warehouse got the same shed and
+   * the interior of a tower showed a room one storey tall with a third of its
+   * walls blank. The room is now the building's own footprint, its own storey
+   * height, and as many storeys as the building has up to the limit.
+   *
+   * The clamps are the honest ones and they are SCALED, not fixed: a room has
+   * to be big enough to walk into, and "big enough" is a function of the city,
+   * not the number 14. `minHalf`/`minDeep`/`minStorey` are therefore fractions
+   * of the city's own span, so a 3,200 m city does not get a room the size of a
+   * suburban terrace and every building above the floor scales with its own
+   * dimensions.
+   *
+   * `span` is the city's, which the room has to know about; `this.building`
+   * carries the record the disclosure is written from.
+   */
+  _sizeRoom(building, span) {
+    const storeys = Math.max(2, building.floors || 2);
+    const minHalf = Math.max(6, span * 0.02);
+    const minDeep = Math.max(9, span * 0.03);
+    // A storey is 3.2 m to 6 m. Below 3.2 there is no room; above 6 there is no
+    // storey, and a layout that says so has drawn a monolith, not a building.
+    const minStorey = 3.2;
+    const maxStorey = 6;
+    this.storeyCount = Math.min(ROOM_LIMITS.floors, storeys);
+    this.roomWidth = Math.max(minHalf, (building.width || 8) * 0.9);
+    this.roomDepth = Math.max(minDeep, (building.depth || 8) * 0.9);
+    // The storey height the BUILDING is drawn at, so the room and the massing
+    // outside it are in the same metres -- bounded, and the bound recorded.
+    const raw = (building.height || 12) / Math.max(1, storeys);
+    this.storeyHeight = Math.min(maxStorey, Math.max(minStorey, raw));
+    this.roomHeight = this.storeyHeight;
+    // The counts behind the disclosure: what each bound was asked for, what it
+    // was given, and which of the sizing clamps bound. A room that hit every
+    // clamp is a room that is the clamp, not the building, and it says so.
+    this.cut = {
+      source: Math.min(ROOM_LIMITS.source, this.sourceText.length),
+      sourceWanted: this.sourceText.length,
+      platesWanted: this.floors.length,
+      namesWanted: this.floors.length,
+      floorsWanted: storeys,
+      floors: this.storeyCount,
+      rawStoreyHeight: raw,
+      clamped: {
+        half: (building.width || 8) * 0.9 < minHalf,
+        deep: (building.depth || 8) * 0.9 < minDeep,
+        storey: raw < minStorey || raw > maxStorey,
+      },
+    };
+  }
+
   _buildRoom(building) {
     const THREE = this.THREE;
-    const { width, depth, height } = this.room;
+    // The sized values, published onto `this.room` before anything is built, so
+    // every mesh AND `_placeCamera` read the same numbers. Reading `this.room`
+    // before it was assigned is how every wall in the room ended up a
+    // NaN-sized plane, and how the camera ended up in the previous building.
+    const width = this.roomWidth;
+    const depth = this.roomDepth;
+    const height = this.roomHeight;
+    this.room.width = width;
+    this.room.depth = depth;
+    this.room.height = height;
+    this.room.floors = this.storeyCount;
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x05070c);
     scene.add(new THREE.AmbientLight(0xffffff, 0.9));
@@ -227,7 +373,7 @@ export class Interior {
     // definition is branch-heavy, and is as wide as its share of the lines, so
     // the model says which floors carry the building before any is read.
     this.plates = [];
-    const plateCount = Math.max(1, Math.min(this.floors.length, 14));
+    const plateCount = Math.max(1, Math.min(this.floors.length, ROOM_LIMITS.plates));
     const maxLoc = Math.max(1, ...this.floors.slice(0, plateCount).map((f) => f.loc || 0));
     for (let i = 0; i < plateCount; i++) {
       const floor = this.floors[i];
@@ -247,6 +393,29 @@ export class Interior {
       this.plates.push(plate);
     }
 
+    // ---- What this room did not build, as a plate on the wall (Z-286).
+    //
+    // Its own plate, and not a line on the metadata wall, because the metadata
+    // wall is the one place the reader is looking at something else. Amber, the
+    // same amber as the floor you are standing on, so it is unmistakably part of
+    // the room's own reading rather than part of its furniture.
+    if (this.notBuilt) {
+      this.cutWall = new THREE.Mesh(
+        new THREE.PlaneGeometry(depth * 0.62, 1.5),
+        new THREE.MeshBasicMaterial({
+          map: makeTextTexture(THREE, `this room does not show everything\n${this.notBuilt}`, {
+            width: 1024,
+            height: 220,
+            colour: '#ffb347',
+          }),
+          transparent: true,
+        })
+      );
+      this.cutWall.rotation.y = -Math.PI / 2;
+      this.cutWall.position.set(width / 2 - 0.04, Math.min(height - 1.2, 2.4), 0);
+      scene.add(this.cutWall);
+    }
+
     this.scene = scene;
     this.camera = new THREE.PerspectiveCamera(68, 16 / 9, 0.1, 300);
     this._placeCamera();
@@ -255,7 +424,7 @@ export class Interior {
   _floorText() {
     const floor = this.floors[this.floorIndex];
     if (!floor) {
-      return this.sourceText.slice(0, 12000) || 'No source available for this building.';
+      return this.sourceText.slice(0, ROOM_LIMITS.source) || 'No source available for this building.';
     }
     const slice = this.sourceText.slice(floor.srcOffset, floor.srcOffset + floor.srcLength);
     const header = [
@@ -291,11 +460,13 @@ export class Interior {
       lines.push('', `parsed with ${building.parseConfidence} confidence`);
     }
     lines.push('', 'floors      plates: purple class · blue function · teal method · grey heading · orange 15+ branches');
-    this.floors.slice(0, 18).forEach((floor, index) => {
+    this.floors.slice(0, ROOM_LIMITS.floors).forEach((floor, index) => {
       const marker = index === this.floorIndex ? '>' : ' ';
       lines.push(`${marker} ${source.s(floor.name)}`);
     });
-    if (this.floors.length > 18) lines.push(`  \u2026 ${this.floors.length - 18} more`);
+    if (this.floors.length > ROOM_LIMITS.floors) {
+      lines.push(`  … ${this.floors.length - ROOM_LIMITS.floors} more`);
+    }
     lines.push('', '[ ] change floor    E or Esc leave');
     return lines.join('\n');
   }
@@ -331,9 +502,17 @@ export class Interior {
 
   _placeCamera() {
     if (!this.camera) return;
-    // Stand back from the code wall so a useful width of text is in view.
-    this.camera.position.set(2.5, 1.75, 8.5);
-    this.camera.lookAt(0, 1.9, -this.room.depth / 2);
+    // Stand back from the code wall far enough that the WHOLE wall is in view
+    // and no further -- a room sized from its building can be 27 m deep, and a
+    // fixed 8.5 m put the camera in the middle of a room facing a wall two
+    // rooms away. The distance is derived from the wall's own width, so the
+    // framing is the same for every room and the wall always fills the view.
+    const { width, depth, height } = this.room;
+    const half = Math.tan((this.camera.fov * Math.PI) / 360) * (depth * 0.5 + 2);
+    const back = Math.max(4, Math.min(depth / 2 - 1.5, (width / 2) / half + 1.2));
+    const eye = Math.min(1.75, height * 0.3);
+    this.camera.position.set(width * 0.06, eye, back);
+    this.camera.lookAt(0, Math.min(height * 0.55, 2.2), -depth / 2);
   }
 
   movePlayer(dx, dz) {
