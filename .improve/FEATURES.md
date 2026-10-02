@@ -862,7 +862,7 @@ ordering is by that value descending, ties by ID.
 - **Intent:** Six functions and one constant are shipped and unit-tested but no pipeline ever calls them, so `folder_authors` proves a `many_cooks` claim the analyzer cannot make and `CBD_DENSITY_MULTIPLE` describes a bar that is never applied.
 - **Acceptance criteria:** 1. Each of the six is either called from `analyzer/` (with a test asserting the value reaches `manifest.json`) or deleted with its test; 2. after the change `grep -rn "CBD_DENSITY_MULTIPLE\|def folder_authors\|def folder_recent_authors\|def parse_data" analyzer/` returns nothing, or every hit has a production caller; 3. `metrics.district_ownership_gini:1069` stops recomputing what `owners.finalize_owners:355` already stored, or the duplication is stated in its docstring.
 - **Verification method:** `python3 -m unittest discover -s tests -p 'test_*.py'` (new `tests/test_deeper.py::DeadCodeTests::test_no_analyzer_function_is_only_called_by_tests`)
-- **Effort:** S    **Risk:** med    **Depends on:** IMP-046    **Depends on:** IMP-046
+- **Effort:** S    **Risk:** med    **Depends on:** IMP-028 (absorbs merged IMP-046)
 - **Priority score:** 15  (3 × 5 ÷ 1)
 
 ### IMP-041 — Carry all twelve fields when an HTML page's inline script is lifted
@@ -1425,7 +1425,7 @@ ordering is by that value descending, ties by ID.
 - **Intent:** 23 of 461 tests assert an exit code, none covers every gate condition, and a rename in the `stats --json` payload is a silent breaking change for anyone scripting against it.
 - **Acceptance criteria:** 1. A table-driven test in `tests/test_cli.py` runs every key of `report.TOTAL_KEYS` (26 keys today) through `evaluate_gates` on a purpose-built analysis and asserts both `gate.failures` and `gate.unevaluated`. 2. A separate case asserts an unrecognised name produces a non-empty `unevaluated` rather than a silent pass. 3. A test pins the full key set of the `stats --json` payload (derived from the code, with `flags` pinned at `tests/test_cli.py:141-146`), so renaming one key fails the suite.
 - **Verification method:** `python3 -m unittest discover -s tests -p 'test_cli.py'` and `python3 -m unittest discover -s tests -p 'test_deeper.py'`
-- **Effort:** M    **Risk:** low    **Depends on:** IMP-097    **Depends on:** IMP-010
+- **Effort:** M    **Risk:** low    **Depends on:** IMP-010 (absorbs merged IMP-097)
 - **Priority score:** 10  (4 × 5 ÷ 2)
 - **Notes:** Corrected: `TOTAL_KEYS` holds 26 keys today, not 23 conditions. The unknown-condition *exit code* is IMP-004's; this item only pins the payload shape.
 
@@ -1602,7 +1602,7 @@ ordering is by that value descending, ties by ID.
 - **Intent:** the analyzer is not importable outside `zion.py`, and the published Pages artifact gives no indication which Zion built it — with no packaging, `git clone` is the whole install story.
 - **Acceptance criteria:** 1. `pyproject.toml` declares `name = "zion"`, `requires-python = ">=3.9"`, `py-modules = ["zion"]` and `[project.scripts] zion = "zion:main"`, with **no** runtime dependency list. 2. `vendor/__init__.py` exists, so `cd /tmp && PYTHONPATH=<repo> python3 -c "import analyzer.crypto"` exits 0. 3. `python3 zion.py --version` exits 0 printing a `\d+\.\d+` version and the same string appears in the generated `manifest.json`. 4. `python3 -m unittest discover -s tests -p 'test_*.py'` still passes unchanged on 3.9.
 - **Verification method:** `python3 -m unittest discover -s tests -p 'test_*.py'` plus a new `tests/test_packaging.py` that runs the import and `--version` checks in a subprocess; then `python3 zion.py selftest --check && python3 zion.py build . -o .improve/artifacts/demo-city`
-- **Effort:** M    **Risk:** med    **Depends on:** IMP-110    **Depends on:** none
+- **Effort:** M    **Risk:** med    **Depends on:** none    **Depends on:** none
 - **Priority score:** 8  (4 × 4 ÷ 2)
 - **Notes:** Dependency on the deleted IMP-110 (ruff config) removed - this item creates `pyproject.toml` for packaging only, with no tool configuration in it.
 
@@ -1791,7 +1791,7 @@ ordering is by that value descending, ties by ID.
 - **Intent:** A committed credential has no representation in the city at all, and the one secret this repo is known to publish leaks through `walk.py` into `out/f/0.src`.
 - **Acceptance criteria:** 1. a finding is file + line + marker *category* only — never the matched text, never the value — and every emitted name goes through `StringTable` so a locked city reveals nothing; 2. the pattern set is a short allowlisted list shipped in the source, with its false-positive behaviour stated in the legend row; 3. the new flag is a new appended bit with bit 31 reserved and no existing bit reordered; 4. the new legend id has exactly one `LEGEND_KEYS` row.
 - **Verification method:** `python3 -m unittest discover -s tests -p 'test_*.py'` (new `tests/test_health.py::test_a_secret_is_reported_by_category_and_never_by_value`), then `python3 zion.py selftest --check`
-- **Effort:** L    **Risk:** high    **Depends on:** IMP-059    **Depends on:** IMP-059
+- **Effort:** L    **Risk:** high    **Depends on:** none
 - **Priority score:** 4  (4 × 3 ÷ 3)
 
 ### IMP-090 — Ship a colour-blind-safe palette alongside the archetype colours
