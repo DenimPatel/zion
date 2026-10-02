@@ -419,7 +419,7 @@ Two sources of truth disagree, five caps fire silently, four fields are written 
 - **Size:** S (≤1h)
 - **Risk:** `Geometry must stay byte-identical between plain and encrypted builds` — untouched, since `source` is a path pointer in a JSON record and not geometry; `f/*.src` stays inside the encrypted scope (`analyzer/crypto.py:155`).
 - **Acceptance:** a named new `test_no_source_leaves_no_dangling_src_pointer` in `tests/test_emit.py::EmitTests` that builds with `include_source=False` and asserts (a) every `f/*.json` record's `source` is `""`, (b) no `f/*.src` file exists in the output, and (c) a plain `include_source=True` build is byte-identical to today's output for the same repo.
-- **Status:** `todo`
+- **Status:** `done` — landed as IMP-031: a `--no-source` city now writes no `f/<id>.src` at all and every `d/<id>.json` record carries `"source": ""`, so entering an interior no longer fetches a file that was never written. **`source` changes value for `--no-source` builds only** — a consumer that fetched `record.source` unconditionally must check it for a non-empty string first, which is what `viewer/js/interior.js` and `loader.js::source` already do; a full-source city is byte-identical to before. Acceptance present: test test_no_source_leaves_no_dangling_src_pointer
 - **Supersedes:** Z-093
 
 ### Z-216 — Six of the thirty-eight "why this row is blind" keywords can never match any note the analyzer writes
@@ -1884,7 +1884,7 @@ Playwright resolves from the global `@playwright/mcp` install, so the `export PA
 
 ### The artifact list
 
-Always written: `city.json`, `d/<districtId>.json`, `f/<id>.json`, `f/<id>.src` (empty when `--no-source`), `index.json`, `ext.bin`, `strings.bin`, and — when there are cross-folder bridges or import edges — `bridges.json` and `imports.json`. With `--track-history` (the default): `summary.json`, `census.json`. With `--single-file`: `city.html`, which inlines the viewer and all of the above.
+Always written: `city.json`, `d/<districtId>.json`, `f/<id>.json`, `index.json`, `ext.bin`, `strings.bin`, and — when there are cross-folder bridges or import edges — `bridges.json` and `imports.json`. Written with source only: `f/<id>.src`, which is absent entirely under `--no-source` — every record's `source` is then `""` — and is written but empty for a binary or zero-byte file. With `--track-history` (the default): `summary.json`, `census.json`. With `--single-file`: `city.html`, which inlines the viewer and all of the above.
 
 ### The rules a new item must follow
 

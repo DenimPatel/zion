@@ -563,6 +563,102 @@ class EmitTests(TempRepoCase):
         )
 
 
+class NoSourcePointerTests(TempRepoCase):
+    """A building record may only name a payload the build actually wrote.
+
+    `--no-source` writes no `f/<id>.src` at all, and the viewer fetches whatever
+    a record's `source` names (`viewer/js/interior.js`), so a record that kept
+    the pointer under `--no-source` turned every interior into a 404.
+    """
+
+    def _repo(self, name: str) -> str:
+        """A repo with the two shapes whose blob is empty even with source: a
+        binary monument and a zero-byte file."""
+        repo = make_repo(self.scratch(f"{name}-repo"))
+        with open(os.path.join(repo, "logo.png"), "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n\x00\x00binary monument\x00")
+        _write(repo, "alpha/empty.py", "")
+        git_commit(repo, "a monument and an empty file")
+        return repo
+
+    def _build(self, name: str, **kwargs):
+        return self.build_city(self._repo(name), out_dir=os.path.join(self._tmp, name), **kwargs)
+
+    @staticmethod
+    def _records(out_dir: str) -> list[dict]:
+        records = []
+        for chunk in sorted(os.listdir(os.path.join(out_dir, "d"))):
+            records.extend(read_json(os.path.join(out_dir, "d", chunk))["buildings"])
+        return records
+
+    @staticmethod
+    def _src_names(out_dir: str) -> list[str]:
+        floors = os.path.join(out_dir, "f")
+        return sorted(n for n in os.listdir(floors) if n.endswith(".src"))
+
+    def test_no_source_leaves_no_dangling_src_pointer(self):
+        repo = self._repo("pair")
+        full = self.build_city(repo, out_dir=os.path.join(self._tmp, "full"))[2]
+        withheld = self.build_city(
+            repo, out_dir=os.path.join(self._tmp, "withheld"), include_source=False
+        )[2]
+
+        # Not vacuous: the same repo, built with source, does advertise and does
+        # write -- every one of those names resolves to a file on disk.
+        pointed = {b["source"] for b in self._records(full.out_dir) if b["source"]}
+        self.assertTrue(pointed)
+        for source in pointed:
+            self.assertTrue(
+                os.path.exists(os.path.join(full.out_dir, *source.split("/"))), source
+            )
+
+        # The withheld city: no record names a payload, and none exists.
+        self.assertEqual(
+            {b["source"] for b in self._records(withheld.out_dir)}, {""}
+        )
+        self.assertEqual(self._src_names(withheld.out_dir), [])
+        self.assertEqual(load_manifest(withheld.out_dir)["meta"]["sourceMode"], "none")
+
+    def test_a_full_source_city_points_only_at_blobs_it_wrote(self):
+        _analysis, _layout, result = self._build("full")
+        records = self._records(result.out_dir)
+        named = {b["source"] for b in records if b["source"]}
+        # A pointer means a non-empty file, and every non-empty file is named
+        # by exactly one record: the two sides are the same set, so neither can
+        # drift without this failing.
+        self.assertEqual(named, {f"f/{n[:-4]}.src" for n in self._src_names(result.out_dir)
+                                 if os.path.getsize(os.path.join(result.out_dir, "f", n))})
+        # The zero-byte and binary buildings keep the empty `.src` that makes
+        # the viewer's fetch path uniform, and still advertise nothing.
+        empty = [n for n in self._src_names(result.out_dir)
+                 if not os.path.getsize(os.path.join(result.out_dir, "f", n))]
+        self.assertEqual(len(empty), 2)
+        unpointed = [b for b in records if not b["source"]]
+        self.assertEqual(len(unpointed), 2)
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        self.assertEqual(sorted(strings[b["name"]] for b in unpointed), ["empty.py", "logo.png"])
+
+    def test_the_pointer_is_decided_by_the_manifests_source_mode(self):
+        from analyzer import emit
+
+        analysis, layout, result = self._build("modes")
+        meta = load_manifest(result.out_dir)["meta"]
+        self.assertEqual(meta["sourceMode"], "full")
+        record = next(r for r in analysis.files if not r.is_binary and r.size > 0)
+        index = emit._building_order(analysis, layout)[record.rel]
+
+        # The record alone cannot decide: only `meta.sourceMode` moves it.
+        self.assertEqual(
+            emit._building_record(index, record, emit.StringTable(), 0, meta)["source"],
+            f"f/{index}.src",
+        )
+        withheld = dict(meta, sourceMode="none")
+        self.assertEqual(
+            emit._building_record(index, record, emit.StringTable(), 0, withheld)["source"],
+            "",
+        )
+
+
 class SingleFileTests(TempRepoCase):
     def test_single_file_inlines_everything(self):
         repo = make_repo(self.scratch())

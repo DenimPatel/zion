@@ -389,6 +389,12 @@ and the zombie and revert marks;
   `index.json`, `imports.json`, `bridges.json`, `summary.json` and `census.json`, which carry geometry, ids,
   counts and HMAC-keyed paths rather than names. Don't add a new plaintext name table and call it a
   consequence — `ext.bin` needed a reason and got one; a second one needs its own.
+- A building record's `source` names a payload **only when this build wrote it**, and
+  `meta.sourceMode` is what decides that (`analyzer/emit.py::_source_pointer` reads it; it is not a
+  field published for nobody). Under `--no-source` there are no `f/<id>.src` files at all and every
+  record carries `"source": ""` — the same value a binary or zero-byte file has always carried, so
+  a reader must test the string before fetching it, exactly as `loader.js::source` does. A record
+  naming a file the emitter withheld is a 404, not a format variation.
 - Nothing about the repository may reach `summary.json`, `imports.json` or `city.json` in plaintext under `--encrypt`:
   edges are building ids, summaries are HMAC-keyed, names go through the string table.
 - Streets are `[x, y, w, h, class]` and regions carry `level`; anything drawn on the ground (district

@@ -5845,14 +5845,19 @@ async function runSelfTest() {
 
   // 2. Entering a building shows its floors and its source.
   const withFloors = context.resident.find((b) => b.floors > 0 && b.source);
-  if (withFloors && state.source.locked) {
-    // The source is inside the encrypted payload, so a locked city genuinely
-    // cannot build a room to read. That is an assertion this city cannot
-    // evaluate, not a defect in it: reported as skipped, with the reason, the
-    // same way `city-hall-folders-resolve` is. A false red here would train a
-    // reader to ignore red.
+  // Two kinds of city cannot evaluate the six interior steps below: a locked
+  // one, whose source is inside the encrypted payload, and one built with
+  // `--no-source`, which carries `source: ""` in every record and so has no
+  // building to enter at all. Neither is a defect in the city, so both report
+  // the six steps as skipped, with the reason that says which. A false red
+  // here would train a reader to ignore red.
+  const anySource = context.resident.some((b) => b.source);
+  const cannotEnter = withFloors && state.source.locked
+    ? 'skipped: the city is locked and its source is in the encrypted payload'
+    : (!anySource ? 'skipped: this city carries no source, so there is no building to enter' : null);
+  if (cannotEnter) {
     for (const step of ['interior-open', 'interior-floors', 'interior-source', 'interior-texture', 'interior-floor-change', 'interior-exit']) {
-      check(step, true, 'skipped: the city is locked and its source is in the encrypted payload');
+      check(step, true, cannotEnter);
     }
   } else if (withFloors) {
     const entered = await settled('enter-interior', enterInterior(withFloors));
@@ -7632,13 +7637,23 @@ async function runSelfTest() {
 
     // The loading overlay keeps its "Building the city…" text in the
     // accessibility tree for the length of the fade unless `visibility` goes
-    // with it -- so this is read here, well after the 400ms fade, or it would
-    // pass on the overlay still being there.
+    // with it. So this asks what `#loading.done` resolves to once the fade is
+    // over, by suspending the transition for the read rather than by hoping
+    // enough wall clock has passed: the flip is `visibility 0s linear 0.4s`, so
+    // a sample taken mid-fade reads `visible` on a city behaving exactly as
+    // specified and the length of the run decides the verdict. Asked the other
+    // way round -- drop `visibility: hidden` from the rule and the same read
+    // says `visible` and goes red, which is the failure it exists to catch.
     const loadingNode = document.getElementById('loading');
-    check('loading-leaves-the-a11y-tree',
-      !loadingNode || !loadingNode.classList.contains('done')
-        || getComputedStyle(loadingNode).visibility === 'hidden',
-      `#loading ${getComputedStyle(loadingNode || document.body).visibility}`);
+    const loadingFaded = Boolean(loadingNode && loadingNode.classList.contains('done'));
+    const loadingFade = loadingFaded ? getComputedStyle(loadingNode).transitionDuration.split(',')[0].trim() : '';
+    if (loadingFaded) loadingNode.style.transition = 'none';
+    const loadingVisibility = loadingFaded ? getComputedStyle(loadingNode).visibility : '';
+    if (loadingFaded) loadingNode.style.transition = '';
+    check('loading-leaves-the-a11y-tree', !loadingFaded || loadingVisibility === 'hidden',
+      loadingFaded
+        ? `#loading ${loadingVisibility} once its ${loadingFade} fade is over`
+        : '#loading never faded out, so there is nothing to leave the a11y tree');
 
     // A control with no label is a control with no name: invisible to a screen
     // reader and unlabelled on the page. Every one of the HUD's own inputs has
@@ -7821,10 +7836,19 @@ async function runSelfTest() {
       && city.group.getObjectByName('street-name-plates').count === (manifest.streetNames || []).length,
       `${(city.group.getObjectByName('street-name-plates') || {}).count} road names on plates`);
 
+    // `room.fromBuilding` is set only when a room has been built, so a run that
+    // never entered one -- a locked city, or one built with `--no-source`, whose
+    // six interior steps are skipped above -- has nothing to compare the room
+    // against. Reading it unguarded threw and aborted the rest of the run on
+    // both; here it skips with its reason instead, the way
+    // `interior-cut-disclosed` below already accepts "no interior built".
+    const roomFrom = context.interior.room.fromBuilding;
     check('interior-room-scales-with-building',
-      context.interior.room.width !== 34 && context.interior.room.fromBuilding.width !== undefined,
-      `room ${context.interior.room.width.toFixed(1)}x${context.interior.room.depth.toFixed(1)}`
-      + `x${context.interior.room.height.toFixed(1)} m`);
+      !roomFrom || (context.interior.room.width !== 34 && roomFrom.width !== undefined),
+      roomFrom
+        ? `room ${context.interior.room.width.toFixed(1)}x${context.interior.room.depth.toFixed(1)}`
+          + `x${context.interior.room.height.toFixed(1)} m`
+        : 'skipped: no interior was built, so the room was never sized from a building');
 
     // The cut is disclosed, and the disclosure is a sentence on a wall rather
     // than a shape you can only tell apart by looking. `cut` is `null` when

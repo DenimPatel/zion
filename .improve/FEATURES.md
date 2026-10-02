@@ -68,7 +68,7 @@ ordering is by that value descending, ties by ID.
 | ID | Title | Category | Effort | Score | Status |
 |---|---|---|---|---|---|
 | [IMP-001](#imp-001) | Never inline the contents of a symlink target into the published city | security    **Type:** bug-fix | S | 25 | TODO |
-| [IMP-031](#imp-031) | Stop writing a `f/<id>.src` pointer into a `--no-source` city | code-health    **Type:** bug-fix | S | 25 | TODO |
+| [IMP-031](#imp-031) | Stop writing a `f/<id>.src` pointer into a `--no-source` city | code-health    **Type:** bug-fix | S | 25 | IN-PROGRESS |
 | [IMP-032](#imp-032) | Make `finalize_clones` idempotent | code-health    **Type:** bug-fix | S | 25 | TODO |
 | [IMP-033](#imp-033) | Close an unclosed markdown fence instead of hiding the file's tail | code-health    **Type:** bug-fix | S | 25 | TODO |
 | [IMP-061](#imp-061) | Dispose `customDepthMaterial` in `disposeGroup` | robustness    **Type:** bug-fix | S | 25 | TODO |
@@ -209,7 +209,7 @@ ordering is by that value descending, ties by ID.
 
 - Stop writing a `f/<id>.src` pointer into a `--no-source` city
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** code-health    **Type:** bug-fix
 - **Area / files:** `analyzer/emit.py:2602-2603` (`_includes_source`), `analyzer/emit.py:2441` (`"source": f"f/{index}.src"`), `analyzer/emit.py:2971-2977` (the write loop that skips the blob), `analyzer/emit.py:2029` (`meta.sourceMode`), `viewer/js/interior.js:118` (the 404 fetch), `docs/FEATURES.md:414` (Z-215)
 - **Intent:** A reader who enters any interior of a `--no-source` city gets a 404 for `f/<id>.src`, because the record advertises a file the emitter deliberately never wrote.

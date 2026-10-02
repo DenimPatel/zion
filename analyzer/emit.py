@@ -2302,6 +2302,7 @@ def _building_record(
     record: FileMetrics,
     strings: StringTable,
     district_id: int,
+    meta: dict,
     placed=None,
     top_churn: frozenset[str] = frozenset(),
     order: dict[str, int] | None = None,
@@ -2444,7 +2445,7 @@ def _building_record(
         "footprint": round(record.footprint, 2),
         "plate": round(record.logical_loc / len(record.floors), 1) if record.floors else None,
         "detail": f"f/{index}.json",
-        "source": f"f/{index}.src" if _includes_source(record) else "",
+        "source": _source_pointer(index, record, meta),
     }
 
 
@@ -2607,6 +2608,25 @@ def _baseline_height(record: FileMetrics) -> float | None:
 
 def _includes_source(record: FileMetrics) -> bool:
     return not record.is_binary and record.size > 0
+
+
+def _source_pointer(index: int, record: FileMetrics, meta: dict) -> str:
+    """The ``f/<id>.src`` this building advertises, or ``""`` when it has none.
+
+    ``meta.sourceMode`` is the build's own account of whether it wrote source at
+    all, so the pointer reads it instead of the record alone: what the emitter
+    writes is the truth about the city, and a record naming a payload the build
+    withheld is a pointer to a file that is not there -- ``viewer/js/interior.js``
+    fetches whatever this names, once per interior entered, so every interior of
+    a ``--no-source`` city was a 404.
+
+    ``""`` is the value this key already carries for a binary or zero-byte file,
+    and the viewer reads it as "no source here" (``loader.js::source`` returns
+    without a request) rather than as a path.
+    """
+    if meta["sourceMode"] != "full" or not _includes_source(record):
+        return ""
+    return f"f/{index}.src"
 
 
 def _floor_payload(record: FileMetrics, strings: StringTable) -> tuple[dict, bytes]:
@@ -2866,7 +2886,8 @@ def emit_city(
         district_id = district_order[key]
         records = [
             _building_record(
-                building_index[m.rel], m, strings, district_id, placement.get(m.rel), top_churn, building_index
+                building_index[m.rel], m, strings, district_id, manifest["meta"],
+                placement.get(m.rel), top_churn, building_index,
             )
             for m in sorted(members, key=lambda f: f.rel)
         ]
@@ -2983,8 +3004,12 @@ def emit_city(
         if blob and options.include_source:
             source_bytes += len(blob)
             writes.append((f"f/{index}.src", blob, True, f"f/{index}.src"))
-        elif not blob:
+        elif not blob and options.include_source:
             # Emit an empty source file so the viewer's fetch path is uniform.
+            # For a genuinely sourceless file, never for a withheld build: under
+            # `--no-source` this writes nothing at all, which is what
+            # `meta.sourceMode` reports and what `_source_pointer` reads, so no
+            # record in such a city names an `f/<id>.src`.
             writes.append((f"f/{index}.src", b"", True, f"f/{index}.src"))
 
     strings_plain = strings.to_bytes()
