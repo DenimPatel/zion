@@ -562,6 +562,11 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
         "docCoverage": round(analysis.documented_files / max(1, len(files)), 4),
         "flags": {k: v for k, v in flags.to_dict().items() if k != "notes"},
         "notes": list(flags.notes),
+        # The paths this city drew behind a symlink and never read (IMP-001).
+        # Named here because this is the artifact that writes repository paths
+        # in the clear: the note in `city.json` cannot, since
+        # `manifest.flags.notes` is plaintext in every build.
+        "symlinks": sorted(f.rel for f in files if f.is_symlink),
         "rules": arch.rules if arch is not None else "",
         "totals": totals(analysis),
         "hotspots": [
@@ -950,6 +955,17 @@ def render_markdown(report: dict) -> str:
     if experts_cap and experts_cap["dropped"]:
         add(f"- {cut_line(experts_cap, 'name')} That cap is per folder, summed over the "
             f"{len(report['districtTable'])} folders above.")
+        add("")
+    if report.get("symlinks"):
+        add("## Symlinks")
+        add("")
+        add(f"{len(report['symlinks'])} path(s) in this repository cross a symlink -- the path itself, "
+            "or a directory above it -- and are drawn as buildings that are never read: what a link "
+            "points at can live outside this repository, so nothing behind one is measured or quoted. "
+            "`git ls-files -s` lists mode `120000` entries, which is where the links themselves are.")
+        add("")
+        for rel in report["symlinks"]:
+            add(f"- `{rel}`")
         add("")
     if report["notes"]:
         add("## Notes")

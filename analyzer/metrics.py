@@ -457,6 +457,12 @@ class FileMetrics:
     is_clone: bool = False
     hidden_coupling: list[tuple[str, int]] = field(default_factory=list)  # (other rel, co-commits)
     is_hidden_coupling: bool = False
+    # A tracked symlink, measured once by `walk._classify` and copied here so no
+    # reader has to ask the filesystem again: the link is drawn as a building, but
+    # its target is not this repository's content and is never opened (IMP-001).
+    # Append-only, default False, so a record built without the walk still lays
+    # out; `deps.finalize_deps` and `architecture._read` are its readers.
+    is_symlink: bool = False
 
     @property
     def weight(self) -> float:
@@ -693,6 +699,7 @@ def analyze(
             footprint_d=_footprint_d,
             doc_ratio=doc_ratio,
             lit_windows=lit,
+            is_symlink=entry.is_symlink,
             parse_confidence=result.confidence,
             parse_error=result.parse_error,
             confidence={"size": "high", "symbols": result.confidence, "docs": result.confidence},
@@ -750,6 +757,7 @@ def analyze(
         analysis.total_bytes += entry.size
 
     analysis.flags = compute_flags(git)
+    _note_symlinks(analysis)
     assign_code_archetypes(analysis.files)
     if git is not None and git.available:
         for record in analysis.files:
@@ -797,6 +805,37 @@ def analyze(
 
 SOLE_TENANT_SHARE = 0.9
 SOLE_TENANT_MIN_COMMITS = 3
+
+
+def _note_symlinks(analysis: "RepoAnalysis") -> None:
+    """Say, once, that the paths behind this repository's symlinks were never read.
+
+    A link is content the repository owns -- it has a path, a plot and a git
+    history -- while what it points at is not: it is any file the machine
+    building the city can read.  So the building is there and nothing is
+    measured through it, which is a decision a reader has to be told rather
+    than infer from a tower with no floors.  The population is every path that
+    *crosses* a link, not only the links themselves: `link/leak.py` is read
+    through `link` exactly as `link` is read through itself.
+
+    The note carries the count, the reason and where the names are, and no path
+    of its own: `manifest.flags.notes` is a plaintext list in `city.json` in
+    every build, encrypted or not (`viewer/js/main.js::disabledReason` reads it
+    as strings, so it cannot be interned), and CLAUDE.md is explicit that a note
+    naming repository text has to go through the string table.  The names go
+    where a name may go -- `report.build_report`, which prints paths in the
+    clear already, and `emit._floor_payload`'s `symlink` flag beside the interned
+    path in an encrypted payload, which `viewer/js/detail.js` renders.
+    """
+    symlinks = [f for f in analysis.files if f.is_symlink]
+    if not symlinks:
+        return
+    analysis.flags.notes.append(
+        f"{len(symlinks)} path(s) in this repository cross a symlink -- the path itself, or a "
+        "directory above it -- and are drawn as buildings that are never read. What a link points "
+        "at can sit outside this repository, so nothing behind one is measured or inlined into this "
+        "city. They are named in the architect's report, where paths are written in full."
+    )
 
 
 # New-construction window: the newest slice of the repo's own lifetime, floored

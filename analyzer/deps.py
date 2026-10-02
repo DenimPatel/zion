@@ -327,11 +327,17 @@ def _read(path: str, limit: int = 2_000_000) -> str:
 
 
 def _manifests(files) -> tuple[dict[str, set[str]], list[str]]:
-    """Declared names per ecosystem, and the manifest paths that declared them."""
+    """Declared names per ecosystem, and the manifest paths that declared them.
+
+    A symlink named like a manifest is skipped rather than read: a link to some
+    other project's `package.json` would put that project's dependencies in this
+    city's harbour, which is the same leak `walk._classify` stops for source and
+    the same rule it stops it with -- a symlink is drawn, never opened.
+    """
     declared: dict[str, set[str]] = {}
     paths: list[str] = []
     for record in files:
-        if is_vendored(record.rel) or "node_modules/" in record.rel:
+        if is_vendored(record.rel) or "node_modules/" in record.rel or record.is_symlink:
             continue
         name = record.name.lower()
         if name.startswith("requirements") and name.endswith((".txt", ".in")):

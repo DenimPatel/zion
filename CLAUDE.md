@@ -104,7 +104,12 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
 
 - `walk.py` — file enumeration via `git ls-files -z --cached --others --exclude-standard` (one subprocess
   call); `.gitignore` semantics are never reimplemented. `--include-noise` switches to a filesystem walk
-  and marks excluded files as ruins instead of buildings.
+  and marks excluded files as ruins instead of buildings. A path that crosses a
+  symlink is enumerated and drawn but never opened and never measured, because
+  what a link points at can be any file the machine can read and a published city
+  is a public URL; the question is asked of every component between the root and
+  the file rather than of the file's own name, and is exported as
+  `walk.crosses_symlink` for the readers that open a fixed path (IMP-001).
 - `gitmeta.py` — one `git log --numstat` pass produces authorship, churn, recency, and co-change coupling
   for every file in a single pass (not one call per file), plus per-file fix and revert commits from the subject line.
 - `analyzer/parse/` — per-language floor/line extraction: `python_ast` (real AST), `notebook` (cell source

@@ -140,6 +140,7 @@ from dataclasses import dataclass, field
 
 from .clones import WINDOW as CLONE_WINDOW
 from .health import is_vendored
+from .walk import crosses_symlink
 
 RULES_FILES = (".zion/rules.json", "zion.rules.json")
 # The co-change between folders that is worth naming: the strongest few pairs.
@@ -419,10 +420,15 @@ def _patterns(entry) -> list[str]:
 
 
 def load_rules(root: str) -> tuple[dict | None, str, str]:
-    """(rules, path, error). Read-only: the analyzed repository is never written."""
+    """(rules, path, error). Read-only: the analyzed repository is never written.
+
+    A symlinked rules file -- or one reached through a symlinked directory -- is
+    treated as absent rather than followed, like every other tracked path the
+    analyzer opens (IMP-001).
+    """
     for rel in RULES_FILES:
         path = os.path.join(root, rel)
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) or crosses_symlink(root, rel):
             continue
         try:
             with open(path, encoding="utf-8") as fh:
@@ -887,7 +893,14 @@ def _clone_note(analysis, limits: dict[str, float]) -> None:
 
 
 def _read(analysis, record) -> str:
-    """A text file's contents, or "" when it is not text this module can read."""
+    """A text file's contents, or "" when it is not text this module can read.
+
+    A symlink is "" here too: `walk._classify` drew it without reading it, and a
+    README that points somewhere outside the repository has nothing to say about
+    this repository's paths (IMP-001).
+    """
+    if record.is_symlink:
+        return ""
     try:
         with open(os.path.join(analysis.root, record.rel), encoding="utf-8") as fh:
             return fh.read()

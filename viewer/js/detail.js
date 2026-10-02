@@ -273,6 +273,18 @@ export async function renderBuilding(source, id) {
 
   try {
     const detail = await source.detail(building);
+    // A path that crosses a symlink is drawn and never read (analyzer/walk.py's
+    // rule), so it has no floors and no source by design rather than because
+    // the file is empty. The payload says so; say it to the reader too.
+    if (detail.symlink) {
+      root.append(el('h2', { textContent: 'Behind a symlink' }));
+      root.append(el('p', { className: 'hint', textContent:
+        'Nothing was read for this path: it is a symlink, or it sits inside one. A link can point ' +
+        'at any file the machine that built this city could read — ~/.ssh/id_rsa, ~/.aws/credentials, ' +
+        '/etc/passwd — so zion draws the building and never opens what is behind it. The empty floors ' +
+        'and empty source above are that decision, not a broken read. `git ls-files -s` is where the ' +
+        'link itself is recorded.' }));
+    }
     if (detail.floors && detail.floors.length) {
       // Which of the file's own definitions its linked tests name, and which of
       // the rest are complex enough to be worth naming

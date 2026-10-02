@@ -1213,6 +1213,21 @@ authoritative answer with `git ls-files -z --cached --others --exclude-standard`
 mostly cache files (81 instead of 28). `--include-noise` walks the filesystem
 instead and renders the excluded set as ruins.
 
+A path that **crosses a symlink is enumerated and drawn, never read** — the path
+itself, or any directory above it. `git ls-files` lists a tracked link, and both
+`getsize` and `open` resolve one, so a link to `~/.aws/credentials` or
+`/etc/passwd` would put that file's text into `f/<id>.src` — and a published city
+is a public URL. Asking only whether *the file* is a link is not enough, because
+reading `sub/leak.py` means reading it *through* `sub`. So the walker asks the
+question of every component between the root and the file, and a path that
+crosses a link becomes a non-source artefact with **no size at all**: not its
+text, not its line count, and not even the byte count of the link itself, which
+is the length of a path that may sit anywhere on the machine. It gets no source
+payload, and the city's notes say how many were skipped and why. The names live
+where a name may live: `zion report` prints them in full, each such building's
+floor payload carries `symlink: true` beside its path, and the detail view says
+so in words. Nothing behind a link is ever opened, measured or published.
+
 **The viewer** is verified by a scripted pass through every interactive surface,
 because "it renders" is not the same as "it works":
 

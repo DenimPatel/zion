@@ -27,6 +27,7 @@ from .health import _is_code as is_code_file
 from .health import review as health_review
 from .layout import ROAD_NAMES, ROOT_DISTRICT, CityLayout, DistrictLayout, build_layout
 from .metrics import FileMetrics, RepoAnalysis, district_rollup
+from .walk import crosses_symlink
 
 FORMAT = "zion-city"
 VERSION = 1
@@ -1337,7 +1338,9 @@ def _readme_purpose(analysis: RepoAnalysis, layout: CityLayout) -> str:
     A root README first, then one that sits directly in a top-level folder --
     the same preference City Hall gives its Town Halls. The text is repository
     content, so it goes through the string table and is withheld while locked;
-    -1 is the answer when no such README exists.
+    -1 is the answer when no such README exists. One reached through a symlink
+    is skipped rather than read: this heading is the city's own one-line
+    purpose, and what is behind a link is not this repository's text (IMP-001).
     """
     candidates = [
         d.readme_rel for d in layout.districts
@@ -1345,8 +1348,11 @@ def _readme_purpose(analysis: RepoAnalysis, layout: CityLayout) -> str:
     ]
     ranked = sorted(candidates, key=lambda rel: (0 if rel.count("/") == 0 else 1, rel))
     for rel in ranked:
+        path = os.path.join(analysis.root, rel)
+        if crosses_symlink(analysis.root, rel):
+            continue
         try:
-            source = parse_pkg.read_text(os.path.join(analysis.root, rel))
+            source = parse_pkg.read_text(path)
         except OSError:
             continue
         heading = _first_heading(source)
@@ -2613,18 +2619,24 @@ def _floor_payload(record: FileMetrics, strings: StringTable) -> tuple[dict, byt
     if record.is_binary:
         # The path is interned, not written literally: a locked city must not
         # leak a filename through the floor detail file.
-        return (
-            {
-                "id": None,
-                "path": strings.add(record.rel),
-                "language": strings.add(record.language),
-                "binary": True,
-                "bytes": record.size,
-                "srcBytes": 0,
-                "floors": [],
-            },
-            b"",
-        )
+        payload = {
+            "id": None,
+            "path": strings.add(record.rel),
+            "language": strings.add(record.language),
+            "binary": True,
+            "bytes": record.size,
+            "srcBytes": 0,
+            "floors": [],
+        }
+        if record.is_symlink:
+            # A path behind a link has no source of its own, so this is how a
+            # reader tells one building from another with no floors.  It is
+            # here, beside the interned path and inside `f/<id>.json`, because
+            # that file is in `--encrypt`'s scope and `manifest.flags.notes` --
+            # which is plaintext in every build -- cannot name the link (IMP-001).
+            # `viewer/js/detail.js::renderBuilding` reads it; nothing else does.
+            payload["symlink"] = True
+        return payload, b""
 
     try:
         source = parse_pkg.read_text(record.abspath)

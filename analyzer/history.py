@@ -563,7 +563,10 @@ def analyze_revision(root: str, rev: str, include_noise: bool = False, max_build
     scratch = tempfile.mkdtemp(prefix="zion-rev-")
     try:
         _extract(root, sha, scratch)
-        entries = [e for e in (_classify(scratch, rel) for rel in rels) if e is not None]
+        link_cache: dict = {}
+        entries = [
+            e for e in (_classify(scratch, rel, link_cache) for rel in rels) if e is not None
+        ]
         if max_buildings is not None:
             entries = entries[:max_buildings]
         git = read_git_index(root, {e.rel for e in entries}, rev=sha)

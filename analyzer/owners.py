@@ -73,6 +73,7 @@ import re
 
 from .health import _is_code
 from .layout import ROOT_DISTRICT
+from .walk import crosses_symlink
 
 CODEOWNERS_PATHS = ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".gitlab/CODEOWNERS")
 EXPERT_HALF_LIFE_DAYS = 180.0
@@ -292,7 +293,12 @@ def owners_for(rel: str, rules: list[tuple[re.Pattern, list[str]]]) -> list[str]
 def load_codeowners(root: str) -> tuple[str, list[tuple[re.Pattern, list[str]]]]:
     for rel in CODEOWNERS_PATHS:
         path = os.path.join(root, rel)
-        if os.path.isfile(path):
+        # A symlink is not this repository's CODEOWNERS: reading one would
+        # publish an outsider's owner names as this repository's declared
+        # owners, through the same resolution every other file read is stopped
+        # for (IMP-001).  `.github/CODEOWNERS` is one directory deep, so the
+        # question is asked of the whole path and not of the name alone.
+        if os.path.isfile(path) and not crosses_symlink(root, rel):
             try:
                 with open(path, encoding="utf-8", errors="replace") as fh:
                     return rel, parse_codeowners(fh.read())

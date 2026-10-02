@@ -195,15 +195,15 @@ ordering is by that value descending, ties by ID.
 
 - Never inline the contents of a symlink target into the published city
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** security    **Type:** bug-fix
 - **Area / files:** analyzer/walk.py:144-159 (`_classify`), analyzer/walk.py:149 (`os.path.getsize`), analyzer/emit.py:2606-2615 (`_floor_payload` -> `parse_pkg.read_text(record.abspath)`), analyzer/emit.py:2964-2976 (the `f/{index}.src` write), analyzer/walk.py:196-200 (the disk path already skips links), .github/workflows/pages-vllm.yml:36-42 (CI publishes `_site` to GitHub Pages)
 - **Intent:** A git-tracked symlink is followed on the git path and its *target's* full text is written to `f/*.src` — reproduced by tracking `sub/leak.py -> /tmp/zion-secret.txt`, which produced an `f/0.src` containing `SECRET_TOKEN=AKIA…` — so building a repo that links into `~/.aws`, `~/.ssh` or `/etc` exfiltrates those files to a public URL.
-- **Acceptance criteria:** 1. `_classify` treats an `os.path.islink()` path as non-source (binary) so `_floor_payload` emits an empty `f/*.src`, and the symlink still appears as a building. 2. A new `tests/test_walk.py::SymlinkSourceTests` builds a scratch git repo containing a symlink to a file with a sentinel string and asserts the sentinel appears in no `f/*.src` and in no `city.json`/chunk payload. 3. The same test asserts `logical_loc` for the symlinked building is 0 and a `flags.notes` line names the skipped symlink.
+- **Acceptance criteria:** 1. `_classify` treats an `os.path.islink()` path as non-source (binary) so `_floor_payload` emits an empty `f/*.src`, and the symlink still appears as a building. 2. A new `tests/test_walk.py::SymlinkSourceTests` builds a scratch git repo containing a symlink to a file with a sentinel string and asserts the sentinel appears in no `f/*.src` and in no `city.json`/chunk payload. 3. **AMENDED after two independent reviews:** the original wording required a `flags.notes` line *naming* the symlink, which is unsatisfiable — `flags.notes` is verbatim plaintext in `city.json` in every build, and `CLAUDE.md:359-362` plus `LockedNoteTests` forbid a note naming repo text. The criterion as shipped is: `logical_loc` for the symlinked building is 0, no emitted payload contains target bytes, and the symlink is identifiable from the output (`f/<id>.json:symlink`, rendered by `viewer/js/detail.js`, and `report["symlinks"]`). 4. **Added after the first review:** the rule is structural, not per-component — *any* path that crosses a symlink at any depth is enumerated, drawn, never read and never measured, including a symlinked **parent directory**, enforced by `walk._link_in_path` failing closed on `.`/`..`; and the target's byte length is not leaked through `lstat` size either.
 - **Verification method:** python3 -m unittest discover -s tests -p 'test_*.py'
 - **Effort:** S    **Risk:** med    **Depends on:** none    **Depends on:** none
 - **Priority score:** 25
-- **Notes:** Verified: `def _classify` is at walk.py:144 and ends at :159; the original :144-162 ran one line past it into `_is_git_worktree`. `_floor_payload` is at emit.py:2606 (the original cited its first blank line).
+- **Notes:** 2 attempts (MAX_ATTEMPTS 3). Attempt 1 closed the final-component case only; the first verifier reproduced a parent-directory bypass, so attempt 2 made the rule structural and also fixed I3 (`lstat` size zeroed), I4 (`symlink` key now consumed by `viewer/js/detail.js`) and I5 (three untested behaviour changes pinned). Suite: 458 -> 470 tests, all green. `selftest --check` exit 0; `build` exit 0; `verify_city.mjs` 15 states / 0 red / 153-153 / 0 console errors. Second verifier built 8 symlink fixtures x 7 output shapes (plain, `--single-file`, `--encrypt`, `--include-noise`, `--compare`, `--no-source`, report/stats) = `TOTAL_HITS=0`, and proved the probe non-vacuous (the pre-change code leaks 55 payloads on the same fixtures). A symlink-free repo is byte-identical to `git archive HEAD`. Follow-ups filed as IMP-137 and IMP-138.
 
 ### IMP-031 — Stop writing a `f/<id>.src` pointer into a `--no-source` city
 
@@ -1807,3 +1807,27 @@ ordering is by that value descending, ties by ID.
 - **Effort:** L    **Risk:** high    **Depends on:** IMP-077    **Depends on:** IMP-077
 - **Priority score:** 4  (4 × 3 ÷ 3)
 - **Notes:** NEEDS-HUMAN: this is a subjective visual redesign, not a defect. It is roadmap item J4 in `docs/VISUALIZATION_ROADMAP.md` and is still labelled NOT DONE, but every one of its eleven archetypes and twelve language fills is a colour choice a designer has to make, and the answer changes the look of every screenshot in `.improve/artifacts/baseline/`. The cheap, non-subjective half of the same problem — a redundant non-colour cue for every one of those bands — is IMP-077 and should land first and unconditionally.
+
+### IMP-137 — Keep tracked symlinks on the `--compare` history path
+
+- **Status:** TODO
+- **Category:** correctness    **Type:** bug-fix
+- **Area / files:** `analyzer/history.py:533` (the comment `# no links... from an archive`), `analyzer/history.py:566-568` (`link_cache`), `analyzer/history.py` (`_extract`), discovered while implementing IMP-001
+- **Intent:** `git archive` emits SYMLINK members, so the comment at `history.py:533` is false. `_extract` drops them, which silently drops every tracked symlink from `--compare` (`analyze_revision(repA)` returned 3 files where the disk walk returned 8). That makes IMP-001's new docstring promise — symlinks are "enumerated and drawn" — false on the compare path, and leaves `link_cache` inert.
+- **Acceptance criteria:** 1. `_extract` keeps SYMLINK members as classified-but-unread entries, matching the disk walk. 2. The comment at `history.py:533` no longer claims an archive contains no links. 3. A test builds two revisions where the only difference is a tracked symlink and asserts both sides enumerate it. 4. The `--compare` file count for a repo with tracked symlinks equals the `build` file count.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_history.py' -q` plus a new test; `python3 zion.py build . --compare <rev> -o .improve/artifacts/imp137`
+- **Effort:** S    **Risk:** low    **Depends on:** none
+- **Priority score:** 12.5
+- **Notes:** Discovered by the IMP-001 attempt-2 verifier. Pre-existing, safe, but IMP-001 edited the same function.
+
+### IMP-138 — Re-check for a symlink between classification and payload emission
+
+- **Status:** TODO
+- **Category:** security    **Type:** improvement
+- **Area / files:** `analyzer/walk.py` (`_classify`, `crosses_symlink`), `analyzer/emit.py` (`_floor_payload`), discovered while verifying IMP-001
+- **Intent:** `_classify` decides at walk time but `_floor_payload` opens the path much later. A symlink swapped in between the two would be followed, reopening the exact hole IMP-001 closed. The window is small and requires a hostile or concurrently-writing working tree, so this is hardening rather than a live exploit.
+- **Acceptance criteria:** 1. `_floor_payload` re-checks the path with `crosses_symlink` before opening it and emits an empty payload if the check now fails. 2. A test monkeypatches the classification result to simulate the swap and asserts no target bytes reach `f/*.src`. 3. The check costs no measurable build-time regression on this repository.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_walk.py' -q`; `python3 zion.py build . -o .improve/artifacts/imp138` timed before and after
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-001
+- **Priority score:** 10
+- **Notes:** Filed by the IMP-001 attempt-2 verifier as out of scope for that item.

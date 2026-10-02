@@ -16,6 +16,22 @@ but 357 -- the missing 360 are generated Jekyll output under `_site/`.
 Hand-rolled noise rules are used only as a fallback, for a directory that is
 not a git working tree.  `--include-noise` forces the disk walk on purpose so
 excluded files can be rendered as ruins.
+
+A symlink is enumerated and drawn but never read.  `git ls-files` lists a
+tracked link, and both `os.path.getsize` and `open` resolve it, so following one
+would measure -- and, through `emit._floor_payload`, publish -- the *target's*
+text, which is allowed to live anywhere on the machine (`~/.aws/credentials`,
+`~/.ssh/id_rsa`, `/etc/passwd`).
+
+The rule is over the whole path, not the file's own name.  Reading `sub/x.py`
+means reading `root/sub/x.py`, and if `sub` is a link then every byte that read
+returns belongs to the target -- so `_classify` asks `crosses_symlink` whether
+*any* component below the root is a link, and a path that crosses one is
+non-source with **no** size at all.  Neither the target's text nor its byte
+count is published, and the answer does not depend on where in the path the
+link happens to sit.  Every other reader of a classified path
+(`emit._readme_purpose`, `deps`, `architecture`, `owners`) asks the same
+question through the same helper.
 """
 
 from __future__ import annotations
@@ -113,6 +129,11 @@ class FileEntry:
     name: str         # basename
     is_binary: bool
     district: str = ""  # assigned later by layout
+    # This path crosses a symlink -- either it is one, or a directory above it
+    # is. The building is drawn; `abs` is never opened and never stat'ed,
+    # because what is behind a link is not this repository's content. See the
+    # module docstring, and `crosses_symlink` for the rule.
+    is_symlink: bool = False
 
 
 @dataclass
@@ -141,21 +162,79 @@ def _looks_binary(path: str) -> bool:
     return b"\x00" in chunk
 
 
-def _classify(root: str, rel: str) -> FileEntry | None:
+def _link_in_path(root: str, rel: str, cache: dict) -> bool:
+    """Whether a symlink stands anywhere between `root` and `rel`.
+
+    Every component is asked, from the file itself down to its first directory,
+    because the answer does not depend on which one is the link: `link/leak.py`
+    is read through `link` exactly as `link` is read through itself.  A
+    component that is not a plain name (`.`, `..`) fails closed for the same
+    reason -- a path this walker cannot account for inside the root is not
+    content it is willing to publish.
+
+    `cache` memoises the `islink` answer per absolute path; a repository has far
+    fewer directories than paths, and without it every file re-asks the
+    filesystem about each of its ancestors.
+    """
+    path = root
+    for part in rel.split("/"):
+        if part in ("", ".", ".."):
+            return True
+        path = os.path.join(path, part)
+        hit = cache.get(path)
+        if hit is None:
+            hit = os.path.islink(path)
+            cache[path] = hit
+        if hit:
+            return True
+    return False
+
+
+def crosses_symlink(root: str, rel: str) -> bool:
+    """Public form of the walker's rule, for the readers that open a path too.
+
+    `emit._readme_purpose`, `architecture.load_rules` and `owners.load_codeowners`
+    read a fixed path rather than a walked one, so they cannot inherit
+    `FileEntry.is_symlink`; they ask this instead.  Same question, same answer:
+    is any component of `rel` below `root` a symlink?
+    """
+    return _link_in_path(root, rel, {})
+
+
+def _classify(root: str, rel: str, link_cache: dict | None = None) -> FileEntry | None:
     abspath = os.path.join(root, rel)
     name = rel.rsplit("/", 1)[-1]
     ext = _ext_of(name)
-    try:
-        size = os.path.getsize(abspath)
-    except OSError:
-        return None
-    if ext in BINARY_EXTS:
+    cache: dict = {} if link_cache is None else link_cache
+    crosses = _link_in_path(root, rel, cache)
+    if crosses:
+        # Drawn, never read, and never measured: `lstat` on the file itself
+        # still resolves every directory above it, so even the link's own byte
+        # count is the length of a path that may sit anywhere on this machine.
+        # Zero is the only size that discloses nothing about the target, and it
+        # keeps the height invariant unambiguous -- nothing here is bytes-on-disk.
+        size = 0
         is_binary = True
-    elif ext in TEXT_EXTS or name.lower() in TEXT_EXTS:
-        is_binary = False
     else:
-        is_binary = _looks_binary(abspath)
-    return FileEntry(rel=rel, abs=abspath, size=size, ext=ext, name=name, is_binary=is_binary)
+        try:
+            size = os.path.getsize(abspath)
+        except OSError:
+            return None
+        if ext in BINARY_EXTS:
+            is_binary = True
+        elif ext in TEXT_EXTS or name.lower() in TEXT_EXTS:
+            is_binary = False
+        else:
+            is_binary = _looks_binary(abspath)
+    return FileEntry(
+        rel=rel,
+        abs=abspath,
+        size=size,
+        ext=ext,
+        name=name,
+        is_binary=is_binary,
+        is_symlink=crosses,
+    )
 
 
 def _is_git_worktree(root: str) -> bool:
@@ -250,10 +329,11 @@ class FileWalker:
             result.noise_excluded = max(0, len(everything) - len(rels))
 
         entries: list[FileEntry] = []
+        link_cache: dict = {}
         for rel in rels:
             if rel.startswith("../") or os.path.isabs(rel):
                 continue
-            entry = _classify(self.root, rel)
+            entry = _classify(self.root, rel, link_cache)
             if entry is not None:
                 entries.append(entry)
 
