@@ -778,13 +778,18 @@ def analyze(
     from .owners import finalize_owners
     from .testmap import finalize_tests
 
-    from .clones import finalize_clones
+    from .clones import drop_fingerprints, finalize_clones
 
     finalize_health(analysis, git)
     finalize_owners(analysis, git)
     finalize_tests(analysis)
     finalize_deps(analysis)
     finalize_clones(analysis)
+    # The clone pass is over, so its scratch pad goes -- here, where the pass
+    # over this analysis is being driven, and not inside `finalize_clones`,
+    # which reads those fingerprints as its input and has to be able to run
+    # twice over one analysis and reach the same answer both times (IMP-032).
+    drop_fingerprints(analysis)
     # Last, because it reads the impact (health) and test links (testmap) above.
     _finalize_zombies(analysis)
     # Also last: one measure of "decision points in one definition" over what

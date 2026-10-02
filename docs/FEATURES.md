@@ -311,7 +311,7 @@ Two sources of truth disagree, five caps fire silently, four fields are written 
 - **Size:** S (≤1h)
 - **Risk:** none — but it must be fixed before Z-201 adds a `partners` cap row, because a cap's `kept`/`dropped` is meaningless if a second pass can zero it.
 - **Acceptance:** a named new `test_finalize_clones_is_idempotent` in `tests/test_trade_and_clones.py::CloneCapTests` that calls `clones.finalize_clones(analysis)` twice on one analysis and asserts `analysis.clones`, `analysis.clone_pairs_truncated`, `analysis.flags.clones`, every `record.clone_of` and every `record.is_clone` are all equal after the second call.
-- **Status:** `todo`
+- **Status:** `done` — landed as IMP-032: `finalize_clones` now clears the twin marks it owns before writing them and leaves `record.fingerprints` in place, so a second pass measures the same records and answers the same; the scratch pad is emptied by `clones.drop_fingerprints`, which `metrics.analyze` calls once the pass is over, so an emitted city is byte-for-byte what it was before. Acceptance present: test test_finalize_clones_is_idempotent — its named acceptance is present: test test_finalize_clones_is_idempotent
 
 ### Z-205 — Two folder roll-ups are computed on every build and never reach the district record
 - **Deepens:** Is this folder's authorship concentrated or spread, and how much of its work gets taken back — per folder, not per file?

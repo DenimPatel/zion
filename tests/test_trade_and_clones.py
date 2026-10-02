@@ -21,6 +21,7 @@ import unittest
 from support import TempRepoCase, git_commit
 
 from analyzer import clones, deps, testmap
+from analyzer.parse import parse_text
 from analyzer.parse.brace import _bare_packages, parse_brace
 
 
@@ -301,6 +302,99 @@ class CloneCapTests(TempRepoCase):
         self.assertEqual([p[:2] for p in analysis.clones], [("a/one.py", "b/two.py")])
         self.assertEqual(analysis.clone_pairs_truncated, 0)
         self.assertEqual(analysis.clone_oversized_sources, [])
+
+    def _twin_repo(self, copies: int = 4) -> str:
+        """One shape written `copies` times, so every pair of them is a twin.
+
+        Four files is six pairs: enough that the pair cap has something to cut
+        and a file has more than one partner, and few enough that the test is
+        about the pass rather than about the fixture.
+        """
+        repo = self.scratch()
+        _init(repo)
+        for copy in range(copies):
+            _write(repo, f"core/unit{copy}.py", _shape_body(0).replace("run_0", f"run_{copy}"))
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def _refingerprint(self, analysis) -> None:
+        """Hand the records back the scratch pad the clone pass reads.
+
+        `analyze` drops the fingerprints once the pass is over -- that is the
+        documented contract, and it is why the scratch pad cannot be dropped
+        from inside the pass itself.  A test that asks what a *second* run of
+        the pass answers therefore has to put the pad back, and the honest
+        producer to ask is `parse.parse_text`, the one `metrics.analyze` read
+        them from, rather than a second copy of that call here.
+        """
+        for record in analysis.files:
+            with open(record.abspath, encoding="utf-8", errors="replace") as fh:
+                record.fingerprints = list(parse_text(record.rel, fh.read()).fingerprints)
+
+    def test_finalize_clones_is_idempotent(self):
+        repo = self._twin_repo()
+        analysis, _layout, _result = self.build_city(repo, district_depth=1)
+        self._refingerprint(analysis)
+
+        first = clones.finalize_clones(analysis)
+        # The fixture has to have twins, or "the same pairs twice" is the same
+        # empty list twice and the test says nothing about the pass.
+        self.assertEqual(len(first), 6, "the fixture stopped duplicating")
+        self.assertTrue(analysis.flags.clones)
+        self.assertEqual(sorted(first), list(analysis.clones))
+        before = {f.rel: (list(f.clone_of), f.is_clone) for f in analysis.files}
+        self.assertTrue(all(marks for _rel, marks in before.values()), "no twin links drawn")
+
+        second = clones.finalize_clones(analysis)
+
+        self.assertEqual(second, first)
+        self.assertEqual(analysis.clones, first)
+        self.assertEqual(analysis.clone_pairs_truncated, 0)
+        self.assertEqual(analysis.flags.clones, True, "the second run reported no twins")
+        self.assertEqual(analysis.clone_oversized_sources, [])
+        self.assertEqual({f.rel: (list(f.clone_of), f.is_clone) for f in analysis.files}, before)
+
+    def test_a_second_pass_leaves_no_link_the_pass_did_not_find(self):
+        repo = self._twin_repo()
+        analysis, _layout, _result = self.build_city(repo, district_depth=1)
+        self._refingerprint(analysis)
+
+        every = clones.finalize_clones(analysis)
+        drawn = {(a, b) for a, b, _ratio, _count in analysis.clones}
+        for record in analysis.files:
+            for other, _ratio in record.clone_of:
+                self.assertIn(
+                    (record.rel, other) if record.rel < other else (other, record.rel),
+                    drawn,
+                    "the first pass drew a link outside its own pair set",
+                )
+
+        # The same records, the same fingerprints, a pair cap that now cuts:
+        # every link the first pass drew that this pair set does not contain has
+        # to go, or the arcs in the city name twins the count says are not there.
+        previous = clones.MAX_PAIRS
+        clones.MAX_PAIRS = 1
+        try:
+            second = clones.finalize_clones(analysis)
+        finally:
+            clones.MAX_PAIRS = previous
+
+        self.assertEqual(len(second), 1, "the cap stopped biting")
+        self.assertEqual(analysis.clones, second)
+        self.assertEqual(analysis.clone_pairs_truncated, len(every) - 1)
+        kept = {(a, b) for a, b, _ratio, _count in second}
+        for record in analysis.files:
+            for other, _ratio in record.clone_of:
+                self.assertIn(
+                    (record.rel, other) if record.rel < other else (other, record.rel),
+                    kept,
+                    f"{record.rel} kept its link to {other}, a pair the second pass did not find",
+                )
+        # A record with no partner in the surviving pair is no clone at all.
+        for record in analysis.files:
+            if not any(record.rel in pair for pair in kept):
+                self.assertFalse(record.is_clone, record.rel)
+                self.assertEqual(record.clone_of, [], record.rel)
 
 
 class BareSpecifierTests(unittest.TestCase):

@@ -222,7 +222,7 @@ ordering is by that value descending, ties by ID.
 
 - Make `finalize_clones` idempotent
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** code-health    **Type:** bug-fix
 - **Area / files:** `analyzer/clones.py:280-281` (clears `record.fingerprints`), `analyzer/clones.py:186` (`_eligible` requires fingerprints), `analyzer/metrics.py:779` (the call), `analyzer/architecture.py:833-851` (`clone_twin`, dead twin), `docs/FEATURES.md:306` (Z-204, mislabelled `done`)
 - **Intent:** `FEATURES.md` marks Z-204 `done`, but a second `analyze()` over one analysis reports zero clone pairs while every `clone_of` link from the first call stays drawn — a city that says "no twins" and shows twins.
@@ -230,7 +230,7 @@ ordering is by that value descending, ties by ID.
 - **Verification method:** `python3 -m unittest discover -s tests -p 'test_*.py'` (new `tests/test_trade_and_clones.py::test_finalize_clones_twice_reports_the_same_pairs`)
 - **Effort:** S    **Risk:** low    **Depends on:** none    **Depends on:** none
 - **Priority score:** 25  (5 × 5 ÷ 1)
-
+- **Notes:** 1 attempt. `finalize_clones` was emptying `record.fingerprints` on exit (so a second run paired nothing) and appending to `record.clone_of` (so links doubled and never cleared); it now resets the twin marks it writes, and the scratch-pad drop moves to `analyze` so the pass no longer eats its own input. Suite 473 -> 475. Both new tests fail on the parent commit `cce3187` (`[] != [6 pairs]`, `0 != 1 : the cap stopped biting`), so they are non-vacuous. Independent review confirmed no caller's behaviour changed (only producers of the pad are `zion.py:53` and `history.py:574`, both via `analyze`, ordering identical), all clone-bearing `city.json` keys byte-identical, `test_walk.py` 19 OK, `selftest --check` exit 0, `verify_city.mjs` 15 states / 0 red / 153-153, `--encrypt` emits no plaintext path. `docs/FEATURES.md` Z-204 was `todo`, not `done` as the profile claimed; it is now correctly `done` (its named acceptance exists and fails on the parent commit), so **IMP-044 must not revert it**. Sibling `flags.notes` duplication across health/owners/testmap/deps/architecture reported, not fixed.
 ### IMP-033 — Close an unclosed markdown fence instead of hiding the file's tail
 
 - Close an unclosed markdown fence instead of hiding the file's tail

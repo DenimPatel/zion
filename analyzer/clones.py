@@ -218,7 +218,25 @@ def finalize_clones(analysis) -> list[tuple[str, str, float, int]]:
     `clone_pairs_truncated`, the partners each file lost to `MAX_PARTNERS` as
     `clone_partners`, and the files too large to fingerprint as
     `clone_oversized_sources`.
+
+    The marks are written rather than accumulated and the fingerprints they
+    read are left where they were found, so the pass answers the same question
+    the same way however often it is run over one analysis.  Emptying the
+    fingerprints here instead -- as this pass used to, on the way out -- left
+    the second run nothing to pair, so it reported no twins and cleared the
+    flag while every twin arc from the first run stayed drawn:
+    `analysis.clones` and `record.clone_of` had become two different answers
+    to one question.  `drop_fingerprints` is the other half of that contract,
+    and it belongs to the caller, which is what knows the pass is over.
     """
+    # Its own output, cleared before it is written and not appended to, the way
+    # `testmap.finalize_tests` resets the fields it owns. A `clone_of` left
+    # over from an earlier pass is a link the viewer draws out of a pair set
+    # this run never produced, and one city cannot say both things.
+    for record in analysis.files:
+        record.clone_of = []
+        record.is_clone = False
+
     files = [f for f in analysis.files if _eligible(f)]
     index: dict[int, list[int]] = {}
     for position, record in enumerate(files):
@@ -276,7 +294,17 @@ def finalize_clones(analysis) -> list[tuple[str, str, float, int]]:
     }
     analysis.clone_oversized_sources = _oversized(analysis)
     analysis.flags.clones = bool(pairs)
-    # The fingerprints were only a scratch pad; do not carry them into emit.
+    return pairs
+
+
+def drop_fingerprints(analysis) -> None:
+    """Empty the scratch pad `finalize_clones` read, once the pass is over.
+
+    The winnowed fingerprints exist for the clone pass and for nothing else:
+    they are the heaviest thing a `FileMetrics` carries that no emitted field
+    needs, and `analyze` drops them here so they never reach emit. The pass
+    itself does not, because it has to be able to run again over the records it
+    was given -- see `finalize_clones`.
+    """
     for record in analysis.files:
         record.fingerprints = []
-    return pairs

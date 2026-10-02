@@ -129,8 +129,11 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
   cycle-collapsed graph, iterative). Each gated on its own flag (`hotspots`, `knowledge`, `imports`, `defects`,
   `trend`, `hubs`, `debt`); vendored paths are excluded.
 - `clones.py` — clone twins: `parse_text` fingerprints code (normalised lines, winnowed k-grams) into
-  `ParseResult.fingerprints`; `finalize_clones` pairs files through an inverted index and then empties the
-  fingerprints. Tests and vendored code never pair.
+  `ParseResult.fingerprints`; `finalize_clones` pairs files through an inverted index and *writes* the result
+  (`analysis.clones`, `record.clone_of`, `flags.clones`) rather than accumulating onto whatever was there, so
+  it can run again over one analysis and reach the same answer. The fingerprints are the scratch pad and are
+  emptied by `drop_fingerprints`, which `metrics.analyze` calls once the pass is over — not by the pass
+  itself, which reads them as its input. Tests and vendored code never pair.
 - `grades.py` — A–F per folder/region/city from the named `history.SIGNALS` of its files (sqrt-of-lines
   weighted, fixed cuts), and the same grade recomputed from the baseline summary's bits.
 - `architecture.py` — dependency structure between leaf districts, run at the end of `build_layout` (it needs districts):
