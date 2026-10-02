@@ -15,9 +15,13 @@ lines over one window).
 
 from __future__ import annotations
 
+import glob
+import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -988,6 +992,29 @@ def _js_function(source: str, name: str) -> str:
     raise AssertionError("`function %s(` is never closed" % name)
 
 
+def _js_conditions(body: str) -> list:
+    """Every ``if (...)`` condition in a function body, as ``(position, text)``.
+
+    Scanned with a bracket counter, so a guard written over several lines comes
+    back whole instead of stopping at its first closing bracket.
+    """
+    out = []
+    for match in re.finditer(r"\bif\s*\(", body):
+        start = match.end() - 1
+        depth = 0
+        for index in range(start, len(body)):
+            if body[index] == "(":
+                depth += 1
+            elif body[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    out.append(
+                        (match.start(), re.sub(r"\s+", " ", body[start + 1 : index]).strip())
+                    )
+                    break
+    return out
+
+
 class DepthMaterialDisposalTests(unittest.TestCase):
     """IMP-061: the shadow pass's own material must die with its owner.
 
@@ -1058,6 +1085,476 @@ class DepthMaterialDisposalTests(unittest.TestCase):
                 "%s gets its depth material from %s, which disposeGroup does not know about"
                 % (mesh, factory),
             )
+
+
+_NODE: list = []
+
+
+def _node_binary() -> str | None:
+    """The `node` binary, when this machine has one a test may use.
+
+    `tools/verify_city.mjs` needs node and the repo has no JavaScript test
+    runner, so running the real module is the only way to assert how
+    `decodeStrings` *behaves*; the source-level tests next to it are the floor
+    that always runs. nvm keeps node off the default `PATH`, hence the glob.
+    """
+    if not _NODE:
+        found = shutil.which("node")
+        if found is None:
+            for pattern in (
+                "~/.nvm/versions/node/*/bin/node",
+                "/opt/homebrew/bin/node",
+                "/usr/local/bin/node",
+            ):
+                matches = sorted(glob.glob(os.path.expanduser(pattern)))
+                if matches:
+                    found = matches[-1]
+                    break
+        _NODE.append(found or "")
+    return _NODE[0] or None
+
+
+# Runs *this repository's* loader.js, copied next to the vault it imports, and
+# hands the case results back as JSON on stdout.
+_NODE_PREAMBLE = """import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [work, tablePath] = process.argv.slice(2);
+const { decodeStrings } = await import(pathToFileURL(`${work}/loader.js`).href);
+// The real emitted table is read only when a probe asks for it, so a probe that
+// is about the guard alone needs no build.
+let real = null;
+const realTable = () => {
+  if (real === null) {
+    const raw = readFileSync(tablePath);
+    real = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  }
+  return real;
+};
+const results = {};
+const attempt = (name, buffer) => {
+  const started = Date.now();
+  try {
+    const value = decodeStrings(buffer);
+    results[name] = { threw: false, length: value.length, head: value.slice(0, 3) };
+  } catch (error) {
+    results[name] = {
+      threw: true,
+      kind: error.constructor.name,
+      message: error.message,
+      ms: Date.now() - started,
+    };
+  }
+};
+function header(count, size) {
+  const bytes = new Uint8Array(size);
+  bytes.set(new TextEncoder().encode('ZIONSTR1'), 0);
+  new DataView(bytes.buffer).setUint32(8, count >>> 0, true);
+  return bytes.buffer;
+}
+function withCount(count) {
+  const source = realTable();
+  const copy = new Uint8Array(source.byteLength);
+  copy.set(new Uint8Array(source));
+  new DataView(copy.buffer).setUint32(8, count >>> 0, true);
+  return copy.buffer;
+}
+"""
+
+
+# Measured, not assumed: the city built from this tree interns 4560 strings for
+# its 133 buildings (34.29 per file, 49.6 bytes per record), and a synthetic
+# sweep from 150 to 1200 files measures 2.998 strings per added file -- see
+# `.improve/reports/impl-IMP-062.md`. One million tracked files is the largest
+# repository worth refusing to draw, so a ceiling has to clear 34.3 million
+# strings to admit one at this repository's own density. `MAX_STRINGS = 2000000`
+# was 58.3 thousand files: a loud and safe refusal, but an ordinary large
+# repository is not a corrupt one.
+MILLION_FILES_AT_THIS_REPOS_DENSITY = 34_300_000
+
+
+class StringCountGuardTests(TempRepoCase):
+    """IMP-062: the file-supplied `count` must be bounded before it allocates.
+
+    `strings.bin` opens with `ZIONSTR1` and a `uint32` count, and that count used
+    to go straight into `new Array(count)` and a `count`-long loop. Four
+    untrusted bytes could so ask the tab for a four-billion-slot array and a
+    four-billion-step walk -- or die inside `getUint32` with a bare `RangeError`
+    -- and in both cases the viewer rendered nothing and said nothing useful.
+
+    The 29 viewer modules have no JavaScript test suite (`tools/verify_city.mjs`
+    is the only one, and it needs a built city), so the guard is pinned twice
+    over: source-level, always, and by *running* the real module in node where
+    there is one, which is what proves it fails fast instead of hanging.
+    """
+
+    _CEILING = re.compile(r"^const MAX_STRINGS = ([\d_]+);", re.MULTILINE)
+    _CAPACITY = re.compile(r"const capacity = ([^;]+);")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.loader = read_text(os.path.join(ROOT, "viewer", "js", "loader.js"))
+        self.body = _js_function(self.loader, "decodeStrings")
+        self.conditions = _js_conditions(self.body)
+
+    # -- the bound itself ---------------------------------------------------
+
+    def _declared_ceiling(self) -> int | None:
+        """The ceiling `loader.js` declares, or None when it declares none."""
+        match = self._CEILING.search(self.loader)
+        return int(match.group(1).replace("_", "")) if match else None
+
+    def _ceiling(self) -> int:
+        ceiling = self._declared_ceiling()
+        self.assertIsNotNone(
+            ceiling,
+            "loader.js declares no `const MAX_STRINGS = <integer>;` ceiling",
+        )
+        return ceiling
+
+    def _capacity_expression(self) -> str:
+        match = self._CAPACITY.search(self.body)
+        self.assertIsNotNone(
+            match,
+            "decodeStrings derives no `const capacity = ...` from the bytes it fetched",
+        )
+        return re.sub(r"\s+", " ", match.group(1)).strip()
+
+    def _capacity_comment(self) -> str:
+        """The `//` block written immediately above `const capacity =`."""
+        lines = self.loader[: self.loader.index("const capacity =")].rstrip().splitlines()
+        block = []
+        for line in reversed(lines):
+            if not line.strip().startswith("//"):
+                break
+            block.append(line)
+        return "\n".join(reversed(block))
+
+    def _count_guard(self) -> str:
+        guards = [text for _, text in self.conditions if "count" in text and "capacity" in text]
+        self.assertTrue(
+            guards,
+            "no condition in decodeStrings checks the count against both bounds",
+        )
+        return guards[0]
+
+    def test_the_count_is_bounded_by_the_ceiling_and_by_the_payload(self):
+        guard = self._count_guard()
+        for clause, why in (
+            (r"!Number\.isInteger\(count\)", "a NaN, a float or a non-number count is not refused"),
+            (r"count\s*<\s*0", "a negative count is not refused"),
+            (r"count\s*>\s*MAX_STRINGS", "the hard ceiling is not applied"),
+            (r"count\s*>\s*capacity", "the count is not bounded by the bytes actually fetched"),
+        ):
+            self.assertRegex(guard, clause, why)
+
+    def test_the_ceiling_is_a_number_in_force_not_a_name(self):
+        ceiling = self._ceiling()
+        self.assertGreaterEqual(
+            ceiling,
+            100000,
+            "a ceiling under 100k strings would reject a real large repository",
+        )
+        self.assertLessEqual(
+            ceiling,
+            100000000,
+            "a ceiling of %d is not a bound: the capacity check is the real one" % ceiling,
+        )
+        self.assertIn("MAX_STRINGS", self._count_guard(), "the ceiling is never read")
+
+    def test_the_ceiling_admits_a_million_files_at_this_repositorys_density(self):
+        self.assertGreaterEqual(
+            self._ceiling(),
+            MILLION_FILES_AT_THIS_REPOS_DENSITY,
+            "a million tracked files intern 34.3 million strings at this repository's own "
+            "measured density of 34.34 strings per file, so a ceiling under that refuses a "
+            "plausible real city: 2000000 was 58300 files",
+        )
+
+    def test_the_capacity_bound_is_the_payload_it_came_from(self):
+        self.assertEqual(
+            self._capacity_expression(),
+            "Math.floor((bytes.byteLength - 12) / 4)",
+            "the count must be bounded by floor((payload bytes - 12) / 4): a record is a "
+            "4-byte length prefix plus zero or more payload bytes -- an empty string is a "
+            "legal record, and the city built from this tree holds one (a zero-length "
+            "record, its index moving as the tree grows) -- so 4 is the smallest record, "
+            "the divisor is 4 and not 5, and the bound is exact rather than loose",
+        )
+        self.assertRegex(
+            self.body,
+            r"const bytes = new Uint8Array\(buffer\);",
+            "the capacity must be measured on the fetched payload",
+        )
+        # The divisor is only defensible while the sentence above it is true. A
+        # reader who believes "a 4-byte prefix plus at least one byte" concludes
+        # the divisor is 5 and "corrects" it, which refuses every city that holds
+        # an empty record -- the city built from this tree holds one.
+        comment = self._capacity_comment()
+        self.assertIn(
+            "zero or more",
+            comment,
+            "the comment above the capacity bound must say a record's payload may be empty: "
+            "an empty string is a legal record, so the smallest record is 4 bytes, the "
+            "divisor is 4 rather than 5, and the bound is exact rather than loose",
+        )
+        self.assertNotIn(
+            "at least one byte",
+            comment,
+            "'a 4-byte length prefix plus at least one byte' is false -- it implies the "
+            "divisor 5, which refuses a real city that holds empty records",
+        )
+
+    def test_the_guard_runs_before_the_array_is_allocated(self):
+        position = next(
+            pos for pos, text in self.conditions if text == self._count_guard()
+        )
+        self.assertLess(
+            position,
+            self.body.index("new Array(count)"),
+            "the count is allocated before it is checked",
+        )
+
+    # -- the records -------------------------------------------------------
+
+    def test_every_length_read_is_bounds_checked(self):
+        read = self.body.index("view.getUint32(offset, true)")
+        decode = self.body.index("decoder.decode(")
+        earlier = [text for pos, text in self.conditions if pos < read]
+        later = [text for pos, text in self.conditions if read < pos < decode]
+        self.assertTrue(
+            any("offset + 4" in text and "byteLength" in text for text in earlier),
+            "the 4-byte length prefix is read without checking the buffer is that long",
+        )
+        self.assertTrue(
+            any("offset + length" in text and "byteLength" in text for text in later),
+            "a declared string length is not checked against the bytes left in the file",
+        )
+
+    def test_the_error_names_the_file_and_its_byte_length(self):
+        # boot()'s catch (viewer/js/main.js:8064-8071) renders error.message in
+        # #loading, so this string is the whole user-facing report.
+        self.assertIn(
+            "${label} declares ${count} strings",
+            re.sub(r"\s+", " ", self.body),
+            "the refusal message must name the file and the count it declared",
+        )
+        self.assertRegex(
+            re.sub(r"\s+", " ", self.body),
+            r"declares \$\{count\} strings, but its \$\{bytes\.byteLength\} bytes",
+            "the refusal message must state how many bytes actually arrived",
+        )
+        self.assertIn(
+            "throw new Error",
+            self.body,
+            "a bad file must raise a named Error, not a RangeError from a DataView",
+        )
+
+    # -- a real city, on both sides of the bound ---------------------------
+
+    def test_a_real_city_satisfies_both_bounds(self):
+        from support import make_repo
+
+        repo = make_repo(self.scratch("repo"))
+        _, _, result = self.build_city(repo)
+        data = read_bytes(os.path.join(result.out_dir, "strings.bin"))
+        count = int.from_bytes(data[8:12], "little")
+        capacity = (len(data) - 12) // 4
+        self.assertGreater(count, 0, "the fixture city interned no strings at all")
+        self.assertLessEqual(
+            count,
+            capacity,
+            "the emitter wrote a table that fails the bound decodeStrings enforces",
+        )
+        self.assertLessEqual(
+            count,
+            self._ceiling(),
+            "the ceiling is too low for a real city (%d strings)" % count,
+        )
+        # The same bytes still decode, in the same order, on this side.
+        table = os.path.join(result.out_dir, "strings.bin")
+        self.assertEqual(len(read_string_table(table)), count)
+
+    # -- the real module, run (node) ---------------------------------------
+
+    def _probe(self, program: str) -> dict:
+        node = _node_binary()
+        self.assertIsNotNone(node, "node is not available on this machine")
+        work = tempfile.mkdtemp(prefix="zion-node-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        for name in ("loader.js", "vault.js"):
+            shutil.copyfile(os.path.join(ROOT, "viewer", "js", name), os.path.join(work, name))
+        with open(os.path.join(work, "package.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"type":"module"}')
+        with open(os.path.join(work, "probe.mjs"), "w", encoding="utf-8") as fh:
+            fh.write(_NODE_PREAMBLE + program + "\nconsole.log(JSON.stringify(results));\n")
+        table = os.path.join(self.scratch("city"), "strings.bin")
+        try:
+            proc = subprocess.run(
+                [node, os.path.join(work, "probe.mjs"), work, table],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("decodeStrings did not return within 120s: the count is not bounded")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def _built_city(self) -> str:
+        from support import make_repo
+
+        repo = make_repo(self.scratch("repo"))
+        _, _, result = self.build_city(repo, out_dir=self.scratch("city"))
+        return os.path.join(result.out_dir, "strings.bin")
+
+    def test_a_hostile_count_is_named_and_fast_rather_than_allocated(self):
+        if _node_binary() is None:
+            self.skipTest("node is not available on this machine")
+        table = self._built_city()
+        real = read_bytes(table)
+        real_count = int.from_bytes(real[8:12], "little")
+        # Three cases the payload alone refutes, so they hold whatever ceiling
+        # the file declares, and one that only the ceiling can catch.
+        cases = {
+            # count as it lands in a uint32 field: 1e12 mod 2**32 is 3567587328.
+            "one-trillion": ("header(1000000000000, 20)", 20),
+            "uint32-max": ("header(0xffffffff, 20)", 20),
+            "one-past-the-end": ("withCount(%d)" % (real_count + 1), len(real)),
+        }
+        ceiling = self._declared_ceiling()
+        if ceiling is not None:
+            cases["ceiling-plus-one"] = (
+                "header(%d, %d)" % (ceiling + 1, 4 * (ceiling + 64) + 12),
+                4 * (ceiling + 64) + 12,
+            )
+        program = "".join(
+            "attempt(%s, %s);\n" % (json.dumps(name), expression)
+            for name, (expression, _) in cases.items()
+        )
+        program += "attempt('a-real-table', realTable());\n"
+        results = self._probe(program)
+        for name, (_, size) in cases.items():
+            outcome = results[name]
+            self.assertTrue(outcome["threw"], "%s decoded without complaint" % name)
+            self.assertEqual(
+                outcome["kind"],
+                "Error",
+                "%s raised %s, not a named Error: %s"
+                % (name, outcome["kind"], outcome["message"]),
+            )
+            self.assertIn("strings.bin", outcome["message"])
+            self.assertIn(
+                str(size), outcome["message"], "%s: the message omits the byte length" % name
+            )
+            self.assertLess(
+                outcome["ms"],
+                1000,
+                "%s took %dms: it allocated instead of refusing" % (name, outcome["ms"]),
+            )
+        self.assertIn("ends inside string %d" % real_count, results["one-past-the-end"]["message"])
+        # The positive control: a real emitted table still decodes, unchanged.
+        self.assertFalse(results["a-real-table"]["threw"])
+        self.assertEqual(results["a-real-table"]["length"], real_count)
+        self.assertEqual(results["a-real-table"]["head"], read_string_table(table)[:3])
+
+    def _payload_probe(self, ceiling: int) -> str:
+        """JS that rebuilds the real guard and the real capacity, and a stand-in payload.
+
+        `bytes.byteLength` is all the capacity expression reads, so the payload
+        is an object rather than the 200 MB buffer a roomy real one would cost;
+        `results.roomyCapacity` echoes the number back so a capacity expression
+        that wanted more than `byteLength` fails here instead of quietly
+        comparing against `undefined`.
+        """
+        roomy = 4 * (ceiling + 64) + 12
+        return (
+            "const CAPACITY = %s;\nconst CONDITION = %s;\n"
+            "const probe = new Function('count', 'bytes', 'MAX_STRINGS',\n"
+            "  'const capacity = ' + CAPACITY + '; return (' + CONDITION + ');');\n"
+            "const capacityOf = new Function('bytes',\n"
+            "  'return ' + CAPACITY + ';');\n"
+            "const roomy = { byteLength: %d };\n"
+            "results.roomyCapacity = capacityOf(roomy);\n"
+            "const tight = { byteLength: 16 };\n"
+        ) % (json.dumps(self._capacity_expression()), json.dumps(self._count_guard()), roomy)
+
+    def test_the_guard_refuses_a_non_integer_a_negative_and_the_ceiling(self):
+        if _node_binary() is None:
+            self.skipTest("node is not available on this machine")
+        self._built_city()
+        ceiling = self._ceiling()
+        program = self._payload_probe(ceiling) + (
+            "results.oversized = probe(%d, roomy, %d);\n"
+            "results.nonInteger = probe(1.5, tight, %d);\n"
+            "results.notANumber = probe(NaN, tight, %d);\n"
+            "results.negative = probe(-5, roomy, %d);\n"
+            "results.huge = probe(1e12, tight, %d);\n"
+            "results.acceptsZero = probe(0, tight, %d);\n"
+            "results.acceptsOne = probe(1, tight, %d);\n"
+        ) % (ceiling + 1, ceiling, ceiling, ceiling, ceiling, ceiling, ceiling, ceiling)
+        results = self._probe(program)
+        self.assertEqual(results["roomyCapacity"], ceiling + 64, "the stand-in payload is not roomy")
+        for name in ("oversized", "nonInteger", "notANumber", "negative", "huge"):
+            self.assertTrue(results[name], "the guard accepts %s" % name)
+        for name in ("acceptsZero", "acceptsOne"):
+            self.assertFalse(results[name], "the guard refuses an honest count (%s)" % name)
+
+    def test_the_ceiling_boundary_is_exactly_the_constant(self):
+        """`MAX_STRINGS` is admitted and one string more is not, on a roomy payload.
+
+        Decoding 50 million records is not a thing a unit test should do, so the
+        two sides of the boundary are pinned on the guard itself rather than on a
+        200 MB walk; `test_a_hostile_count_is_named_and_fast_rather_than_allocated`
+        is the same boundary end to end, one string past it, on real bytes.
+        """
+        if _node_binary() is None:
+            self.skipTest("node is not available on this machine")
+        ceiling = self._ceiling()
+        program = self._payload_probe(ceiling) + (
+            "results.atTheCeiling = probe(%d, roomy, %d);\n"
+            "results.onePast = probe(%d, roomy, %d);\n"
+            "results.twoPast = probe(%d, roomy, %d);\n"
+        ) % (ceiling, ceiling, ceiling + 1, ceiling, ceiling + 2, ceiling)
+        results = self._probe(program)
+        self.assertEqual(results["roomyCapacity"], ceiling + 64, "the stand-in payload is not roomy")
+        self.assertFalse(
+            results["atTheCeiling"],
+            "the ceiling of %d refuses a count of exactly %d" % (ceiling, ceiling),
+        )
+        for name in ("onePast", "twoPast"):
+            self.assertTrue(results[name], "the ceiling admits %s" % name)
+
+    def test_an_empty_record_is_a_record_so_the_divisor_is_four(self):
+        """The premise the capacity bound rests on, proved in the module that enforces it.
+
+        A record is a 4-byte length prefix plus zero or more payload bytes, so a
+        table of empty strings is legal and its count sits exactly on the bound.
+        `header(n, 12 + 4 * n)` is that table: a zero-filled buffer whose only
+        records are four-byte prefixes of length 0. Were the divisor 5 this file
+        would be refused, which is why the premise is worth a test of its own --
+        an empty string is legal (the city built from this tree holds one), so
+        `/4` is exact rather than generous.
+        """
+        if _node_binary() is None:
+            self.skipTest("node is not available on this machine")
+        empty = 1000
+        program = (
+            "const EMPTY = %d;\n"
+            "attempt('empty-records-at-capacity', header(EMPTY, 12 + 4 * EMPTY));\n"
+            "attempt('empty-records-one-past', header(EMPTY + 1, 12 + 4 * EMPTY));\n"
+        ) % empty
+        results = self._probe(program)
+        at_capacity = results["empty-records-at-capacity"]
+        self.assertFalse(
+            at_capacity["threw"],
+            "a table of %d empty records is refused, so an empty string is being "
+            "treated as illegal: %s" % (empty, at_capacity.get("message", "")),
+        )
+        self.assertEqual(at_capacity["length"], empty)
+        self.assertEqual(at_capacity["head"], ["", "", ""], "the records did not decode as empty")
+        one_past = results["empty-records-one-past"]
+        self.assertTrue(one_past["threw"], "a count one past the capacity was accepted")
+        self.assertIn("hold at most %d" % empty, one_past["message"])
 
 
 if __name__ == "__main__":

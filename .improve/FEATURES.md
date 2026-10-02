@@ -1870,3 +1870,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-061
 - **Priority score:** 10
 - **Notes:** Filed by the IMP-061 verifier. The full mutation list is in `.improve/reports/verify-IMP-061.md`.
+
+### IMP-142 — Cap the payload size in `getBuffer` before it is downloaded
+
+- **Status:** TODO
+- **Category:** security    **Type:** bug-fix
+- **Area / files:** `viewer/js/loader.js` (`getBuffer`), discovered while verifying IMP-062
+- **Intent:** IMP-062 bounded the *record count* in `strings.bin` but only **after** the payload was fetched. A city file that advertises a multi-gigabyte payload is still downloaded in full before the guard rejects it, so the memory-exhaustion hole is narrowed but not closed. The same applies to every other payload the boot path fetches.
+- **Acceptance criteria:** 1. `getBuffer` refuses a payload whose declared `Content-Length` exceeds a defensible maximum, before any of it is read, and reports the same kind of named message the count guard produces. 2. The maximum is derived from something measurable, not asserted, and is documented with its derivation. 3. Every valid city build mode (`build`, `--single-file`, `--encrypt` + unlock) still loads. 4. A test pins the boundary from both sides and fails if the pre-fetch check is removed.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_architecture.py' -q`; a browser check that an oversized payload is refused without being read, with 0 console and 0 page errors
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-062
+- **Priority score:** 12.5
+- **Notes:** Disclosed and correctly scoped out by the IMP-062 verifier, which confirmed the item's own acceptance criteria were satisfied.

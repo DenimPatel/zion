@@ -11,6 +11,22 @@ import { isEncryptedFrame } from './vault.js';
 
 const STRING_MAGIC = 'ZIONSTR1';
 
+// The absolute ceiling on a declared string count, in force on top of the
+// payload-derived bound in `decodeStrings`. The number is measured, not guessed:
+// this repository interns 34.3 strings per file (4560 strings for 133 buildings,
+// 49.6 bytes per record) and a synthetic sweep from 150 to 1200 files measures
+// 3.00 strings per added file. One million tracked files is the largest
+// repository worth refusing to draw, so that is 34.3 million strings at this
+// repository's own density and 3.0 million at the synthetic one; 50 million
+// clears both. The 2 million this replaced refused a repository of about 58000
+// files at this repository's density -- a loud, safe failure, but an ordinary
+// large repository is not a corrupt one. It remains a bound and not a data
+// limit: the smallest payload it admits is the 4-byte-record floor of 200 MB,
+// and what it stops is a four-billion-slot `new Array` and a
+// four-billion-step walk. tests/test_architecture.py::StringCountGuardTests pins
+// both this boundary and the 34.3-million product it is derived from.
+const MAX_STRINGS = 50000000;
+
 /**
  * The single-file build inlines every payload as base64, because a
  * `file://` document has no origin and therefore cannot fetch anything.
@@ -44,9 +60,19 @@ async function getBuffer(base, rel) {
   return response.arrayBuffer();
 }
 
-/** Decode the plain string table container: magic, count, then length-prefixed UTF-8. */
-export function decodeStrings(buffer) {
+/**
+ * Decode the plain string table container: magic, count, then length-prefixed
+ * UTF-8. `label` names the file in an error, because the same container is read
+ * for `strings.bin` and for the always-plaintext `ext.bin`.
+ */
+export function decodeStrings(buffer, label = 'strings.bin') {
   const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength < 12) {
+    throw new Error(
+      `${label} is ${bytes.byteLength} bytes, too short to be a string table: it needs ` +
+        'an 8-byte magic and a 4-byte count.'
+    );
+  }
   const magic = new TextDecoder().decode(bytes.subarray(0, 8));
   if (magic !== STRING_MAGIC) {
     throw new Error(
@@ -56,12 +82,45 @@ export function decodeStrings(buffer) {
   }
   const view = new DataView(buffer);
   const count = view.getUint32(8, true);
+  // Four untrusted bytes decide how big an array to allocate and how many times
+  // to walk it, so they are checked against what the file can actually hold
+  // before either happens. A record is a 4-byte little-endian length prefix
+  // plus zero or more payload bytes: an empty string is a legal record, and
+  // this repository's own strings.bin holds one (index 628 in the build
+  // IMP-062 was verified against; the index moves with the tree). The smallest
+  // record is therefore 4 bytes, which caps the count at
+  // floor((bytes - 12) / 4) -- the divisor is 4 and not 5, so the bound is
+  // exact rather than loose and this very table attains it. MAX_STRINGS is the
+  // absolute ceiling above it. `Number.isInteger` and `count < 0` cannot fire on
+  // a value out of `getUint32` -- they make the guard total for any caller, and
+  // cost nothing. A count that fails is a truncated or corrupt file, so it is
+  // refused here by name, rather than stalling the tab on a four-billion-step
+  // loop or dying in `getUint32` with a bare RangeError.
+  const capacity = Math.floor((bytes.byteLength - 12) / 4);
+  if (!Number.isInteger(count) || count < 0 || count > MAX_STRINGS || count > capacity) {
+    throw new Error(
+      `${label} declares ${count} strings, but its ${bytes.byteLength} bytes hold at most ` +
+        `${capacity} (ceiling ${MAX_STRINGS}). The file is truncated or corrupt.`
+    );
+  }
   const decoder = new TextDecoder();
   const strings = new Array(count);
   let offset = 12;
   for (let i = 0; i < count; i++) {
+    if (offset + 4 > bytes.byteLength) {
+      throw new Error(
+        `${label} ends inside string ${i}: its length prefix starts at byte ${offset} of ` +
+          `${bytes.byteLength}.`
+      );
+    }
     const length = view.getUint32(offset, true);
     offset += 4;
+    if (offset + length > bytes.byteLength) {
+      throw new Error(
+        `${label} string ${i} claims ${length} bytes at offset ${offset}, past the end of ` +
+          `the ${bytes.byteLength}-byte file.`
+      );
+    }
     strings[i] = decoder.decode(bytes.subarray(offset, offset + length));
     offset += length;
   }
@@ -156,7 +215,7 @@ export class CitySource {
     if (this._extTable) return this._extTable;
     if (!this.manifest || !this.manifest.extTable) return [];
     const buffer = await getBuffer(this.base, this.manifest.extTable);
-    this._extTable = decodeStrings(buffer);
+    this._extTable = decodeStrings(buffer, 'ext.bin');
     return this._extTable;
   }
 
