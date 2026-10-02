@@ -980,5 +980,327 @@ class CloneFingerprintTests(unittest.TestCase):
         self.assertEqual(parse_text("s.py", "def a():\n    return 1\n").parse_error, "")
 
 
+class FenceAccountingTests(unittest.TestCase):
+    """What a code fence does to a document: its floors, and its height.
+
+    A fence that is never closed used to run to end-of-file, which threw away
+    every heading after it and stopped the building's section list there -- a
+    silent, whole-tail loss.  An unterminated fence is now *abandoned*: its tail
+    is read as markdown again, and the file says so in `parse_error` (naming the
+    line) and in a demoted `confidence`, the way `brace.py` reports an
+    unterminated `/*`.
+
+    **Exactly one opener is abandoned.**  That is what makes the disclosure
+    countable: a file with one typo has one fault, and the message never claims
+    more.  It is also what makes the recovery linear -- two passes over the
+    file whatever the file contains -- where re-reading until nothing is open
+    was quadratic (4x per doubling, 40 s on a 19,200-line file).
+
+    **Height is not always part of that recovery, and where it is not, the
+    test says so.**  Fence bodies already count as logical lines before the
+    fence skip, so `logical_loc` is the same number closed or unclosed for a
+    tail with no further fence-looking line; when the tail carries one, the
+    recovery makes it structure and the height moves down by that line.  Both
+    halves are pinned: `test_height_is_unchanged_when_the_tail_carries_no_fence`
+    and `test_the_recovery_moves_height_when_the_tail_carries_a_fence`.
+    """
+
+    # A well-formed document: prose, two code blocks of two marker shapes, and
+    # three headings.  Nothing here is malformed, so nothing is inferred.
+    BALANCED = (
+        "# Title\n"
+        "\n"
+        "Prose one.\n"
+        "\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+        "\n"
+        "## Second\n"
+        "\n"
+        "```\n"
+        "plain\n"
+        "```\n"
+        "\n"
+        "### Third\n"
+    )
+    # The same fence, never closed: the defect, at the end of the document.
+    UNCLOSED_AT_END = "# Title\n\n```python\nx = 1\n\n## Later\n"
+    # ...and at the very first line, where nothing has been read yet.
+    UNCLOSED_AT_START = "```python\nx = 1\n\n## Later\n\nMore prose.\n"
+    # A four-tilde block and a four-backtick block whose body carries a
+    # three-backtick fence of its own: the longer run is the fence, the shorter
+    # ones inside it are content.
+    LONG_MARKER = (
+        "~~~~python\n"
+        "x = 1\n"
+        "~~~~\n"
+        "\n"
+        "## Later\n"
+        "\n"
+        "````python\n"
+        "```json\n"
+        "{}\n"
+        "```\n"
+        "````\n"
+        "\n"
+        "## Third\n"
+    )
+    # A fence inside a list item is still a fence: CommonMark allows three
+    # spaces of indent and this reader is deliberately more lenient than that.
+    INDENTED = "- item one\n\n  ```python\n  x = 1\n  ```\n\n## Later\n"
+    # A ```` block wrapping a ``` block: the inner run is three backticks, so it
+    # cannot close the outer four, and the heading between them is code.
+    SHORTER_RUN = (
+        "````md\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+        "## Not a heading\n"
+        "````\n"
+        "\n"
+        "## Later\n"
+    )
+    # A closing fence carries nothing after its run, so the ```json that opens a
+    # block of its own cannot close the fence above it.  This is the shape that
+    # inverted every fence in this repository's own README.
+    INFO_STRING = "# Title\n\n```\n\n## A\n\n```json\n{}\n```\n\n## B\n"
+    # The same file with a second stray opener in the abandoned tail.  CommonMark
+    # reads both files alike -- one unclosed fence at line 3, because a run
+    # carrying an info string cannot close the fence above it, so lines 6 and 8
+    # are content -- which is why "how many fences are unterminated" has an
+    # exact answer and the message must carry that answer and not an invented
+    # count of its own.
+    TWO_STRAY_OPENERS = (
+        "# T\n\n```python\nx = 1\n\n```bash\ny = 2\n```bash\n\n## Later\n"
+    )
+    # That pair again, one closing fence between them and not the other: the
+    # closed reading and the recovered reading of the same document.  The
+    # abandoned tail's ``` lines open and close a block of their own, so the two
+    # readings agree on every heading and differ only in the height.
+    MARKER_IN_TAIL_CLOSED = (
+        "# T\n\n````python\nx = 1\n\n```\ny = 2\n```\n\n````\n\n## Later\n"
+    )
+    MARKER_IN_TAIL_OPEN = "# T\n\n````python\nx = 1\n\n```\ny = 2\n```\n\n## Later\n"
+
+    def parse(self, source: str):
+        return parse_text("notes.md", source)
+
+    def test_a_balanced_fence_is_read_as_code(self):
+        """Unchanged behaviour: code is not prose and not a heading."""
+        result = self.parse(self.BALANCED)
+        self.assertEqual([f.name for f in result.floors], ["Title", "Second", "Third"])
+        self.assertEqual([f.depth for f in result.floors], [0, 1, 2])
+        # `# Title`, `Prose one.`, `x = 1`, `plain`, `## Second`, `### Third`.
+        # The two marker pairs are structure, not source.
+        self.assertEqual(result.logical_loc, 6)
+        self.assertEqual(result.doc_lines, 1)
+        self.assertEqual(result.confidence, "high")
+        self.assertTrue(result.balanced)
+        self.assertEqual(result.parse_error, "")
+
+    def test_an_unterminated_fence_at_the_end_still_yields_its_headings(self):
+        """The criterion: a `## Later` heading after an unclosed fence survives.
+
+        For this shape the height is untouched as well (`logical_loc` counts
+        fence bodies either way; the shape where it does not is pinned in
+        `test_the_recovery_moves_height_when_the_tail_carries_a_fence`).  What
+        was lost was the floor, and with it the building's section list.
+        """
+        result = self.parse(self.UNCLOSED_AT_END)
+        self.assertEqual([f.name for f in result.floors], ["Title", "Later"])
+        self.assertEqual(result.logical_loc, 3)
+        self.assertEqual(result.doc_lines, 1)
+        self.assertIn("unterminated code fence", result.parse_error)
+        self.assertIn("line 3", result.parse_error)
+        self.assertNotEqual(result.confidence, "high")
+        self.assertFalse(result.balanced)
+
+    def test_an_unterminated_fence_at_the_start_does_not_hide_the_tail(self):
+        """Worst case: the first line is the opener, so the whole file is code.
+
+        Before this, a fence that opened at line 1 made every heading in the
+        document disappear and reported them as prose-free code.
+        """
+        result = self.parse(self.UNCLOSED_AT_START)
+        self.assertEqual([f.name for f in result.floors], ["Later"])
+        # The tail is prose again, so the documentation count is back too.
+        self.assertEqual(result.logical_loc, 3)
+        self.assertEqual(result.doc_lines, 2)
+        self.assertIn("line 1", result.parse_error)
+        self.assertNotEqual(result.confidence, "high")
+
+    def test_a_longer_fence_marker_is_a_fence_of_its_own(self):
+        """Four tildes or four backticks: still a fence, and it closes itself."""
+        result = self.parse(self.LONG_MARKER)
+        self.assertEqual([f.name for f in result.floors], ["Later", "Third"])
+        self.assertEqual(result.logical_loc, 6)
+        self.assertEqual(result.confidence, "high")
+        self.assertTrue(result.balanced)
+
+    def test_an_indented_fence_is_still_a_fence(self):
+        result = self.parse(self.INDENTED)
+        self.assertEqual([f.name for f in result.floors], ["Later"])
+        self.assertEqual(result.logical_loc, 3)
+        self.assertEqual(result.confidence, "high")
+        self.assertEqual(result.parse_error, "")
+
+    def test_a_shorter_run_does_not_close_a_longer_fence(self):
+        """A ``` inside a ```` block is code, so the heading between them is."""
+        result = self.parse(self.SHORTER_RUN)
+        self.assertEqual([f.name for f in result.floors], ["Later"])
+        self.assertNotIn("Not a heading", [f.name for f in result.floors])
+        self.assertEqual(result.logical_loc, 5)
+        self.assertEqual(result.confidence, "high")
+
+    def test_an_info_string_cannot_close_a_fence(self):
+        """```` ```json ```` opens a block; it does not close the one above it."""
+        result = self.parse(self.INFO_STRING)
+        self.assertEqual([f.name for f in result.floors], ["Title", "B"])
+        self.assertEqual(result.logical_loc, 5)
+        self.assertEqual(result.confidence, "high")
+        self.assertEqual(result.parse_error, "")
+
+    def test_height_is_unchanged_when_the_tail_carries_no_fence(self):
+        """The common shape: the recovery costs floors, not a single line.
+
+        Fence bodies increment `logical` before the fence skip, so for a tail
+        with no fence-looking line of its own -- one stray opener, which is what
+        the defect looks like -- closing the fence changes a document's floors
+        and its documentation count and not one line of its height.  Height is
+        logical source lines, never the parser's opinion about which of them are
+        code.  The other half of this is the next test, not an omission.
+        """
+        closed = self.parse(
+            "# Title\n\n```python\nx = 1\n```\n\n## Later\n\nMore prose.\n"
+        )
+        unclosed = self.parse(
+            "# Title\n\n```python\nx = 1\n\n## Later\n\nMore prose.\n"
+        )
+        self.assertEqual(closed.logical_loc, unclosed.logical_loc)
+        self.assertEqual([f.name for f in closed.floors], [f.name for f in unclosed.floors])
+
+    def test_the_recovery_moves_height_when_the_tail_carries_a_fence(self):
+        """Where that stops holding -- pinned, because it is the truth.
+
+        The abandoned tail here carries fence-looking lines of its own.  Obeyed,
+        they are two lines of code inside the block and the document is 6 logical
+        lines; under the recovery they open and close a block of their own, which
+        is structure, so the same document reads 4.  Neither number is a mistake
+        -- they are two readings of one broken file -- and both readings find the
+        same two headings, which is what makes this a statement about height and
+        nothing else.  The file is told which reading it got, so the movement is
+        never silent.
+        """
+        closed = self.parse(self.MARKER_IN_TAIL_CLOSED)
+        recovered = self.parse(self.MARKER_IN_TAIL_OPEN)
+        self.assertEqual([f.name for f in closed.floors], ["T", "Later"])
+        self.assertEqual([f.name for f in recovered.floors], ["T", "Later"])
+        self.assertEqual(closed.logical_loc, 6)
+        self.assertEqual(recovered.logical_loc, 4)
+        self.assertEqual(closed.confidence, "high")
+        self.assertEqual(recovered.confidence, "low")
+        self.assertIn("line 3", recovered.parse_error)
+
+    def test_one_unterminated_fence_is_one_fault_named_by_its_line(self):
+        """The exact note on a known file, because a count was the lie.
+
+        This document has one unclosed fence, at line 3 -- markdown-it and
+        CommonMark both agree -- and the message says one, by line.  Peeling
+        until nothing was open instead reported "3 unterminated code fences
+        (opened at lines 3, 6, 8)" for it, i.e. invented two faults out of its
+        own recovery.
+
+        It also pins the price of abandoning exactly one opener: the recovered
+        reading opens a fence at line 6, so `## Later` is below it and is not a
+        floor.  The note says so rather than hiding it, and a design that peeled
+        past line 6 would change this test, not surprise it.
+        """
+        result = self.parse(self.TWO_STRAY_OPENERS)
+        self.assertEqual(
+            result.parse_error,
+            "unterminated code fence opened at line 3: its tail is read as "
+            "markdown, not code, so the floors below it are inferred; the "
+            "reading still ends inside a fence at line 6, read as code",
+        )
+        self.assertNotIn("2 unterminated", result.parse_error)
+        self.assertNotIn("3 unterminated", result.parse_error)
+        self.assertEqual([f.name for f in result.floors], ["T"])
+        self.assertEqual(result.confidence, "low")
+        self.assertFalse(result.balanced)
+        # A file with no stray fence has no note at all, so a count of zero is
+        # silence rather than a message.
+        self.assertEqual(self.parse(self.BALANCED).parse_error, "")
+
+    def test_the_recovery_is_two_passes_however_many_strays(self):
+        """A file of stray openers costs two passes, not one per opener.
+
+        Re-reading until nothing was open was quadratic: 4x per doubling, 40 s
+        on a 19,200-line file of 19 KB, and nothing in the analyzer bounded the
+        input it ran on.  The bound asserted here is *structural* -- two passes
+        means at most two fence matches per line -- because that cannot be
+        confused by a busy machine, and the peel loop needed 3,201 passes over
+        this same 9,600-line file (~30 million matches against the 19,204
+        allowed).  The clock after it is the same guard on the shape of the
+        work at 5 s: measured 0.007 s for this parse and 9.83 s for the peel
+        loop, so a machine would have to run ~700x slower than this one to reach
+        the bound.
+        """
+        lines = 9600
+        source = "".join("```py\nbody\n\n" for _ in range(lines // 3))
+
+        class _Counting:
+            def __init__(self, pattern):
+                self.pattern = pattern
+                self.calls = 0
+
+            def match(self, text):
+                self.calls += 1
+                return self.pattern.match(text)
+
+        counter = _Counting(markup_mod._FENCE)
+        original = markup_mod._FENCE
+        markup_mod._FENCE = counter
+        try:
+            start = time.perf_counter()
+            result = parse_text("strays.md", source)
+            took = time.perf_counter() - start
+        finally:
+            markup_mod._FENCE = original
+
+        self.assertLessEqual(counter.calls, 2 * lines + 4)
+        self.assertLess(took, 5.0)
+        # Measured, not vacuous: the file is 9,600 lines and the recovery ran.
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("unterminated code fence opened at line 1", result.parse_error)
+        self.assertLess(result.logical_loc, lines)
+
+    def test_the_recovery_is_skipped_past_its_cap_and_says_so(self):
+        """The size guard is a declared cut, not a silent one.
+
+        Past `MAX_RECOVERY_BYTES` the second pass is skipped and the
+        pre-existing reading stands: the fence is obeyed, so the tail is code
+        and its headings are not floors.  That is a worse reading than the
+        recovery gives, which is exactly why the note has to appear.
+        """
+        from analyzer.parse.markup import MAX_RECOVERY_BYTES
+
+        padding = "a line of prose in a very large document\n"
+        filler = padding * (MAX_RECOVERY_BYTES // len(padding) + 8)
+        source = "# Title\n\n" + filler + "```py\ncode\n\n## Later\n"
+        self.assertGreater(len(source), MAX_RECOVERY_BYTES)
+        result = self.parse(source)
+        self.assertEqual([f.name for f in result.floors], ["Title"])
+        self.assertIn("unterminated code fence opened at line", result.parse_error)
+        self.assertIn("MAX_RECOVERY_BYTES", result.parse_error)
+        self.assertIn("recovery was skipped", result.parse_error)
+        self.assertEqual(result.confidence, "low")
+        self.assertFalse(result.balanced)
+        # Just under the cap the same shape is recovered, so the guard is the
+        # only difference between the two answers.
+        small = "# Title\n\n" + padding * 4 + "```py\ncode\n\n## Later\n"
+        self.assertEqual([f.name for f in self.parse(small).floors], ["Title", "Later"])
+
+
 if __name__ == "__main__":
     unittest.main()

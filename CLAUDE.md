@@ -116,6 +116,23 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
   only, ignores base64 outputs), `brace` (heuristic string/comment-stripping + brace-depth tracking for
   js/ts/java/go/c/cpp/cs/rs/kt/swift/php/scala — marked `confidence: "medium"`, not semantically trustworthy),
   `markup` (headings), `tabular` (streamed row counts for data files — never fully loaded into memory).
+- **A markdown fence that is never closed is abandoned, not obeyed** (`parse/markup.py`). A closing fence
+  must be the same character as the opener, at least as long as it, and carry nothing after its run, so a
+  three-backtick run inside a four-backtick block is content and a `json` *info string* on a run cannot
+  close the fence above it; leading whitespace is allowed, because a fence inside a list item is still a
+  fence. When a fence is left open to EOF the file is read a second time with that opener entering no
+  fence, so its tail is read as markdown again instead of being thrown away — an unterminated fence once
+  cost this repository its own 1,553-line README (2 floors, 101 documentation lines; now 18 floors, 938).
+  **Exactly one opener is abandoned** and that second pass is skipped above `MAX_RECOVERY_BYTES` (400,000
+  bytes), because re-reading until nothing is open is quadratic — 4× per doubling, 38.5 s on a 19,200-line
+  file — and every extra pass invents another fence to report as a fault. The fault is disclosed, never
+  silent: `parse_error` names the opening line, `confidence` drops to `"low"` and `balanced` goes false, the
+  same demotion `brace.py` makes for an unterminated `/*`, and a file the recovery could not finish is
+  named as the fence it still ends inside. **What the recovery costs:** when the abandoned tail carries no
+  fence-looking line of its own — one stray opener, the common shape — `logical_loc` is unchanged, because
+  fence bodies increment `logical` before the fence skip; when it carries one, that line becomes structure
+  under the recovery and stops counting, so the height moves down by that line. `FenceAccountingTests` pins
+  both halves, and the exact `parse_error`.
 - `metrics.py` — turns parsed files into per-file metrics, confidence, and the "degeneration rules" that
   disable a legend entry (authorship/mayor, weathering, churn cranes, co-change skybridges) when the repo's
   history is too degenerate to support it (e.g. single author, single commit date).
@@ -219,6 +236,19 @@ and the zombie and revert marks;
   byte-size-based height. The one exception is a *category*, not a measurement: a binary artefact has
   neither lines nor rows, so a monument is `12 + min(28, log2(bytes) × 1.6)`, capped at 40 m. Everything
   with source in it comes from `metrics.py::height_for(language, logical_loc, rows, is_binary)`.
+- A parser's *opinion* about the file must not move a building's height **silently**. `logical_loc` counts
+  the lines of a file, not the lines the parser believes are interesting, so recovering from a broken construct
+  normally only adds floors and documentation lines and changes `confidence`: `brace.py`'s unterminated `/*`
+  masks to EOF exactly as a terminated one masks its comment — measured, `logical_loc` 9 either way,
+  `confidence` `medium` → `low` — and `FLOOR_SPAN_CAP` bounds a floor's `end_line` without touching the line
+  count, which is computed from the file's own lines at `brace.py:509` before the floor walk runs. **The markdown
+  fence recovery is the reader that can move a height**, and only for a file whose abandoned tail
+  carries a fence-looking line of its own: obeyed, that line is a line of code; recovered, it is structure.
+  The height moves down by it, and the file says so — `confidence` drops to `"low"` and `parse_error` names the
+  line. `tests/test_parsers.py::FenceAccountingTests` pins both halves: the tail-without-a-marker case where
+  the same document reads the same `logical_loc` with and without its closing fence, and the tail-with-one
+  case where it reads 6 against 4 on a document both readings find the same two headings in. A rule published
+  here that measurement contradicts is worse than no rule.
 - Degeneration rules in `metrics.py` must stay in sync with what `layout.py`/the viewer actually disable —
   a legend entry that is turned off must also stop rendering the related geometry (e.g. no cranes without
   churn eligibility).

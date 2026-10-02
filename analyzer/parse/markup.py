@@ -27,49 +27,164 @@ from . import Floor, ParseResult, _shorten
 # --------------------------------------------------------------------------
 
 _ATX = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_FENCE = re.compile(r"^\s*(```|~~~)")
+# A fence is a run of three or more backticks or three or more tildes, which
+# may be indented (a fence inside a list item is still a fence to this reader;
+# CommonMark's three-space limit is not enforced, so an indented fence never
+# becomes prose).  The *whole run* is captured because its length and character
+# are part of the fence: a closing fence must be the same character, at least as
+# long as the one that opened the block, and carry nothing after it.  A shorter
+# run (``` inside a ```` block) and a run with a trailing info string (```` ```json ````
+# opening a block of its own) are therefore content, not terminators -- reading
+# them as terminators is what mis-paired every fence in a document and left one
+# code block open for a thousand lines.
+_FENCE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+
+# The recovery pass is the one reading in this module that *infers*, and it is
+# only affordable because it happens once (see `parse_markdown`).  This bounds
+# it anyway, so no file can buy the analyzer a second pass over its whole tail:
+# past the cut the pre-existing reading is kept -- an unterminated fence obeyed
+# -- and the file says the recovery was skipped, because a cut the reader cannot
+# see is a measurement that found nothing.  The cut is this module's own rather
+# than `clones.MAX_SOURCE_BYTES`: that one bounds a *measurement* (fingerprinting
+# for twins) and this one bounds a *reading*, and the two are allowed to move
+# apart.
+MAX_RECOVERY_BYTES = 400_000
 
 
 def parse_markdown(source: str) -> ParseResult:
-    lines = source.splitlines()
-    floors: list[Floor] = []
-    in_fence = False
-    fence_marker = ""
-    prose = 0
-    logical = 0
+    """One floor per heading, prose as documentation, code excluded.
 
-    for i, raw in enumerate(lines, 1):
-        stripped = raw.strip()
-        fence = _FENCE.match(raw)
-        if fence:
-            marker = fence.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker
-            elif marker == fence_marker:
-                in_fence = False
-            continue
-        if not stripped:
-            continue
-        logical += 1
-        if in_fence:
-            continue
-        heading = _ATX.match(raw)
-        if heading:
-            floors.append(
-                Floor(
-                    name=_shorten(heading.group(2), 80) or "(untitled)",
-                    kind="heading",
-                    line=i,
-                    # A heading is one line, and `end_line` is that line.
-                    end_line=i,
-                    loc=1,
-                    depth=len(heading.group(1)) - 1,
+    **An unterminated fence is abandoned, not obeyed.**  A fence that is never
+    closed is a fault in the *reading*, not a statement that the rest of the file
+    is code: nothing after it says where the code stops.  Running the fenced
+    region to end-of-file therefore throws away every heading and every prose
+    line after the opener and reports a document with almost no floors -- a
+    silent, whole-file loss, which is the worst failure a city has (this reader
+    once measured its own 1,553-line README at 2 floors and 101 documentation
+    lines).  So the file is read a second time with that opener entering no
+    fence, and its tail is read as markdown again.  The alternative failure -- a
+    `#` comment inside a genuinely unterminated code block becoming a heading --
+    is bounded and is *said*: ``parse_error`` names the line and ``confidence``
+    drops to "low" (as `brace.py` does for an unterminated `/*`), so no reader
+    mistakes the recovered tail for a measurement.
+
+    **Exactly one opener is abandoned.**  Re-reading the file until nothing is
+    open is quadratic on a file full of stray openers -- measured at 4x per
+    doubling, 38.5 s on a 19,200-line file -- and every extra pass finds another
+    unterminated opener to *report*, so a file with one typo is described as
+    having three faults.  One abandoned opener costs two passes over the file
+    whatever the file contains, and what is left unclosed afterwards is named
+    rather than peeled.  Above `MAX_RECOVERY_BYTES` even those two passes are
+    not spent: the fence is obeyed, the pre-existing reading stands, and the note
+    says the recovery was skipped.
+
+    **What the recovery costs.**  Fence *body* lines already increment `logical`
+    before the `in_fence` skip, so `logical_loc` is unchanged whenever the
+    abandoned tail carries no further fence-looking line.  When it does carry
+    one, those markers become structure under the recovery and stop counting as
+    logical source lines, so `logical_loc` moves by one per reclassified marker.
+    That movement is real and is not claimed away: this is the one recovery in
+    this reader that can move a height, and it is disclosed (`confidence` drops
+    to "low") whenever it happens.
+    """
+    lines = source.splitlines()
+
+    def scan(abandon: int) -> tuple[list[Floor], int, int, int]:
+        """One pass over `lines`, yielding (floors, prose, logical, unclosed).
+
+        `abandon` is the 1-based line of an opening fence that never closed, or
+        0 for none: that line opens nothing, so what follows it is read as
+        markdown with fence matching restarted from there.
+        """
+        floors: list[Floor] = []
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        unclosed = 0
+        prose = 0
+        logical = 0
+
+        for i, raw in enumerate(lines, 1):
+            stripped = raw.strip()
+            fence = _FENCE.match(raw)
+            if fence:
+                run, rest = fence.group(2), fence.group(3)
+                if not in_fence:
+                    if i != abandon:
+                        in_fence = True
+                        fence_char = run[0]
+                        fence_len = len(run)
+                        unclosed = i
+                    continue
+                if run[0] == fence_char and len(run) >= fence_len and not rest.strip():
+                    in_fence = False
+                    unclosed = 0
+                elif stripped:
+                    # Looks like a fence and cannot be one: a shorter run than
+                    # the opener, or a run carrying an info string.  It is a
+                    # line of the document, so it counts as one.
+                    logical += 1
+                continue
+            if not stripped:
+                continue
+            logical += 1
+            if in_fence:
+                continue
+            heading = _ATX.match(raw)
+            if heading:
+                floors.append(
+                    Floor(
+                        name=_shorten(heading.group(2), 80) or "(untitled)",
+                        kind="heading",
+                        line=i,
+                        # A heading is one line, and `end_line` is that line.
+                        end_line=i,
+                        loc=1,
+                        depth=len(heading.group(1)) - 1,
+                    )
                 )
+            else:
+                prose += 1
+
+        return floors, prose, logical, unclosed
+
+    floors, prose, logical, unclosed = scan(0)
+    # The one opener the recovery abandons, the fence the recovered reading
+    # still ends inside, and whether the recovery was cut short by size.
+    still_open = 0
+    skipped = False
+    if unclosed:
+        if len(source) > MAX_RECOVERY_BYTES:
+            skipped = True
+        else:
+            floors, prose, logical, still_open = scan(unclosed)
+
+    notes: list[str] = []
+    confidence = "high"
+    if unclosed:
+        confidence = "low"
+        if skipped:
+            notes.append(
+                f"unterminated code fence opened at line {unclosed}: source over "
+                f"MAX_RECOVERY_BYTES ({MAX_RECOVERY_BYTES}), so the recovery was "
+                f"skipped and its tail was read as code"
             )
         else:
-            prose += 1
+            notes.append(
+                f"unterminated code fence opened at line {unclosed}: its tail is "
+                f"read as markdown, not code, so the floors below it are inferred"
+            )
+            if still_open:
+                # One fault was repaired and the file still ends inside a fence:
+                # that body was read as code, so reporting only the abandoned
+                # opener would understate what the reading could not see.  It is
+                # named as what it is -- a fence still open -- and never counted
+                # as a second fault in the file, because the file has one.
+                notes.append(
+                    f"the reading still ends inside a fence at line {still_open}, "
+                    f"read as code"
+                )
 
     # Markdown prose documents itself; fenced code does not have to.
     comments = len(_HTML_COMMENT.findall(source))
@@ -79,7 +194,9 @@ def parse_markdown(source: str) -> ParseResult:
         floors=floors,
         comment_lines=comments,
         doc_lines=prose + comments,
-        confidence="high",
+        confidence=confidence,
+        parse_error="; ".join(notes)[:200],
+        balanced=not unclosed,
     )
 
 
