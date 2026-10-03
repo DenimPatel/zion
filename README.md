@@ -17,15 +17,11 @@ instead of a report.
 To someone who doesn't know what it encodes, it is just a city. That is the
 point.
 
-```
-python3 zion.py stats  /path/to/repo [--json] # text report (or JSON), no 3D at all
-python3 zion.py build  /path/to/repo        # write a city into the cache dir
-python3 zion.py serve  /path/to/repo --open # build if needed, serve, open a browser
-python3 zion.py report /path/to/repo        # the architect's report as Markdown (or --format json)
-python3 zion.py selftest                    # derive the viewer's check() totals from the tree
-python3 zion.py build  /path/to/repo --compare v1.2   # mark everything that changed since a release
-python3 zion.py report /path/to/repo --compare main --fail-on new-cycle,new-violation   # a CI gate
-```
+## Quickstart
+
+**If you read one line: `python3 zion.py serve /path/to/repo --open` builds the
+city, serves it and opens a browser at it.** That is step 2. Step 1 is how you
+find out whether the tool works at all, and it writes nothing.
 
 **Where a city is written.** `build` takes `-o DIR`, and with no `-o` it writes to a
 per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`) rather than
@@ -35,11 +31,36 @@ be standing in. Pass `-o ../out`, or any other path, for a location of your own 
 *outside* the repository you are analyzing, because a city written inside it becomes part of that
 repository's next build. See *Install and requirements* below.
 
+1. `python3 zion.py stats /path/to/repo` — a text report, no 3D. It walks the
+   repository, reads its `git` history, prints what it found and **writes nothing**:
+   no output directory, no files, nothing to clean up. Add `--json` for the same
+   numbers machine-readably. If this runs, the tool works.
+
+2. `python3 zion.py serve /path/to/repo --open` — **this is the one.** It builds the
+   city if there is not one there already, serves it on `127.0.0.1` and opens a
+   browser at it. `--open` is what opens the browser; nothing opens one without it.
+
+3. In the city: `R` frames the whole plan, the view that shows you this is a map of
+   your repository and not a wall of boxes. `C` opens **City Hall**, the report card
+   for the repository as a whole; `L` toggles the **City Guide**, every signal the
+   city encodes, made switchable. *Using the city* below is the whole key list.
+
+**Later, or when you need one of these specifically:**
+
+```
+python3 zion.py build  /path/to/repo        # write a city and stop: no server, for CI or an artifact you ship
+python3 zion.py report /path/to/repo        # the architect's report as Markdown (or --format json)
+python3 zion.py selftest                    # derive the viewer's check() totals from the tree
+python3 zion.py build  /path/to/repo --compare v1.2   # mark everything that changed since a release
+python3 zion.py report /path/to/repo --compare main --fail-on new-cycle,new-violation   # a CI gate
+python3 zion.py bench   generate --files 50000         # a synthetic repository to scale against; writes 50k files into bench/tmp/
+```
+
 **Never serve a city that is not there.** `serve` runs the build first and refuses to bind if the
 build fails or wrote no `city.json`, and `--no-rebuild` on a directory with no city says so and
 exits 2 instead of printing a URL. `serve` also accepts `--encrypt`, `--single-file` and
 `--no-source`, so it can build what `build` can build. A browser opens **only** when `--open` is
-passed, as the command above does; without it `serve` prints the URL and waits, which is what a
+passed, as step 2 does; without it `serve` prints the URL and waits, which is what a
 script or an SSH session wants.
 
 Pure standard library. No `npm`, no `node_modules`, no third-party packages, no
@@ -1184,7 +1205,8 @@ link*.
 `file://` cannot fetch, and streaming needs `fetch()`, so these two requirements
 cannot both hold in one artifact. Zion ships both halves honestly:
 
-- `zion serve <repo>` is the normal path: full streaming, full scale.
+- `serve` is the normal path: full streaming, full scale. Step 2 of the
+  *Quickstart* above is the command; this section is the way round it.
 - `zion build <repo> --single-file` inlines the viewer, three.js, all city data
   and the CSS into one `city.html` that opens by double-click. The gate is
   size-based, because base64 inflates the payload by a third:
@@ -1232,7 +1254,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **525 tests across 21 modules** as of this revision, all green.
+The suite is **533 tests across 21 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1550,7 +1572,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   525 stdlib tests + committed fixture repositories
+tests/                   533 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional)
 bench/                   synthetic repository generator and measured results
 ```

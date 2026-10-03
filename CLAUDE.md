@@ -34,7 +34,7 @@ servable and a build never drops files into the directory you happened to be
 standing in. `serve` runs the build first and refuses to bind if it failed or
 wrote no `city.json`.
 
-Tests (525 tests in 21 modules, stdlib only, no test runner dependency):
+Tests (533 tests in 21 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'

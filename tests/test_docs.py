@@ -29,6 +29,17 @@ and closing that is IMP-146's job. What could be derived, is derived -- includin
 the one claim that had to be false to begin with, where a subcommand the parser
 gives no ``repo`` positional was described as taking a repository path, and the
 one that promised a browser ``serve`` does not open unless it is told to (IMP-093).
+
+``QuickstartTests`` is the same rule applied to the front page's first-run route
+(IMP-094), and it is the one place where *order* is asserted as a design
+decision rather than derived: which command comes first, and that the one that
+reaches a city comes last, are choices a reader is being sold. Everything the
+steps name is derived instead -- every command goes to ``zion.build_parser()``,
+the first step is checked for the absence of an ``--output`` the parser gives it,
+and the viewer keys the last step names are read out of ``main.js``'s own switch
+and have to be bound the way the step says. That is how the quickstart inherits
+the correction FEATURES.md got wrong on the way in: the acceptance criteria asked
+for "City Guide via ``C``", and ``case 'KeyC'`` opens City Hall.
 """
 
 from __future__ import annotations
@@ -696,6 +707,323 @@ class ServeClaimTests(unittest.TestCase):
             "README.md mentions %s only inside a code block, so nothing tells the reader "
             "that the browser opens only when it is asked for" % BROWSER_FLAG,
         )
+
+
+QUICKSTART = "## Quickstart"
+
+# The paragraph the quickstart's first command has to be read after.  It was
+# below the command block when the block was unordered, which is why it is named
+# here and not left to the reader.
+WHERE_A_CITY_IS_WRITTEN = "**Where a city is written.**"
+
+# A top-level item of the quickstart.  ``^(\d+)\.`` at column 0 is what keeps a
+# command in the demoted block -- and any sub-list under a step -- from being
+# counted as one of the steps.
+QUICKSTART_STEP = re.compile(r"^(\d+)\.(?: |$)")
+
+# A command written as a code span, which is how the steps carry one.
+SPAN_COMMAND = re.compile(r"`python3 (zion\.py [^`\n]+)`")
+
+# A command written as a bare line in the demoted block, comment and all.  The
+# trailing comment is dropped, so `# what this does` cannot be parsed as argv.
+BARE_COMMAND = re.compile(r"^(python3 zion\.py \S+(?:[ \t]+\S+)*?)(?:[ \t]*#.*)?$")
+
+# The path the documented commands stand in for.  Nothing here may be pointed at
+# a directory that exists, so it is swapped for a probe the parser accepts.
+DOCUMENTED_PATH = "/path/to/repo"
+PROBE = "zion-doc-probe"
+
+# The keys the quickstart's last step names, and the token the viewer's own key
+# arm has to carry for the claim made about them to be true.  Derived, not
+# restated: `case 'KeyC'` calls `cityHall`, so the quickstart's City Guide is `L`
+# and `C` is City Hall, and this is where that stops being a claim about
+# English.  A key rebound in `main.js` fails here instead of in a newcomer's
+# hands.
+FIRST_KEYS = (("R", ".frame("), ("C", "cityHall"), ("L", "togglePanels"))
+
+
+def _quickstart_section():
+    return _section("README.md", QUICKSTART)
+
+
+def _quickstart_steps():
+    """``(number, lines)`` per quickstart step, continuation lines included.
+
+    A step is an ordered item at column 0; its indented continuation belongs to
+    it, because that is where the sentence explaining the command continues.
+    """
+    lines = _quickstart_section().split("\n")
+    steps = []
+    for index, line in enumerate(lines):
+        match = QUICKSTART_STEP.match(line)
+        if match is None:
+            continue
+        body = [line[match.end():]]
+        for following in lines[index + 1:]:
+            if QUICKSTART_STEP.match(following) or not following.startswith((" ", "\t")):
+                break
+            body.append(following.strip())
+        steps.append((int(match.group(1)), body))
+    return steps
+
+
+def _commands_in(line):
+    """One command's argv as a single line writes it, or ``None``.
+
+    Both shapes the section uses: a code span in a step, and a bare line in the
+    demoted block, where a trailing ``#`` comment is dropped rather than parsed
+    as argv.  The documented repository path becomes a probe, so a caller can
+    hand the result straight to ``parse_args`` and be told the truth about the
+    subcommand and every flag on it.
+    """
+    span = SPAN_COMMAND.search(line)
+    bare = None if span else BARE_COMMAND.match(line)
+    if span is None and bare is None:
+        return None
+    words = (span or bare).group(1).split("zion.py", 1)[1].split()
+    return [PROBE if word == DOCUMENTED_PATH else word for word in words]
+
+
+def _documented_commands(lines):
+    """``[argv, ...]`` for every documented command in *lines*."""
+    found = [_commands_in(line) for line in lines]
+    return [argv for argv in found if argv is not None]
+
+
+def _step_line_numbers(lines):
+    """The indices of *lines* a quickstart step occupies, its own line included.
+
+    What is left over is everything else the section says -- the one-line summary
+    above the steps and the demoted block below them -- which is what the
+    "heavier commands are demoted" check needs to look at.
+    """
+    owned = set()
+    for index, line in enumerate(lines):
+        if QUICKSTART_STEP.match(line) is None:
+            continue
+        owned.add(index)
+        for following in range(index + 1, len(lines)):
+            if not lines[following].startswith((" ", "\t")):
+                break
+            owned.add(following)
+    return owned
+
+
+def _viewer_source():
+    with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _handled_keys(source):
+    """The letters the viewer's key handler binds, read out of its own switch."""
+    return {name[3:] for name in re.findall(r"case '(Key[A-Z])':", source)}
+
+
+def _key_arm(source, key):
+    """One ``case 'KeyX':`` arm of the viewer's switch, up to the next one."""
+    start = source.index("case 'Key%s':" % key)
+    following = source.find("\n    case ", start + 1)
+    return source[start:] if following < 0 else source[start:following]
+
+
+class QuickstartTests(unittest.TestCase):
+    """The front page's first-run route: ordered, and derived from the code.
+
+    The block this replaced was seven commands at equal visual weight, so a
+    newcomer could not tell that `stats` writes nothing, that `serve --open` is
+    the one command that reaches a city, or that the two `--compare` examples
+    are a later concern (IMP-094).
+
+    *Which* order is a documentation decision and is asserted as one.  What the
+    steps name is not: every command on the page is handed to
+    ``zion.build_parser()`` and has to parse, so neither a subcommand nor a flag
+    can be invented or renamed without a failure here; the first step has to be
+    a subcommand the parser gives no ``--output`` to, which is what "writes
+    nothing" means at the one level a reader can check; and the viewer keys the
+    last step names have to be keys the viewer binds, bound the way the step
+    says.
+
+    The edge is the same one the rest of this module has: the tests read which
+    command is in which step, not why.  Reordering the steps to put `bench`
+    first, or saying a different reason for each one, leaves them green.
+    """
+
+    def setUp(self):
+        self.lines = _quickstart_section().split("\n")
+        self.steps = _quickstart_steps()
+
+    def parsed(self, argv):
+        """*argv*'s namespace, or ``None`` if the parser rejects it."""
+        import zion
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return zion.build_parser().parse_args(list(argv))
+            except SystemExit:  # argparse already wrote the usage to the buffer
+                return None
+
+    def step_commands(self):
+        """``(number, argv)`` for every step that carries a command."""
+        return [
+            (number, argv)
+            for number, lines in self.steps
+            for argv in _documented_commands(lines)
+        ]
+
+    def test_the_steps_are_numbered_from_one_with_no_gaps(self):
+        self.assertGreaterEqual(
+            len(self.steps), 3, "a quickstart is a path, and this one is %d steps long" % len(self.steps)
+        )
+        numbers = [number for number, _ in self.steps]
+        self.assertEqual(
+            numbers,
+            list(range(1, len(numbers) + 1)),
+            "the quickstart's steps are not numbered in order: %s" % numbers,
+        )
+
+    def test_the_first_step_is_a_command_that_cannot_write_an_artifact(self):
+        """The safest step first, and "writes nothing" checked against the parser.
+
+        `stats` prints and returns; a subcommand the parser gives no `--output`
+        to cannot be pointed at a place to write, which is the claim a reader can
+        verify without reading `analyzer/`.
+        """
+        first = [argv for number, argv in self.step_commands() if number == self.steps[0][0]]
+        self.assertEqual(len(first), 1, "the first step carries %d commands" % len(first))
+        argv = first[0]
+        parsed = self.parsed(argv)
+        self.assertIsNotNone(parsed, "the parser rejects the quickstart's first command: %s" % argv)
+        self.assertEqual(
+            getattr(parsed, "repo", None),
+            PROBE,
+            "the first command does not read a repository: %s" % argv,
+        )
+        self.assertFalse(
+            hasattr(parsed, "output"),
+            "%s now takes an --output, so 'writes nothing' is no longer true of the "
+            "quickstart's first step" % argv[0],
+        )
+
+    def test_the_last_command_is_the_one_that_reaches_a_city(self):
+        commands = self.step_commands()
+        self.assertTrue(commands, "the quickstart's steps name no command")
+        argv = commands[-1][1]
+        self.assertEqual(
+            argv[0],
+            "serve",
+            "the last command in the quickstart is %s, so the command that reaches a city "
+            "is not the one a newcomer reads last" % " ".join(argv),
+        )
+        self.assertIn(
+            BROWSER_FLAG,
+            argv,
+            "the quickstart's last command does not pass %s, so it ends at a terminal "
+            "prompt rather than a city" % BROWSER_FLAG,
+        )
+
+    def test_every_command_the_front_page_shows_parses(self):
+        """No documented command, step or demoted, may name something absent.
+
+        Checked by handing it to the parser, so this fails for a subcommand that
+        is renamed, for a flag that is renamed, and for a flag that never
+        existed -- which a name list would not catch.
+        """
+        commands = _documented_commands(self.lines)
+        self.assertGreaterEqual(
+            len(commands),
+            len(_subcommands()),
+            "the quickstart shows %d commands where the parser has %d subcommands"
+            % (len(commands), len(_subcommands())),
+        )
+        for argv in commands:
+            with self.subTest(command=" ".join(argv)):
+                self.assertIsNotNone(self.parsed(argv), "the parser rejects: %s" % " ".join(argv))
+
+    def test_the_heavy_commands_are_demoted_below_the_steps(self):
+        """`report`, `selftest`, `bench` and both `--compare` examples are later.
+
+        Derived by position rather than by wording: a command written inside a
+        numbered step is on the first-run path whatever the sentence beside it
+        says about it.
+        """
+        owned = _step_line_numbers(self.lines)
+        stepped = "\n".join(line for n, line in enumerate(self.lines) if n in owned)
+        demoted = _documented_commands([line for n, line in enumerate(self.lines) if n not in owned])
+        self.assertTrue(
+            any("serve" in argv for argv in demoted),
+            "no command is demoted, so the numbered path and the block below it cannot be told apart",
+        )
+        for heavy in ("--compare", "--fail-on", "bench"):
+            with self.subTest(command=heavy):
+                self.assertNotIn(
+                    heavy, stepped, "%s is in the numbered path, so it is not marked later" % heavy
+                )
+                self.assertTrue(
+                    any(heavy in argv for argv in demoted),
+                    "%s is in no command at all" % heavy,
+                )
+
+    def test_the_city_step_comes_before_the_compare_examples(self):
+        compared = next((n for n, line in enumerate(self.lines) if "--compare" in line), None)
+        self.assertIsNotNone(compared, "the quickstart documents no --compare example")
+        served = max(number for number, argv in self.step_commands() if argv[0] == "serve")
+        step_at = {
+            int(QUICKSTART_STEP.match(line).group(1)): n
+            for n, line in enumerate(self.lines)
+            if QUICKSTART_STEP.match(line)
+        }
+        self.assertGreater(
+            served,
+            min(step_at),
+            "the step that reaches a city is the first step, so the quickstart has nothing to try first",
+        )
+        self.assertLess(
+            step_at[served],
+            compared,
+            "the --compare examples come before the step that reaches a city, so they are "
+            "not demoted",
+        )
+
+    def test_where_a_city_is_written_is_read_before_the_first_command(self):
+        paragraph = next(
+            (n for n, line in enumerate(self.lines) if line.startswith(WHERE_A_CITY_IS_WRITTEN)), None
+        )
+        self.assertIsNotNone(
+            paragraph,
+            "the paragraph saying where a city is written is gone from the quickstart",
+        )
+        first = next(n for n, line in enumerate(self.lines) if QUICKSTART_STEP.match(line))
+        self.assertLess(
+            paragraph,
+            first,
+            "the paragraph saying where a city is written comes after the first command, so "
+            "the reader runs it without knowing what it will write",
+        )
+
+    def test_each_key_the_quickstart_names_is_bound_that_way(self):
+        source = _viewer_source()
+        handled = _handled_keys(source)
+        named = set(re.findall(r"`([A-Z])`", "\n".join(line for _, lines in self.steps for line in lines)))
+        self.assertTrue(named, "the quickstart's last step names no key")
+        self.assertEqual(
+            named - handled,
+            set(),
+            "the quickstart names keys the viewer does not handle: %s"
+            % (", ".join(sorted(named - handled)) or "none"),
+        )
+        self.assertEqual(
+            named,
+            {key for key, _ in FIRST_KEYS},
+            "the quickstart names %s where the viewer's own key arms are %s"
+            % (", ".join(sorted(named)), ", ".join(key for key, _ in FIRST_KEYS)),
+        )
+        for key, token in FIRST_KEYS:
+            with self.subTest(key=key):
+                self.assertIn(
+                    token,
+                    _key_arm(source, key),
+                    "the viewer no longer binds `%s` to something containing %r" % (key, token),
+                )
 
 
 SUITE_SIZE = r"(\d[\d,]*)\s+tests\s+(?:across|in)\s+(\d[\d,]*)\s+modules"
