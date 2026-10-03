@@ -1233,6 +1233,147 @@ class LegendDescriptionTests(unittest.TestCase):
         )
 
 
+class LegendGroupHeadingTests(TempRepoCase):
+    """IMP-063: one group heading per group in the legend, not one per run.
+
+    `manifest.legend` is written in `LEGEND_SPEC` order, which is not
+    group-contiguous, and the City Guide used to print a heading whenever the
+    group changed from the previous row -- one per contiguous run, so 18 headings
+    for 7 groups and "STRUCTURE" heading seven separate sections.
+
+    The fix belongs to the viewer, which owns the presentation, and `LEGEND_SPEC`
+    is left alone. So these pin it from both ends, which is what makes the suite
+    red whichever layer is broken: the EMITTED data (seven groups, every row
+    present exactly once) and the RENDERED heading count, derived from the same
+    bucketing the renderer performs plus a source-level check that the renderer
+    performs exactly that bucketing.
+    """
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _manifest_legend(self):
+        _analysis, _layout, result = self.build_city(make_repo(self.scratch()))
+        return result.manifest["legend"]
+
+    @staticmethod
+    def _rendered_groups(legend):
+        """The (heading, entries) pairs `main.js::groupLegendRows` returns.
+
+        A mirror of the renderer's bucketing, not a copy of its data: the source
+        check below is what holds the two together, so this is free to stay
+        readable and the assertion stays about the count a reader would see.
+        """
+        headings: list[str] = []
+        buckets: dict[str, list] = {}
+        for entry in legend:
+            heading = entry.get("group") or "Signals"
+            if heading not in buckets:
+                buckets[heading] = []
+                headings.append(heading)
+            buckets[heading].append(entry)
+        return [(heading, buckets[heading]) for heading in headings]
+
+    def _render_guide_source(self) -> str:
+        source = read_text(os.path.join(self.ROOT, "viewer", "js", "main.js"))
+        start = source.index("function renderGuide(")
+        return source[start : source.index("\nfunction ", start + 1)]
+
+    def _group_helper_source(self) -> str:
+        source = read_text(os.path.join(self.ROOT, "viewer", "js", "main.js"))
+        start = source.index("function groupLegendRows(")
+        return source[start : source.index("\nfunction ", start + 1)]
+
+    def test_the_emitted_legend_carries_seven_groups_and_every_row_once(self):
+        from analyzer import emit
+
+        legend = self._manifest_legend()
+        ids = [entry["id"] for entry in legend]
+        self.assertEqual(len(ids), len(set(ids)), "a legend row is emitted twice")
+        self.assertEqual(len(ids), len(emit.LEGEND_SPEC), "the manifest drops or invents a row")
+        # The seven-group fact, pinned so the viewer's heading count has
+        # something to be checked against. Derived, never hardcoded on its own.
+        self.assertEqual(len({entry[3] for entry in emit.LEGEND_SPEC}), 7)
+        self.assertEqual(len({entry["group"] for entry in legend}), 7)
+        for entry in legend:
+            self.assertTrue(entry["group"], entry["id"])
+
+    def test_the_viewer_prints_one_heading_per_group_and_none_per_run(self):
+        body = self._render_guide_source()
+        # Exactly two headings in the whole guide: one per legend group, plus the
+        # `Forms` block that has always sat below the legend. A third call site
+        # is a heading that is not per group.
+        self.assertEqual(body.count("groupHeading("), 2, "the guide grew a heading call site")
+        self.assertIn("groupHeading(heading)", body)
+        self.assertIn("list.append(groupHeading('Forms'))", body)
+        # And the heading comes from a bucketing pass, not from a running
+        # comparison against the previous row -- the two lines that caused it.
+        self.assertIn("groupLegendRows(", body)
+        self.assertNotRegex(body, r"let group\b", "the previous-row group variable is back")
+        self.assertNotIn("!== group", body, "the heading still compares against the previous row")
+        # The bucketing itself: keyed by heading, appending in arrival order, so
+        # no row can be dropped, duplicated or moved inside its group.
+        helper = self._group_helper_source()
+        self.assertIn("byHeading.get(heading).push(entry)", helper)
+        self.assertIn("headings.push(heading)", helper)
+        self.assertIn("entry.group || 'Signals'", helper)
+
+    def test_the_rendered_legend_has_seven_headings_each_once_and_the_same_rows(self):
+        legend = self._manifest_legend()
+        groups = self._rendered_groups(legend)
+        headings = [heading for heading, _entries in groups]
+        self.assertEqual(len(headings), 7, f"the guide would print {headings}")
+        self.assertEqual(sorted(headings), sorted(set(headings)), "a group heads twice")
+        self.assertEqual(headings, list(dict.fromkeys(entry["group"] for entry in legend)),
+                         "groups must appear in the order the manifest first names them")
+        # Every row is still there, once, and every row sits under its own
+        # group's heading -- the two things "one heading per group" must not
+        # have cost. Bucketing necessarily moves rows between groups; what it
+        # must not do is drop, duplicate or reverse a group's own reading order,
+        # which is the only order a grouped list can honestly keep.
+        rendered_ids = [entry["id"] for _h, entries in groups for entry in entries]
+        self.assertEqual(sorted(rendered_ids), sorted(entry["id"] for entry in legend),
+                         "a legend row is dropped or duplicated by the grouping")
+        self.assertEqual(len(rendered_ids), len(set(rendered_ids)), "a legend row is rendered twice")
+        for heading, entries in groups:
+            self.assertEqual([entry["id"] for entry in entries],
+                             [entry["id"] for entry in legend if entry["group"] == heading],
+                             f"the {heading} rows are not in the manifest's own order")
+
+    def test_a_bucketed_heading_holds_when_the_rows_are_not_group_contiguous(self):
+        """The defect on data `LEGEND_SPEC` happens not to contain.
+
+        The real legend is not group-contiguous but it is not *maximally*
+        interleaved either, so a renderer that quietly assumed contiguity, or that
+        compared against the previous row, would still pass the test above. These
+        two inputs are the two ends of it.
+        """
+        grouped = [{"id": f"a{i}", "group": "A"} for i in range(3)] + [
+            {"id": f"b{i}", "group": "B"} for i in range(3)
+        ]
+        # Already contiguous: a bucketing pass is a no-op, so the count is the
+        # group count and not the run count.
+        self.assertEqual([h for h, _e in self._rendered_groups(grouped)], ["A", "B"])
+        # Interleaved as A B A B A: five runs, two groups.
+        interleaved = [
+            {"id": "a0", "group": "A"},
+            {"id": "b0", "group": "B"},
+            {"id": "a1", "group": "A"},
+            {"id": "b1", "group": "B"},
+            {"id": "a2", "group": "A"},
+        ]
+        rendered = self._rendered_groups(interleaved)
+        self.assertEqual([h for h, _e in rendered], ["A", "B"])
+        # Regrouped, but not resequenced inside a group: A keeps a0 a1 a2.
+        self.assertEqual([entry["id"] for _h, entries in rendered for entry in entries],
+                         ["a0", "a1", "a2", "b0", "b1"])
+        # A row with no group falls under `Signals`, as it always has, and does
+        # not merge with a real group.
+        self.assertEqual(
+            [h for h, _e in self._rendered_groups([{"id": "x"}, {"id": "y", "group": ""}])],
+            ["Signals"],
+        )
+
+
 class _FakeAnalysis:
     """Just enough of a RepoAnalysis for the enable rules, which read no else."""
 

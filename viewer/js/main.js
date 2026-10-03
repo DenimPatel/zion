@@ -609,46 +609,74 @@ function disabledReason(id) {
   return 'Not drawn: the repository history is too thin for this signal to mean anything.';
 }
 
+/**
+ * `manifest.legend` bucketed by `group`: one heading per group, rows contiguous.
+ *
+ * The rows arrive in `analyzer/emit.py::LEGEND_SPEC` order, which is not
+ * group-contiguous -- the seven groups run in order, and then the rows appended
+ * as later signals landed follow them, each carrying its own group -- so a row's
+ * neighbours are not its group. Both obvious renderings read badly. A heading on
+ * every change from the previous row prints one per run, so "STRUCTURE" heads
+ * seven sections and "Health", which sits in four of them, cannot be jumped to
+ * at all. A heading only on a group's first sighting prints seven but files
+ * every later row of an earlier group under whichever heading is above it.
+ *
+ * So the bucketing is derived here, in the layer that owns the presentation,
+ * instead of being demanded of an array this file does not own: groups appear in
+ * the order the manifest first names them, and rows keep their relative order
+ * inside a group, so nothing is dropped, duplicated or reordered.
+ */
+function groupLegendRows(entries) {
+  const headings = [];
+  const byHeading = new Map();
+  for (const entry of entries) {
+    const heading = entry.group || 'Signals';
+    if (!byHeading.has(heading)) {
+      byHeading.set(heading, []);
+      headings.push(heading);
+    }
+    byHeading.get(heading).push(entry);
+  }
+  return headings.map((heading) => ({ heading, entries: byHeading.get(heading) }));
+}
+
 function renderGuide() {
   const manifest = state.source.manifest;
   const list = document.getElementById('guide-list');
   list.innerHTML = '';
 
-  let group = null;
-  for (const entry of manifest.legend || []) {
-    const spec = LEGEND_KEYS[entry.id] || { kind: null, short: entry.id, reason: 'no layer to switch' };
-    const heading = entry.group || 'Signals';
-    if (heading !== group) {
-      list.append(groupHeading(heading));
-      group = heading;
+  for (const { heading, entries } of groupLegendRows(manifest.legend || [])) {
+    list.append(groupHeading(heading));
+    for (const entry of entries) {
+      const spec = LEGEND_KEYS[entry.id] || { kind: null, short: entry.id, reason: 'no layer to switch' };
+      // A degeneration flag that is off means the geometry was never drawn, so
+      // there is nothing for the reader to switch: say so rather than offer a
+      // dead control.
+      const disabled = entry.enabled === false;
+      list.append(
+        keyRow({
+          key: `legend:${entry.id}`,
+          label: spec.short,
+          short: entry.label,
+          colour: spec.colour,
+          // `entry.unit` is the LEGEND_SPEC unit -- the *quantity* the row
+          // encodes ("ratio", "commits", "files"). A row that measures something
+          // other than a building says so in its own unit, and that one wins: the
+          // cohesion kerb is drawn per district, and letting the analyzer's
+          // "ratio" through shadowed `unit: 'districts'` in LEGEND_KEYS, so the
+          // row counted files and read "52 of 52" for a layer that draws kerbs on
+          // 18 districts. A row that measures a folder counts folders.
+          unit: spec.unit || entry.unit,
+          kind: disabled ? null : spec.kind,
+          target: spec.target,
+          legend: entry.id,
+          reason: disabled ? disabledReason(entry.id) : spec.reason,
+          description: entry.description,
+          query: spec.query,
+          disabled,
+        })
+      );
     }
-    // A degeneration flag that is off means the geometry was never drawn, so
-    // there is nothing for the reader to switch: say so rather than offer a
-    // dead control.
-    const disabled = entry.enabled === false;
-    list.append(
-      keyRow({
-        key: `legend:${entry.id}`,
-        label: spec.short,
-        short: entry.label,
-        colour: spec.colour,
-        // `entry.unit` is the LEGEND_SPEC unit -- the *quantity* the row
-        // encodes ("ratio", "commits", "files"). A row that measures something
-        // other than a building says so in its own unit, and that one wins: the
-        // cohesion kerb is drawn per district, and letting the analyzer's
-        // "ratio" through shadowed `unit: 'districts'` in LEGEND_KEYS, so the
-        // row counted files and read "52 of 52" for a layer that draws kerbs on
-        // 18 districts. A row that measures a folder counts folders.
-        unit: spec.unit || entry.unit,
-        kind: disabled ? null : spec.kind,
-        target: spec.target,
-        legend: entry.id,
-        reason: disabled ? disabledReason(entry.id) : spec.reason,
-        description: entry.description,
-        query: spec.query,
-        disabled,
-      })
-    );
   }
 
   list.append(groupHeading('Forms'));

@@ -1882,3 +1882,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-062
 - **Priority score:** 12.5
 - **Notes:** Disclosed and correctly scoped out by the IMP-062 verifier, which confirmed the item's own acceptance criteria were satisfied.
+
+### IMP-143 — Assert the legend's rendered heading count in the node harness
+
+- **Status:** TODO
+- **Category:** testing    **Type:** test
+- **Area / files:** `tools/verify_city.mjs` (the `02-legend-rows` state), `viewer/js/main.js:629-641` (`groupLegendRows`), `tests/test_emit.py` (the 4 source-shape tests added by IMP-063)
+- **Intent:** IMP-063 fixed 18 legend headings for 7 groups, but only **one of its four** Python tests actually goes red on the buggy code, because Python cannot execute JS. The regression proof lives only in a manual browser run. `tools/verify_city.mjs` already drives a real browser over 15 states and can host the assertion that actually bites, turning this class of viewer bug from unverifiable-by-CI into something the harness fails on.
+- **Acceptance criteria:** 1. The `02-legend-rows` state asserts the rendered `.guide-group` heading count equals the number of distinct `group` values in `manifest.legend` (currently 7), and that the total entry count is unchanged. 2. Reverting `groupLegendRows` to the previous adjacency logic makes `tools/verify_city.mjs` exit non-zero with a clear message. 3. The check runs at both 1280x900 and 390x844. 4. `python3 zion.py selftest --check` and the full Python suite stay green.
+- **Verification method:** `export PATH="/Users/pvrun/.nvm/versions/node/v24.21.0/bin:$PATH" && node tools/verify_city.mjs --city .improve/artifacts/demo-city --out .improve/artifacts/shots` must go red when the fix is reverted and green with it
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-063
+- **Priority score:** 12
+- **Notes:** Filed by the IMP-063 verifier, which found the Python tests too weak to catch the regression they were written for. Note this requires node, so CI wiring is a separate concern (see IMP-123).
