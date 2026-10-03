@@ -31,7 +31,9 @@ python3 zion.py report /path/to/repo --compare main --fail-on new-cycle,new-viol
 per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`) rather than
 `./out`, and the printed line says so. `serve` uses the same place, so a plain `build` is now
 immediately servable and a `build` never drops files into the working directory you happened to
-be standing in. Pass `-o ./out` for the old location.
+be standing in. Pass `-o ../out`, or any other path, for a location of your own — but keep `-o`
+*outside* the repository you are analyzing, because a city written inside it becomes part of that
+repository's next build. See *Install and requirements* below.
 
 **Never serve a city that is not there.** `serve` runs the build first and refuses to bind if the
 build fails or wrote no `city.json`, and `--no-rebuild` on a directory with no city says so and
@@ -43,6 +45,56 @@ install step. `three.js` is vendored as a single file so the viewer works with
 no network at all.
 
 ---
+
+## Install and requirements
+
+| Requirement | What needs it | How to check |
+|---|---|---|
+| **Python 3.9 or newer** | the CLI and the analyzer are pure standard library, and 3.9 is the oldest interpreter the test suite is run on | `python3 --version` |
+| **`git` on your `PATH`** | history, churn, ownership and the census are read out of `git`, so every subcommand except `selftest` fails without it | `git --version` |
+| a browser | only to look at a city once it is built, and any static file server will do | — |
+
+There is **nothing to install**: no `pip install`, no virtualenv, no
+`requirements.txt`, no `pyproject.toml`, no `setup.py`. Cloning the repository
+*is* the install step.
+
+```
+git clone https://github.com/DenimPatel/zion.git
+cd zion
+python3 zion.py --help
+```
+
+`--help` prints every subcommand there is — `stats`, `build`, `serve`, `report`,
+`bench`, `selftest`. `stats`, `build`, `serve` and `report` take the path of a
+repository to read; `bench generate` writes a synthetic one instead, and
+`selftest` takes no path at all. Nothing else is required, and nothing else is
+asked for. The single optional extra is `--encrypt`'s AES-GCM: if `cryptography`
+happens to be installed it is used, and if it is not, the vendored
+`vendor/aes_gcm.py` does that work instead.
+
+The 3.9 floor is a tested one, not a hopeful one: the suite is run on a 3.9
+interpreter, and nothing under `zion.py` or `analyzer/` uses a standard-library
+feature newer than 3.9 except behind a fallback for its absence. That makes 3.9
+a *supported* floor rather than a proven minimum — nothing in the tree needs 3.9
+either, so an older interpreter is untested here rather than known broken. The
+workflow that publishes the vLLM city (`.github/workflows/pages-vllm.yml`) builds
+on **Python 3.12**; it builds a city but never runs the tests, so what holds 3.9
+in place is running the suite on a 3.9 interpreter. What that run cannot show is
+that anything older fails: a post-3.9 feature used without a fallback is caught
+when the suite reaches it on 3.9, not by reading the sources.
+
+**`node` is optional and only for development.** No subcommand needs `node`,
+`npm` or `node_modules`, and `three.js` is vendored under `vendor/`, so a city
+renders with no network at all. The one thing that wants `node` is
+`tools/verify_city.mjs`, the harness that drives the viewer through its named
+states and writes the screenshots; it plays no part in building, serving or
+reporting a city.
+
+**Analyzing writes nothing into the repository being analyzed.** With no `-o`,
+`build` and `serve` write to the per-repository cache directory described above,
+never to the tree you are standing in. The one exception is an explicit `-o`
+pointing *inside* the repository being analyzed: nothing guards against that, and
+the city then joins the next build's input, so keep `-o` outside the repository.
 
 ## The legend
 
@@ -1178,7 +1230,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **510 tests across 21 modules** as of this revision, all green.
+The suite is **519 tests across 21 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1496,7 +1548,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   458 stdlib tests + committed fixture repositories
+tests/                   519 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional)
 bench/                   synthetic repository generator and measured results
 ```

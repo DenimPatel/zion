@@ -1906,3 +1906,27 @@ ordering is by that value descending, ties by ID.
 - **Effort:** M    **Risk:** low    **Depends on:** none
 - **Priority score:** 12
 - **Notes:** Filed by the IMP-091 verifier. This is the recurring root cause behind at least four separate stale-count findings (IMP-033's Z-244 pointers, IMP-091's module count, IMP-120's stale demo images). Fixing the derivation once beats fixing each number.
+
+### IMP-145 — Stop reporting `posixpath` and `ntpath` as third-party on Python 3.9
+
+- **Status:** TODO
+- **Category:** correctness    **Type:** bug-fix
+- **Area / files:** `analyzer/deps.py` (the stdlib fallback path used on 3.9), discovered while verifying IMP-092
+- **Intent:** On Python 3.9 the stdlib-detection fallback is used instead of `sys.stdlib_module_names` (3.10+). That fallback omits `posixpath` and `ntpath`, so **zion's own dependency report on this repository lists two standard-library modules as third-party packages**. The tool misreports itself, which undermines every dependency signal it shows a reader and would look like a real finding to anyone running `zion report` or `--fail-on deps` on their own repo.
+- **Acceptance criteria:** 1. On a Python with no `sys.stdlib_module_names`, the fallback classifies `posixpath` and `ntpath` as standard library. 2. A test asserts these two names are never reported as third-party, on either code path. 3. Running `python3 zion.py report .` (or the dependency section of `stats`) on this repository reports no stdlib module as external. 4. No other module's classification changes.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_deeper.py' -q` or whichever file covers deps; `python3 zion.py report . -f json` grepped for `posixpath`/`ntpath`
+- **Effort:** S    **Risk:** low    **Depends on:** none
+- **Priority score:** 12
+- **Notes:** Found by the IMP-092 verifier while checking whether the new prerequisites text was true.
+
+### IMP-146 — Derive or gate the documented prose, not just the numbers
+
+- **Status:** TODO
+- **Category:** testing    **Type:** test
+- **Area / files:** `tests/test_docs.py` (the derivation tests added by IMP-092), `README.md` (the `## Install and requirements` section), `CLAUDE.md`
+- **Intent:** IMP-092's tests derive every **number** (Python floor, subcommand list, CI pin, suite size, named paths), but the **prose** is ungated: a verifier's mutation battery showed that deleting the whole `-o` caveat, deleting the whole "never writes into the analyzed repo" guarantee, or inverting the node requirement all leave the suite green. The section makes strong promises; none is under test.
+- **Acceptance criteria:** 1. Tests assert the presence of each substantive claim in the prerequisites section — the version floor, "no packages to install", node being dev-only, and the no-writes-into-the-analyzed-repo guarantee **with its `-o` exception**. 2. Removing or inverting any one of them fails a test. 3. `python3 zion.py selftest --check` stays green.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_docs.py' -q`, with the mutations re-run
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-092
+- **Priority score:** 10
+- **Notes:** Filed by the IMP-092 verifier: 9 of 17 prose mutations passed undetected. Numbers drift loudly; promises do not.
