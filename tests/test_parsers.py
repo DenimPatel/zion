@@ -559,6 +559,110 @@ class BraceScannerTests(unittest.TestCase):
         self.assertIn(str(FLOOR_SPAN_CAP), result.parse_error)
 
 
+class MethodFormBacktrackingTests(unittest.TestCase):
+    r"""IMP-002: the method-form pattern must not re-split a whitespace run.
+
+    `zion` reads repositories it does not control, so a Java/C++/C# file of
+    nothing but spaces used to be enough to stall a build: `\s` sat inside both
+    the modifier group and the type class, so one whitespace run had one valid
+    split per character and the engine walked all of them.
+    """
+
+    LINE_WIDTH = 4000
+    LINES = 200
+    LIMIT = 5.0
+
+    @staticmethod
+    def _bracket_bodies(source):
+        """The text of each `[...]` in a pattern, nested escapes included."""
+        bodies = []
+        index = 0
+        while index < len(source):
+            char = source[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char != "[":
+                index += 1
+                continue
+            end = index + 1
+            if end < len(source) and source[end] == "^":
+                end += 1
+            if end < len(source) and source[end] == "]":    # a leading `]` is a literal
+                end += 1
+            while end < len(source) and source[end] != "]":
+                end += 2 if source[end] == "\\" else 1
+            bodies.append(source[index:end + 1])
+            index = end + 1
+        return bodies
+
+    def test_no_character_class_absorbs_whitespace(self):
+        """The ambiguous construct is a `[...]` that contains `\\s`.
+
+        Two constructs able to consume the same whitespace character are what
+        make a run ambiguous, and the type class was one of them: it listed
+        `\\s` beside the modifier group's own `\\s` branch, so every point in a
+        run was a place the engine could start over.  Whitespace now appears
+        only as a whole separator between two other things.
+        """
+        classes = self._bracket_bodies(brace_mod._RE_METHOD_FORM.pattern)
+        self.assertEqual([body for body in classes if "\\s" in body], [])
+        # The shape still has the classes it needs, so this is a property of
+        # the rewrite and not of a pattern that stopped matching anything.
+        self.assertGreaterEqual(len(classes), 3)
+
+    def test_the_pattern_walks_a_whitespace_run_once(self):
+        """A run of spaces has one way to be consumed, so it costs O(n).
+
+        `parse_brace` skips blank lines before the pattern ever sees them, so
+        this asks the pattern itself.  The old one needed about ten seconds for
+        16,000 spaces; `LIMIT` is five.  This is the test that carries the
+        margin -- 0.0014 s measured, so `LIMIT` is some 3,500x its real cost --
+        because nothing but the regex is inside the timed region.
+        """
+        started = time.time()
+        brace_mod._RE_METHOD_FORM.match(" " * (self.LINE_WIDTH * 4))
+        elapsed = time.time() - started
+
+        self.assertLess(elapsed, self.LIMIT)
+
+    def test_two_hundred_wide_java_lines_stay_fast(self):
+        """The file shape FEATURES.md IMP-002 names, end to end.
+
+        200 lines of 4,000 characters each: a deep indent run and the closing
+        brace that ends a block, which is what a generated or minified Java
+        file looks like.  The old pattern needed a minute and a half for this;
+        the limit is generous on purpose -- it is here to catch the ambiguity
+        coming back, not to measure a speed.
+
+        Its margin is about 8x, not thousands, and saying so matters: this test
+        spends 0.61 s of which only 0.07 s is the regex (the rest is the
+        strip/mask pipeline, measured with a pattern that cannot match), so a
+        machine ~8x slower fails it whatever the pattern does.  The wide margin
+        lives in the test above, which asks the pattern itself.
+        """
+        line = " " * (self.LINE_WIDTH - 1) + "}"
+        source = (line + "\n") * self.LINES
+        started = time.time()
+        result = parse_text("Wide.java", source)
+        elapsed = time.time() - started
+
+        self.assertEqual(result.floors, [])
+        self.assertLess(elapsed, self.LIMIT)
+
+    def test_a_wide_line_still_finds_its_floor(self):
+        """Bounded is not blind: the shape still matches after the rewrite."""
+        source = ("public static int compute(int a) {\n"
+                  + " " * self.LINE_WIDTH
+                  + "return a;\n}\n")
+        started = time.time()
+        result = parse_text("Wide.java", source)
+        elapsed = time.time() - started
+
+        self.assertEqual([f.name for f in result.floors], ["compute"])
+        self.assertLess(elapsed, self.LIMIT)
+
+
 class FloorSpanTests(unittest.TestCase):
     """Z-253: one span convention, every parser, stated in one place.
 

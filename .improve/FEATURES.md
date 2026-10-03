@@ -1078,7 +1078,7 @@ ordering is by that value descending, ties by ID.
 - **Verification method:** python3 -m unittest discover -s tests -p 'test_*.py'
 - **Effort:** S    **Risk:** low    **Depends on:** none    **Depends on:** none
 - **Priority score:** 12
-
+- **Extended while verifying IMP-002:** the surviving quadratic in this parser is the **modifier chain**, not whitespace — measured at 4.0x per doubling and 0.33 s on an 8,000-character input, and still present after IMP-002's whitespace fix. This item must cover both shapes. Atomic groups and possessive quantifiers are unavailable before Python 3.11, so the fix must be structural.
 ### IMP-022 — Keep absolute paths out of `parse_error` in the published manifest
 
 - Keep absolute paths out of `parse_error` in the published manifest
@@ -1930,3 +1930,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-092
 - **Priority score:** 10
 - **Notes:** Filed by the IMP-092 verifier: 9 of 17 prose mutations passed undetected. Numbers drift loudly; promises do not.
+
+### IMP-147 — Make `_RE_PURE_VIRTUAL` in `brace.py` non-quadratic
+
+- **Status:** TODO
+- **Category:** security    **Type:** bug-fix
+- **Area / files:** `analyzer/parse/brace.py:494` (`_RE_PURE_VIRTUAL`), found while implementing IMP-002
+- **Intent:** The same ambiguous-quantifier shape IMP-002 fixed in `_RE_METHOD_FORM` is present in `_RE_PURE_VIRTUAL`, which is **not tracked anywhere** in the backlog. Measured at 4.0x growth per doubling and **7.5 s on a 136 KB input**, so a crafted file in an analyzed repository can stall the analyzer. Reported by the IMP-002 implementer rather than fixed there, because it was out of that item's scope.
+- **Acceptance criteria:** 1. The pattern is made unambiguous, preserving every match it currently produces — proven by a differential run over this repository's sources plus exhaustive fuzz, with **zero** disagreements in both match span and captured group. 2. Growth is linear on adversarial input of increasing size, measured and reported. 3. A regression test fails against the old pattern, using a structural assertion plus a generous bounded-execution test. 4. `python3 zion.py selftest --check` and the full suite stay green.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_parsers.py' -q`; the differential script and growth table recorded in the report
+- **Effort:** S    **Risk:** low    **Depends on:** none
+- **Priority score:** 20
+- **Notes:** Found by the IMP-002 implementer. Note that Python 3.9's `re` has **no** atomic groups or possessive quantifiers (both are 3.11+), so the fix must be structural rather than a regex-engine flag. `_RE_ABSTRACT_DECL` at `brace.py:490-492` is the same class and is already tracked as IMP-021.

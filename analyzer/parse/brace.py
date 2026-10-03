@@ -48,11 +48,37 @@ _RE_ASSIGN_FN = re.compile(
     r"(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
 )
 # Java/C#/C++ style: `public static int compute(` at depth 0.
+#
+# `\s` used to sit inside *both* the modifier group and the type class, so one
+# whitespace run had one valid split per character and the engine tried every
+# one: 4.0x per doubling, 2.6 s for an 8,000-character run.  Each construct
+# now owns a disjoint part of the line, so that split is unique: the same run
+# costs 2.0x per doubling, 0.0007 s at 8,000 characters, measured the same way
+# out to 512,000.
+#
+# That was the only ambiguity here, and removing it is all this rewrite did.
+# A *modifier chain* -- `public ` repeated with nothing after it -- is still
+# quadratic, and this pattern is *not* a linear search: the prefix group can
+# end at every token boundary and the lazy `(?:\s+TYPE+)*?` then tries every
+# iteration count, so k keywords cost k^2 attempts.  Measured at 8,000
+# characters: 4.0x per doubling, 0.33 s.  The previous pattern was quadratic
+# there too, so that is not a regression, but the constant is bigger --
+# 1.29x slower on `public `, 2.07x slower on `public` with no space at all.
+# Closing that last one needs `(?>...)` or a possessive quantifier, both of
+# which are Python 3.11 and this repo must run on 3.9.
+#
+# MATCH ONLY.  `parse_brace` is the sole call site and it calls `.match`, once
+# per non-blank line.  The old pattern began with `^`, which makes `search`
+# short-circuit to offset 0; without the anchor `search` retries at every
+# offset and measures 174x slower at 1,400 characters and 347x at 2,800 on a
+# modifier chain.  Do not point this pattern at a whole file with `search` or
+# `findall`.
 _RE_METHOD_FORM = re.compile(
-    r"^\s*(?:(?:public|private|protected|internal|static|final|virtual|override|"
+    r"(?:(?:public|private|protected|internal|static|final|virtual|override|"
     r"abstract|synchronized|native|unsafe|async|inline|constexpr|explicit|friend|"
     r"sealed|partial|extern|\s)+)"
-    r"[A-Za-z_][\w:<>,\[\]\.\?\*\s&]*?\s+([A-Za-z_]\w*)\s*\("
+    r"[A-Za-z_][\w:<>,\[\]\.\?\*&]*(?:\s+[\w:<>,\[\]\.\?\*&]+)*?"
+    r"\s+([A-Za-z_]\w*)\s*\("
 )
 
 METHOD_FORM_LANGS = {"java", "csharp", "cpp", "c", "dart", "groovy", "scala", "kt", "kotlin"}

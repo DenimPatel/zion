@@ -65,6 +65,45 @@ Network is never required to view a city.
    **390x844**, compare against `.improve/artifacts/baseline/`, require zero new console errors.
 4. `docs/*.md` roadmap item → status must be updated in the same commit that implements it.
 
+### Pre-change city comparison — use a worktree or a clone, never `git archive`
+
+`git archive REV | tar -x -C DIR` **cannot** produce a pre-change city here. An archive carries
+no `.git`, and the walker enumerates **git-tracked** files
+(`analyzer/walk.py:171-182`, `git ls-files --cached --others --exclude-standard`), so what gets
+built depends on where the extract lands. Both outcomes measured:
+
+| where the extract sits | what `git ls-files` returns | what `zion` builds |
+|---|---|---|
+| inside this repo's gitignored `.improve/artifacts/` | 0 bytes — the enclosing repo's exclude covers it | **0 buildings in 0 districts** |
+| `/tmp`-style scratch, no enclosing repo | fails, so the walker falls back to a disk walk | a city of 139 files with **no history** (`summary.json` `head: ""`, `headTs: 0.0`) |
+
+Neither is the pre-change city of this repository, so a `diff -rq` against one is comparing a real
+city with a wrong one. IMP-061 and IMP-002 both hit this; `verify-IMP-002.md` §8 has the
+measurements.
+
+```bash
+S=<scratch dir outside the repo>
+git worktree add --detach "$S/pre" <base-sha>          # 0.35 s, shares the object store
+#   or: git clone -q --local --no-hardlinks . "$S/pre" # self-contained, same result
+cp <untracked files the walk will pick up> "$S/pre/<same relative paths>"
+python3 "$S/pre/zion.py" build "$S/pre" -o "$S/pre-city"
+git worktree remove "$S/pre"
+```
+
+Verified: both recipes build 146 buildings / 21 districts, and both are byte-identical to each
+other except `summary.json`, `census.json`, `city.json` and `strings.bin`. Two things still make a
+naive comparison wrong:
+
+- `--others` picks up untracked, non-ignored files, so a freshly written report changes the
+  building count (144 → 146) and renumbers every `f/<id>.json`. Copy those files into the pre tree
+  so both sides hold the same file set.
+- `f/<id>.json` stores **interned string indices**, so one new name in `strings.bin` rewrites
+  nearly every payload. Resolve the interned fields — building `path`/`language` and each floor's
+  `name`/`doc` (`analyzer/emit.py:2644-2645`, `2700`, `2702`) — before comparing. Ignore
+  `generated`, the salted `root` path hash and stage timings in `summary.json`/`census.json`, and
+  `city.json`'s camera/bounds, which recompute from the city's extent when any building's logical
+  height moves.
+
 ### Playwright works here
 
 `pip3 install --user playwright` succeeded; chromium is cached at
