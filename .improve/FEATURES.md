@@ -1894,3 +1894,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-063
 - **Priority score:** 12
 - **Notes:** Filed by the IMP-063 verifier, which found the Python tests too weak to catch the regression they were written for. Note this requires node, so CI wiring is a separate concern (see IMP-123).
+
+### IMP-144 — Derive the documented counts and pointers instead of hardcoding them
+
+- **Status:** TODO
+- **Category:** documentation    **Type:** docs
+- **Area / files:** `analyzer/parse/markup.py:64`, `docs/FEATURES.md` (28 off-by-one `README.md:NNN` pointers), `docs/FEATURES.md` (the `Where:` pointers for Z-244 and others), `viewer/js/main.js` (the 153/161/200 self-test counts)
+- **Intent:** Hardcoded counts and line-number pointers rot silently. IMP-091's verifier found `README.md:1181` and `CLAUDE.md:37` claiming "458 tests across 20 modules" after the new test file made it 21, `analyzer/parse/markup.py:64` carrying a stale figure, and **28** off-by-one `README.md:NNN` pointers across `docs/`. IMP-033 left `docs/FEATURES.md`'s Z-244 `Where:` pointers ~50 lines stale for the same reason. Nothing catches any of this today.
+- **Acceptance criteria:** 1. Every documented test count and module count in `README.md` and `CLAUDE.md` is either corrected or replaced by a test that derives it from the tree, so it cannot drift. 2. `docs/` `Where:` pointers are either refreshed or replaced by a symbol name that does not move when lines shift. 3. A test fails when a documented count stops matching what the suite actually runs. 4. `analyzer/parse/markup.py:64`'s stale figure is corrected. 5. `python3 zion.py selftest --check` stays green.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_docs.py' -q`; `python3 zion.py selftest --check`
+- **Effort:** M    **Risk:** low    **Depends on:** none
+- **Priority score:** 12
+- **Notes:** Filed by the IMP-091 verifier. This is the recurring root cause behind at least four separate stale-count findings (IMP-033's Z-244 pointers, IMP-091's module count, IMP-120's stale demo images). Fixing the derivation once beats fixing each number.

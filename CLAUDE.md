@@ -34,7 +34,7 @@ servable and a build never drops files into the directory you happened to be
 standing in. `serve` runs the build first and refuses to bind if it failed or
 wrote no `city.json`.
 
-Tests (458 tests in 20 modules, stdlib only, no test runner dependency):
+Tests (510 tests in 21 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -122,7 +122,9 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
   close the fence above it; leading whitespace is allowed, because a fence inside a list item is still a
   fence. When a fence is left open to EOF the file is read a second time with that opener entering no
   fence, so its tail is read as markdown again instead of being thrown away — an unterminated fence once
-  cost this repository its own 1,553-line README (2 floors, 101 documentation lines; now 18 floors, 938).
+  cost this repository its own README (2 floors, 101 documentation lines; the recovery read that file
+  back at 18 floors, 938, and the stray opener behind it has since been deleted, so the fence-balanced
+  file measures 21 floors, 1,180 documentation lines).
   **Exactly one opener is abandoned** and that second pass is skipped above `MAX_RECOVERY_BYTES` (400,000
   bytes), because re-reading until nothing is open is quadratic — 4× per doubling, 38.5 s on a 19,200-line
   file — and every extra pass invents another fence to report as a fault. The fault is disclosed, never

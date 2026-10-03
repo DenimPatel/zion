@@ -37,7 +37,6 @@ be standing in. Pass `-o ./out` for the old location.
 build fails or wrote no `city.json`, and `--no-rebuild` on a directory with no city says so and
 exits 2 instead of printing a URL. `serve` also accepts `--encrypt`, `--single-file` and
 `--no-source`, so it can build what `build` can build.
-```
 
 Pure standard library. No `npm`, no `node_modules`, no third-party packages, no
 install step. `three.js` is vendored as a single file so the viewer works with
@@ -1179,7 +1178,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **458 tests across 20 modules** as of this revision, all green.
+The suite is **510 tests across 21 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
