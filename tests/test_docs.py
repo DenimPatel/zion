@@ -27,7 +27,8 @@ cover derived *facts*, not English: deleting the ``-o`` caveat or the whole
 "writes nothing into the repository" guarantee from the README leaves them green,
 and closing that is IMP-146's job. What could be derived, is derived -- including
 the one claim that had to be false to begin with, where a subcommand the parser
-gives no ``repo`` positional was described as taking a repository path.
+gives no ``repo`` positional was described as taking a repository path, and the
+one that promised a browser ``serve`` does not open unless it is told to (IMP-093).
 """
 
 from __future__ import annotations
@@ -368,6 +369,47 @@ def _code_spans(text):
     return set(re.findall(r"`([^`\n]+)`", text))
 
 
+# A documented command, not prose about one: the word after `zion.py` has to be an
+# invocation, so the block's indentation, a quickstart's `1.` numbering and a `$`
+# prompt are all allowed and a sentence that merely mentions `serve` is not.
+SERVE_INVOCATION = re.compile(r"python3\s+zion\.py\s+serve(?=[\s`]|$)")
+
+# What a trailing comment claims when it says the command opens one.
+CLAIMS_A_BROWSER = re.compile(r"open(?:s|ed|ing)?\s+(?:a|the|your)\s+browser", re.IGNORECASE)
+
+# The flag as the parser names it.  It is checked against the parser below rather
+# than trusted, so renaming it cannot silently desynchronise the documents from it;
+# this is the name the documents are expected to use.
+BROWSER_FLAG = "--open"
+
+
+def _serve_invocations(text):
+    """``(command, comment)`` for every documented ``zion.py serve`` invocation.
+
+    The command is the invocation through the first ``#``; the comment is the rest
+    of the line.  A ``#`` inside a path would be misread, but no documented command
+    here carries one, and parsing shell properly is not what this is for.
+    """
+    found = []
+    for line in text.split("\n"):
+        match = SERVE_INVOCATION.search(line)
+        if match is None:
+            continue
+        command, _, comment = line[match.start():].partition("#")
+        found.append((command.strip(), comment.strip()))
+    return found
+
+
+def _fenced_lines(name):
+    """1-based line numbers of *name* that sit inside a code block."""
+    lines = _lines(name)
+    spans, _ = _fence_spans(lines)
+    inside = set()
+    for open_line, close_line in spans:
+        inside.update(range(open_line, close_line + 1))
+    return inside
+
+
 PREREQUISITES = "## Install and requirements"
 WORKFLOW = os.path.join(".github", "workflows", "pages-vllm.yml")
 
@@ -532,6 +574,127 @@ class PrerequisitesTests(unittest.TestCase):
             "Python %s" % pin,
             self.section(),
             "the requirements section does not name the CI version %s" % pin,
+        )
+
+
+class ServeClaimTests(unittest.TestCase):
+    """The `serve` command, and the parser it has to agree with.
+
+    All three command lists -- `README.md`, `CLAUDE.md` and the module docstring
+    in `zion.py` -- said `serve` would "open a browser" while `--open` is
+    `action="store_true"` and is honoured only when it is given, so the one
+    command meant to get a newcomer to a city ended at a terminal prompt with no
+    browser and no hint that a flag was missing (IMP-093).
+
+    The default stays opt-in here on purpose.  Making `serve` open a browser
+    unasked would be a behaviour change and would surprise anything scripting it,
+    so the fix belongs in the documents, and what is checked below is the
+    documents against `zion.build_parser()` rather than against a second typed
+    copy of it.  A line-range check would not survive the quickstart the command
+    block is scheduled to become, so the block is found by what it invokes.
+    """
+
+    def setUp(self):
+        import zion
+
+        self.sources = {name: _read(name) for name in DOC_FILES}
+        self.sources["zion.py docstring"] = zion.__doc__ or ""
+
+    def parsed(self, *argv):
+        """`serve`'s namespace for *argv*, or ``None`` if the parser rejects it."""
+        import zion
+
+        parser = zion.build_parser()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return parser.parse_args(list(argv))
+            except SystemExit:  # argparse already wrote the usage to the buffer
+                return None
+
+    def test_the_browser_is_opt_in(self):
+        """The default, pinned: it is the claim every document has to match."""
+        parsed = self.parsed("serve", "zion-doc-probe")
+        self.assertIsNotNone(parsed, "the parser no longer accepts `serve REPO`")
+        self.assertFalse(
+            parsed.open,
+            "`serve` now opens a browser unless it is told not to. That is a behaviour "
+            "change, not a documentation fix: if it is wanted, change the documented "
+            "commands and this assertion in the same commit.",
+        )
+
+    def test_every_documented_subcommand_is_a_subcommand(self):
+        real = _subcommands()
+        for name, text in sorted(self.sources.items()):
+            named = set(re.findall(r"zion\.py ([a-z][a-z-]*)", text))
+            with self.subTest(document=name):
+                self.assertEqual(
+                    named - real,
+                    set(),
+                    "%s documents %s, which is not one of the %d subcommands"
+                    % (name, ", ".join(sorted(named - real)) or "none", len(real)),
+                )
+
+    def test_a_documented_serve_command_asks_for_the_browser(self):
+        for name, text in sorted(self.sources.items()):
+            invocations = _serve_invocations(text)
+            with self.subTest(document=name):
+                self.assertTrue(
+                    invocations,
+                    "%s documents no `zion.py serve` command at all" % name,
+                )
+                self.assertTrue(
+                    any(BROWSER_FLAG in command for command, _ in invocations),
+                    "%s documents no `serve` command passing %s, so reaching a city needs "
+                    "a flag the reader is never shown" % (name, BROWSER_FLAG),
+                )
+
+    def test_no_documented_serve_command_claims_an_unopened_browser(self):
+        """The false claim itself: "open a browser" with nothing that opens one."""
+        for name, text in sorted(self.sources.items()):
+            for command, comment in _serve_invocations(text):
+                if not CLAIMS_A_BROWSER.search(comment):
+                    continue
+                with self.subTest(document=name, command=command):
+                    self.assertIn(
+                        BROWSER_FLAG,
+                        command,
+                        "%s says this command opens a browser and it does not pass %s: %r"
+                        % (name, BROWSER_FLAG, command),
+                    )
+
+    def test_every_flag_a_documented_serve_command_uses_is_real(self):
+        """Both directions of the spelling: no invented flag, and `--open` exists.
+
+        Only flags whose values are not on the same line are probed. `--compare
+        v1.2` cannot be, because `v1.2` is a revision the tree may not have and
+        `--district-depth N` is not an integer, so argparse's rejection would say
+        nothing about the flag's spelling. `serve` takes neither, and its
+        documented line is the one this item is about.
+        """
+        self.assertIsNotNone(
+            self.parsed("serve", "zion-doc-probe", BROWSER_FLAG),
+            "`zion.py serve` no longer accepts %s, so no document can pass it" % BROWSER_FLAG,
+        )
+        for name, text in sorted(self.sources.items()):
+            for command, _ in _serve_invocations(text):
+                for flag in re.findall(r"--[a-z][a-z-]*", command):
+                    with self.subTest(document=name, command=command, flag=flag):
+                        self.assertIsNotNone(
+                            self.parsed("serve", "zion-doc-probe", flag),
+                            "%s documents %r, which `zion.py serve` does not accept"
+                            % (name, command),
+                        )
+
+    def test_the_readme_states_the_opt_in_outside_the_command_block(self):
+        """A flag inside the code block is a flag only the reader copies. Say it too."""
+        lines = _lines("README.md")
+        fenced = _fenced_lines("README.md")
+        prose = [text for number, text in enumerate(lines, 1) if number not in fenced]
+        self.assertIn(
+            "`%s`" % BROWSER_FLAG,
+            "\n".join(prose),
+            "README.md mentions %s only inside a code block, so nothing tells the reader "
+            "that the browser opens only when it is asked for" % BROWSER_FLAG,
         )
 
 

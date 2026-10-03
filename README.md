@@ -20,7 +20,7 @@ point.
 ```
 python3 zion.py stats  /path/to/repo [--json] # text report (or JSON), no 3D at all
 python3 zion.py build  /path/to/repo        # write a city into the cache dir
-python3 zion.py serve  /path/to/repo        # build if needed, serve, open a browser
+python3 zion.py serve  /path/to/repo --open # build if needed, serve, open a browser
 python3 zion.py report /path/to/repo        # the architect's report as Markdown (or --format json)
 python3 zion.py selftest                    # derive the viewer's check() totals from the tree
 python3 zion.py build  /path/to/repo --compare v1.2   # mark everything that changed since a release
@@ -38,7 +38,9 @@ repository's next build. See *Install and requirements* below.
 **Never serve a city that is not there.** `serve` runs the build first and refuses to bind if the
 build fails or wrote no `city.json`, and `--no-rebuild` on a directory with no city says so and
 exits 2 instead of printing a URL. `serve` also accepts `--encrypt`, `--single-file` and
-`--no-source`, so it can build what `build` can build.
+`--no-source`, so it can build what `build` can build. A browser opens **only** when `--open` is
+passed, as the command above does; without it `serve` prints the URL and waits, which is what a
+script or an SSH session wants.
 
 Pure standard library. No `npm`, no `node_modules`, no third-party packages, no
 install step. `three.js` is vendored as a single file so the viewer works with
@@ -1230,7 +1232,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **519 tests across 21 modules** as of this revision, all green.
+The suite is **525 tests across 21 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1548,7 +1550,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   519 stdlib tests + committed fixture repositories
+tests/                   525 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional)
 bench/                   synthetic repository generator and measured results
 ```

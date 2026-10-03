@@ -13,7 +13,7 @@ is vanilla JS + a vendored `three.js`, no build step, no `npm`/`node_modules`.
 ```
 python3 zion.py stats  /path/to/repo [--json] # text report (or JSON), no build artifacts
 python3 zion.py build  /path/to/repo [-o DIR] [--district-depth N] [--include-noise] [--encrypt] [--single-file]
-python3 zion.py serve  /path/to/repo        # build if needed, serve, open a browser
+python3 zion.py serve  /path/to/repo --open  # build if needed, serve, open a browser
 python3 zion.py report /path/to/repo [--format md|json] [--compare REV] [--baseline summary.json] [--fail-on LIST]
 python3 zion.py build  /path/to/repo --compare REV   # delta against a revision instead of the last build
 python3 zion.py selftest [--check]          # derive (and gate) the viewer's check() totals from the tree
@@ -34,7 +34,7 @@ servable and a build never drops files into the directory you happened to be
 standing in. `serve` runs the build first and refuses to bind if it failed or
 wrote no `city.json`.
 
-Tests (519 tests in 21 modules, stdlib only, no test runner dependency):
+Tests (525 tests in 21 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'

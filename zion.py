@@ -3,7 +3,7 @@
 
     python3 zion.py stats  <repo>            # text report, no 3D at all
     python3 zion.py build  <repo> [-o DIR]   # write a city
-    python3 zion.py serve  <repo>            # build if needed, serve, open
+    python3 zion.py serve  <repo> --open     # build if needed, serve, open a browser
     python3 zion.py report <repo>            # architect's report (Markdown/JSON), CI gate
     python3 zion.py bench  generate          # synthetic repo for 50k testing
     python3 zion.py selftest [--check]       # derive the viewer's self-test total
