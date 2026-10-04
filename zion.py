@@ -374,6 +374,7 @@ def cmd_report(args) -> int:
 
 
 def cmd_serve(args) -> int:
+    import errno
     import http.server
     import socketserver
     import threading
@@ -424,8 +425,24 @@ def cmd_serve(args) -> int:
         allow_reuse_address = True
         daemon_threads = True
 
-    with Server(("127.0.0.1", args.port), QuietHandler) as httpd:
-        url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    # A port the machine will not give us is the ordinary way `serve` fails, so
+    # it gets one line and a usage exit rather than a traceback: anything else
+    # is a real fault and still propagates.
+    host = "127.0.0.1"
+    try:
+        httpd = Server((host, args.port), QuietHandler)
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            print(f"error: cannot bind {host}:{args.port}: address already in use", file=sys.stderr)
+            return 2
+        if error.errno in (errno.EACCES, errno.EPERM):
+            print(f"error: cannot bind {host}:{args.port}: permission denied "
+                  f"(ports below 1024 need root; --port 0 takes any free port)", file=sys.stderr)
+            return 2
+        raise
+
+    with httpd:
+        url = f"http://{host}:{httpd.server_address[1]}/"
         # Flushed: a server that prints its address into a pipe (or a log file)
         # and then blocks would otherwise say nothing at all until it is killed.
         print(f"Zion serving {out_dir}", flush=True)
@@ -662,6 +679,23 @@ def cmd_selftest(args) -> int:
 # --------------------------------------------------------------------------
 
 
+def port_number(text: str) -> int:
+    """`--port` as argparse wants it: a number in 0-65535, or a usage error.
+
+    Checked here rather than at the bind, because a port nobody can use is
+    wrong in the invocation, and `bind()` answers that with an `OverflowError`
+    traceback and a 1 that means "a gate failed".  argparse already exits 2 for
+    an unusable argument, which is the same code `serve` refuses with.
+    """
+    try:
+        port = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port number")
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port {port} is outside 0-65535")
+    return port
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zion", description="Turn a repository into an explorable 3D city."
@@ -703,7 +737,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="inline everything into one city.html (small repos only)")
     p_serve.add_argument("--no-source", action="store_true",
                          help="omit interior source bodies")
-    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--port", type=port_number, default=8765, metavar="PORT",
+                         help="port to bind on 127.0.0.1, 0-65535 (0 takes any free port)")
     p_serve.add_argument("--open", action="store_true", help="open a browser")
     p_serve.add_argument("--no-rebuild", action="store_true", help="serve the existing build")
     p_serve.set_defaults(func=cmd_serve)

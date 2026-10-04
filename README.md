@@ -58,10 +58,14 @@ python3 zion.py bench   generate --files 50000         # a synthetic repository 
 
 **Never serve a city that is not there.** `serve` runs the build first and refuses to bind if the
 build fails or wrote no `city.json`, and `--no-rebuild` on a directory with no city says so and
-exits 2 instead of printing a URL. `serve` also accepts `--encrypt`, `--single-file` and
-`--no-source`, so it can build what `build` can build. A browser opens **only** when `--open` is
-passed, as step 2 does; without it `serve` prints the URL and waits, which is what a
-script or an SSH session wants.
+exits 2 instead of printing a URL. A port the machine will not give it is the same case, and gets
+the same answer: one line on stderr naming the port and exit 2, whether it is already bound or
+below 1024 without root (both used to be a traceback and exit 1). A `--port` outside 0-65535 never
+reaches the bind at all — `argparse` rejects it as a usage error, which also exits 2, and
+`--help` states the range. `--port 0` stays the way to ask for any free port. `serve` also accepts
+`--encrypt`, `--single-file` and `--no-source`, so it can build what `build` can build. A browser
+opens **only** when `--open` is passed, as step 2 does; without it `serve` prints the URL and waits,
+which is what a script or an SSH session wants.
 
 Pure standard library. No `npm`, no `node_modules`, no third-party packages, no
 install step. `three.js` is vendored as a single file so the viewer works with
@@ -1254,7 +1258,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **537 tests across 21 modules** as of this revision, all green.
+The suite is **541 tests across 21 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1572,7 +1576,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   537 stdlib tests + committed fixture repositories
+tests/                   541 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional)
 bench/                   synthetic repository generator and measured results
 ```

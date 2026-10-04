@@ -313,6 +313,132 @@ class ServeTests(TempRepoCase):
         self.assertGreater(read_json(os.path.join(stale, "city.json"))["delta"]["removedCount"], 0)
 
 
+class ServePortClashTests(TempRepoCase):
+    """A port the machine will not give us is a one-line error, not a traceback.
+
+    The ports are never written down: a clash test binds an ephemeral one and
+    holds it, a privileged test asks the OS which port it refuses, and an
+    out-of-range test asks for a number no socket can carry.  So none of them
+    can collide with the literal ports the older serve tests use, or with any
+    port another agent is using.
+    """
+
+    def _hold_port(self) -> int:
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        return holder.getsockname()[1]
+
+    def _refused_privileged_port(self) -> int:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(probe.close)
+        for candidate in range(1, 1024):
+            try:
+                probe.bind(("127.0.0.1", candidate))
+            except PermissionError:
+                return candidate  # refused for privilege, which is the case under test
+            except OSError:
+                continue  # someone else has it; try the next one
+            probe.close()
+            self.skipTest("this process can bind privileged ports, so there is nothing to refuse")
+        self.skipTest("no privileged port refused a bind on this machine")
+
+    def test_a_bound_port_says_one_line_and_exits_two(self):
+        port = self._hold_port()
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("city")
+        server = ServeProcess(self, [repo, "-o", out, "--port", str(port)])
+        try:
+            server.proc.wait(timeout=300)
+        except subprocess.TimeoutExpired:  # pragma: no cover - only on the old code
+            server.stop()
+            raise AssertionError("serve kept running on a port that was already bound")
+        out_text, err_text = server.stdout(), server.stderr()
+        self.assertEqual(server.proc.returncode, 2, err_text)
+        self.assertEqual(
+            err_text.strip(),
+            f"error: cannot bind 127.0.0.1:{port}: address already in use",
+        )
+        self.assertNotIn("Traceback", err_text)
+        self.assertNotIn("Zion serving", out_text)
+        self.assertNotIn("http://", out_text)
+
+    def test_a_privileged_port_says_one_line_and_exits_two(self):
+        port = self._refused_privileged_port()
+        # No build: the bind is the only thing under test, and `--no-rebuild`
+        # on a directory holding a stub city.json gets there in milliseconds.
+        out = self.scratch("city")
+        os.makedirs(out)
+        write_file(out, "city.json", "{}\n")
+        server = ServeProcess(self, [out, "-o", out, "--no-rebuild", "--port", str(port)])
+        try:
+            server.proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:  # pragma: no cover - only on the old code
+            server.stop()
+            raise AssertionError(f"serve kept running on the privileged port {port}")
+        out_text, err_text = server.stdout(), server.stderr()
+        self.assertEqual(server.proc.returncode, 2, err_text)
+        self.assertEqual(
+            err_text.strip(),
+            f"error: cannot bind 127.0.0.1:{port}: permission denied "
+            f"(ports below 1024 need root; --port 0 takes any free port)",
+        )
+        self.assertNotIn("Traceback", err_text)
+        self.assertNotIn("http://", out_text)
+
+    def test_a_port_no_socket_can_carry_is_a_usage_error_and_exits_two(self):
+        repo = self.scratch("repo")
+        os.makedirs(repo)
+        proc = run_zion("serve", repo, "--port", str(2 ** 16))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("zion serve: error: argument --port", proc.stderr)
+        self.assertIn(f"port {2 ** 16} is outside 0-65535", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertNotIn("http://", proc.stdout)
+        # The range the parser accepts is written down where a user looks.
+        self.assertIn("0-65535", run_zion("serve", "--help").stdout)
+
+    def test_only_the_two_bind_refusals_are_caught(self):
+        import errno
+
+        import zion
+
+        out = self.scratch("city")
+        os.makedirs(out)
+        write_file(out, "city.json", "{}\n")
+        args = argparse.Namespace(output=out, no_rebuild=True, port=4242, open=False)
+
+        def raises(error):
+            # A real class, because `cmd_serve` builds its Server subclass from
+            # whatever this name resolves to at call time.
+            class Server:
+                def __init__(self, *a, **kw):
+                    raise error
+
+            return Server
+
+        refused = (
+            (OSError(errno.EADDRINUSE, "Address already in use"),
+             f"error: cannot bind 127.0.0.1:4242: address already in use"),
+            (PermissionError(errno.EACCES, "Permission denied"),
+             "error: cannot bind 127.0.0.1:4242: permission denied "
+             "(ports below 1024 need root; --port 0 takes any free port)"),
+        )
+        for error, expected in refused:
+            with mock.patch("socketserver.ThreadingTCPServer", raises(error)):
+                with mock.patch("sys.stderr", new=io.StringIO()) as err:
+                    self.assertEqual(zion.cmd_serve(args), 2)
+            self.assertEqual(err.getvalue().strip(), expected)
+
+        # A bind that fails for any other reason is still a fault to see, and so
+        # is anything that is not an OSError at all.
+        for other in (OSError(errno.EINVAL, "Invalid argument"), OverflowError("port must be 0-65535.")):
+            with mock.patch("socketserver.ThreadingTCPServer", raises(other)):
+                with self.assertRaises(type(other)):
+                    zion.cmd_serve(args)
+
+
 class BenchTests(TempRepoCase):
     def test_bench_generate_writes_a_repository_and_bench_run_is_either_implemented_or_not_advertised(self):
         target = self.scratch("bench-repo")
