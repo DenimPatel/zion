@@ -41,7 +41,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (563 tests in 21 modules, stdlib only, no test runner dependency):
+Tests (571 tests in 21 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'

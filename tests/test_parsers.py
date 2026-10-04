@@ -402,6 +402,10 @@ class BraceScannerTests(unittest.TestCase):
         self.assertEqual(result.floors[0].end_line, 1 + FLOOR_SPAN_CAP)
         self.assertIn("1 of 1 floors", result.parse_error)
         self.assertLess(elapsed, 5.0)
+        # A file that ends N levels deep is a fault in the file, and since
+        # IMP-009 it is named as one instead of reading as balanced.
+        self.assertFalse(result.balanced)
+        self.assertIn("never closed", result.parse_error)
 
     def test_a_bounded_floor_keeps_medium_confidence(self):
         source = (
@@ -538,10 +542,13 @@ class BraceScannerTests(unittest.TestCase):
         """
         bounded = "function ok() {\n  return 1;\n}\n"
         tail = "  doWork();\n" * (FLOOR_SPAN_CAP + 10)
+        # The last floor's closing brace sits past the cap, so the walk still
+        # cannot find it and the file is balanced -- which is the whole point of
+        # this fixture: only the cap may condemn it, not a fault in the source.
         source = (
             bounded
             + "function firstOk() {\n  return 2;\n}\n"
-            + "function unclosed() {\n" + tail
+            + "function unclosed() {\n" + tail + "}\n"
         )
         result = parse_brace(source, "javascript")
         by_name = {floor.name: floor for floor in result.floors}
@@ -557,6 +564,258 @@ class BraceScannerTests(unittest.TestCase):
         self.assertEqual(result.confidence, "medium")
         self.assertIn("1 of 3 floors", result.parse_error)
         self.assertIn(str(FLOOR_SPAN_CAP), result.parse_error)
+        self.assertTrue(result.balanced)
+
+
+class UnbalancedBraceTests(unittest.TestCase):
+    """IMP-009: braces that do not balance are reported, not absorbed.
+
+    `_strip` clamped brace depth at zero, so a `}` with nothing to close quietly
+    became a no-op and the file reported `balanced=True` at `confidence="medium"`
+    -- the same verdict a correct file gets.  Every number the clamp feeds (floor
+    extents, floor counts, and through them building heights) was therefore
+    computed from depths the file does not have, and no reader could tell.
+
+    The clamp stays, because it is load-bearing: `base` is the shallowest depth
+    any declaration was found at, so an unclamped dip drags `base` below the
+    file's own top level and deletes the floors above it (measured: one stray `}`
+    after `class Store` cost the plan the `Store` floor entirely).  What changed
+    is the verdict -- the `}` with nothing open is counted, a file that ends deep
+    is measured, and both set `balanced=False`, `confidence="low"` and a
+    `parse_error` that says which way the file is out.
+    """
+
+    # 18 lines, two top-level floors, one nested pair of methods.  `Store` is
+    # lines 3-14 and `run` is 16-18, both closing brace included.
+    BALANCED = (
+        "const label = `a ${1 + 2}`;\n"
+        "\n"
+        "class Store {\n"
+        "  constructor(name) {\n"
+        "    this.name = name;\n"
+        "  }\n"
+        "\n"
+        "  get(key) {\n"
+        "    if (key === 'missing') {\n"
+        "      return 1;\n"
+        "    }\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n"
+        "\n"
+        "function run() {\n"
+        "  return label;\n"
+        "}\n"
+    )
+
+    def test_a_balanced_file_is_unchanged(self):
+        """The pinned expectation the other three tests are measured against.
+
+        Every number here was read off the parser before the change and is
+        byte-identical after it: an unbalanced verdict must not move a single
+        floor extent, floor count or line of documentation.
+        """
+        result = parse_brace(self.BALANCED, "javascript")
+        self.assertTrue(result.balanced)
+        self.assertEqual(result.confidence, "medium")
+        self.assertEqual(result.parse_error, "")
+        self.assertEqual(
+            [(f.name, f.kind, f.line, f.end_line, f.loc, f.complexity) for f in result.floors],
+            [("Store", "class", 3, 14, 12, 1), ("run", "function", 16, 18, 3, 0)],
+        )
+        self.assertEqual(result.logical_loc, 15)
+        # The scanner agrees there is nothing to report.
+        stripped = brace_mod._strip(self.BALANCED, "javascript")
+        self.assertEqual((stripped.negative_depth, stripped.final), (0, 0))
+
+    def test_an_extra_closing_brace_is_reported(self):
+        """One `}` too many: `balanced` was True and the note was empty."""
+        result = parse_brace(self.BALANCED + "}\n", "javascript")
+        self.assertFalse(result.balanced)
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("closing brace(s) with no partner", result.parse_error)
+        self.assertIn("1 closing brace", result.parse_error)
+        self.assertEqual(
+            brace_mod._strip(self.BALANCED + "}\n", "javascript").negative_depth, 1
+        )
+        # The plan is still reported whole -- the clamp is kept on purpose -- and
+        # only the verdict differs from the balanced fixture above.
+        self.assertEqual(
+            [(f.name, f.line, f.end_line) for f in result.floors],
+            [("Store", 3, 14), ("run", 16, 18)],
+        )
+
+    def test_an_extra_closing_brace_before_any_declaration_is_reported(self):
+        """A stray `}` on line 1, with nothing above it to lose.
+
+        This shape is harmless to the floor plan either way, and saying so is
+        the point: with the depth dip at the very top, the declarations that
+        follow still land at depth 0, so `base` stays 0 and `Store` and `run`
+        both come back.  It is *not* the shape that pins the clamp -- the
+        verifier measured this one deleting nothing -- so no claim is made
+        about it here.  What it does pin is the verdict: a `}` with no partner
+        is reported instead of being absorbed into a clean-looking file.
+        """
+        result = parse_brace("}\n" + self.BALANCED, "javascript")
+        self.assertFalse(result.balanced)
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("closing brace(s) with no partner", result.parse_error)
+        self.assertEqual(brace_mod._strip("}\n" + self.BALANCED, "javascript").negative_depth, 1)
+        self.assertEqual([f.name for f in result.floors], ["Store", "run"])
+
+    def test_an_extra_closing_brace_between_floors_does_not_delete_the_earlier_one(self):
+        """THE test that pins the clamp -- removing it fails this one.
+
+        Depth is clamped at zero, and `base` is the shallowest depth any
+        declaration was found at, so the clamp and `base` are the same decision:
+        unclamp the walk and a `}` sitting *between* two declarations drags
+        `base` to -1.  `Store`, declared above the dip, is then not at `base`
+        and is dropped from the plan -- silently, with no note, because the
+        fault is only ever counted, never reported per floor.  Measured with
+        the clamp deleted on this fixture: floors `[('run', 17, 19)]`, `Store`
+        gone.
+
+        So the trade IMP-009 made is enforced here rather than only described:
+        report the stray `}` (`balanced` False, `confidence` low, the note names
+        which way) *and* keep both floors.  Un-clamping would silence a real
+        fault, which is strictly worse than a visible one.
+        """
+        lines = self.BALANCED.splitlines(True)
+        source = "".join(lines[:14]) + "}\n" + "".join(lines[14:])
+        result = parse_brace(source, "javascript")
+        # The load-bearing assertion is the floor list: with the clamp deleted
+        # this is `[('run', 17, 19)]` and `Store` is gone with no note.
+        self.assertEqual(
+            [(f.name, f.kind, f.line, f.end_line, f.loc, f.complexity) for f in result.floors],
+            [("Store", "class", 3, 14, 12, 1), ("run", "function", 17, 19, 3, 0)],
+        )
+        self.assertFalse(result.balanced)
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("closing brace(s) with no partner", result.parse_error)
+        self.assertEqual(brace_mod._strip(source, "javascript").negative_depth, 1)
+
+    def test_a_rust_lifetime_is_not_a_string_opener(self):
+        """`-> &'static str {` is the commonest signature in Rust.
+
+        A `'`-string cannot span lines, so reading `&'static str {` as a string
+        opener masked everything after the apostrophe -- the `{` included.  The
+        `{` was lost, the matching `}` arrived with nothing open, and a correct
+        file was reported `balanced=False` at `confidence="low"`: a false
+        positive, and a new one, since before the unbalanced verdict existed
+        the same bad depths went unreported.  `struct S<'a> {` and
+        `fn f<'a>(x: &'a str)` are the same fault by two lifetimes.
+
+        `Store` keeps its 3-14 extent, `run` is 4-4, and `g` at 4 is the second
+        floor -- the `{` on line 1 is counted, so the walk is the file's own.
+        The braces of a real `char` literal are still masked, or this test would
+        pass by accident on a file that is genuinely unbalanced.
+        """
+        source = (
+            "fn f() -> &'static str {\n"
+            '    let s = "x".to_string();\n'
+            "}\n"
+            "fn g() {}\n"
+        )
+        result = parse_brace(source, "rust")
+        self.assertTrue(result.balanced, result.parse_error)
+        self.assertEqual(result.confidence, "medium")
+        self.assertEqual(result.parse_error, "")
+        self.assertEqual([f.name for f in result.floors], ["f", "g"])
+        self.assertEqual([(f.line, f.end_line) for f in result.floors], [(1, 3), (4, 4)])
+        self.assertEqual(brace_mod._strip(source, "rust").negative_depth, 0)
+        for extra in (
+            "struct S<'a> {\n    x: &'a str,\n}\nfn f() {}\n",
+            "fn longest<'a, 'b>(a: &'a str, b: &'b str) -> &'a str {\n    a\n}\n",
+            "impl<'a> fmt::Display for S<'a> {\n    fn show(&self) {}\n}\n",
+            "fn f() -> char {\n    let c = '}';\n    c\n}\n",
+            "fn f() -> char {\n    let c = '\\n';\n    c\n}\n",
+            "fn f() -> char {\n    let c = '\\u{7FFF}';\n    c\n}\n",
+            "fn f() {\n    // don't count this {\n    let s = \"}\";\n    s\n}\n",
+        ):
+            with self.subTest(extra=extra):
+                other = parse_brace(extra, "rust")
+                self.assertTrue(other.balanced, other.parse_error)
+                self.assertEqual(other.parse_error, "")
+        # ...and the two directions are still reported when they are real.
+        for broken, note in (
+            ("fn f() {\n    1\n}\n}\nfn g() {}\n", "closing brace(s) with no partner"),
+            ("fn f() {\n    1\nfn g() {}\n", "opening brace(s) never closed"),
+        ):
+            with self.subTest(broken=broken):
+                self.assertFalse(parse_brace(broken, "rust").balanced)
+                self.assertIn(note, parse_brace(broken, "rust").parse_error)
+
+    def test_a_missing_closing_brace_is_reported(self):
+        """One `}` too few: the file ends one level deep and must say so.
+
+        The opposite direction never drove the depth negative, so no clamp was
+        involved -- the file simply read as `balanced=True` at `medium`, with the
+        last floor's extent silently running to end of file.
+        """
+        source = self.BALANCED.replace("  return label;\n}\n", "  return label;\n")
+        result = parse_brace(source, "javascript")
+        self.assertFalse(result.balanced)
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("opening brace(s) never closed", result.parse_error)
+        self.assertEqual(brace_mod._strip(source, "javascript").final, 1)
+        # `run` has no closing brace to find, so its span reaches the last line.
+        run = result.floors[-1]
+        self.assertEqual((run.name, run.line, run.end_line, run.loc), ("run", 16, 17, 2))
+
+    def test_an_unbalanced_brace_in_a_literal_or_comment_is_not_counted(self):
+        """A false positive here would be as bad as the original bug.
+
+        `}` inside a string, a template, a `//` line, a `/* */` block or a js/ts
+        regex literal is masked before the depth is read, so none of it may reach
+        the verdict -- in either direction, or a correct file would be condemned.
+        """
+        source = (
+            "const a = '}';\n"
+            'const b = "{";\n'
+            "const c = `}`;\n"
+            "const d = `${1}`;\n"
+            "// }\n"
+            "/* { */\n"
+            "const e = /[{}]/g;\n"
+            "function run() {\n"
+            "  return a + b + c + d + e.source;\n"
+            "}\n"
+        )
+        result = parse_brace(source, "javascript")
+        self.assertTrue(result.balanced)
+        self.assertEqual(result.confidence, "medium")
+        self.assertEqual(result.parse_error, "")
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("run", 8, 10)])
+        # Two masked strings, three masked comments (the regex is code), and the
+        # braces of `run` itself: nothing left over in either direction.
+        self.assertEqual(result.comment_lines, 2)
+        stripped = brace_mod._strip(source, "javascript")
+        self.assertEqual((stripped.negative_depth, stripped.final), (0, 0))
+
+    def test_a_balanced_file_in_every_brace_language_is_not_condemned(self):
+        """The verdict is the scanner's, not one language's accident.
+
+        Each source balances, and each has an unbalanced brace of the *other*
+        direction in a place its own language treats as a comment or a literal --
+        so a per-language difference in what counts as code cannot quietly
+        condemn a correct file.
+        """
+        cases = {
+            "javascript": "const s = '}';\nfunction f() {\n  return s;\n}\n",
+            "java": "// }\nclass A {\n  void f() { }\n}\n",
+            "go": "package m\n// }\nfunc f() {\n\t_ = 1\n}\n",
+            "c": "/* } */\nint f(void) {\n  return 0;\n}\n",
+            "rust": "/* } */\nfn f() -> i32 {\n    1\n}\n",
+            "kotlin": "// }\nclass C {\n  fun f() {\n    println(1)\n  }\n}\n",
+            "php": "<?php\n// }\nfunction f() {\n  return 1;\n}\n",
+        }
+        for language, source in cases.items():
+            with self.subTest(language=language):
+                result = parse_brace(source, language)
+                self.assertTrue(result.balanced, result.parse_error)
+                self.assertEqual(result.parse_error, "")
+                self.assertIn(result.confidence, ("medium", "high"))
 
 
 class MethodFormBacktrackingTests(unittest.TestCase):

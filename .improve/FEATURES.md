@@ -1978,3 +1978,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-008
 - **Priority score:** 12
 - **Notes:** Found by the IMP-008 verifier; sampling judged inadequate by the implementer too. A related residual: a truncation *inside* an already-balanced literal (a URL-shaped one) is still uncaught.
+
+### IMP-151 — Surface why a building is low-confidence, not just that it is
+
+- **Status:** TODO
+- **Category:** observability    **Type:** improvement
+- **Area / files:** `analyzer/metrics.py:704` vs `analyzer/emit.py:2336` (`parse_error` is never exported to `city.json`), `analyzer/parse/brace.py` (the `balanced` field), `viewer/js/` (`parseConfidence` → inspector/interior), `analyzer/report.py`
+- **Intent:** IMP-009 taught the parser to flag unbalanced source, but a review measured that the flag **cannot reach the reader**: `parse_error` appears in **0 of 159** emitted buildings, `balanced` is read by nothing, and `report` ignores both. A reader therefore sees a "low confidence" badge that is **byte-identical** to the badge on a file whose floors were merely capped — so the fault is *ranked* but never *communicated*. Diagnosing a wrong analysis is currently impossible from the product.
+- **Acceptance criteria:** 1. The emitted city carries enough information for a reader to tell *why* confidence is low — unbalanced braces, an unterminated Markdown fence, or a capped floor — without opening a file. 2. The inspector and the detail view render that reason. 3. `report` includes it too. 4. A test asserts a file with unbalanced braces and a file with a capped floor are **distinguishable** in the emitted output, not just both "low". 5. `city.json` stays plaintext-safe under `--encrypt`.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_emit.py' -q`; a browser check that the two cases read differently at 1280x900
+- **Effort:** M    **Risk:** med    **Depends on:** IMP-009
+- **Priority score:** 12
+- **Notes:** Found by the IMP-009 verifier and deliberately left out of that item's scope.

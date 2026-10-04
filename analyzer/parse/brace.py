@@ -6,12 +6,18 @@ declarations at the shallowest depth that has any.  That is enough to count
 floors and comment ratio honestly; it is not an AST and must not be trusted for
 anything semantic.  Results carry ``confidence="medium"`` to say so out loud.
 
-Two failures demote the file to ``confidence="low"`` rather than letting the
+Three failures demote the file to ``confidence="low"`` rather than letting the
 reader believe a shorter floor plan than the file has:
 
   * a construct that runs off the end of the source (an unterminated ``/*``,
     a quote with no partner) masks everything after it, so ``balanced`` is
     ``False`` and ``parse_error`` names it;
+  * the braces do not balance -- a ``}`` with no ``{``, or a ``{`` with no
+    ``}``.  Depth is still clamped at zero, because an unclamped dip would drag
+    the base depth below the file's top level and delete the floors above it,
+    but the clamp no longer swallows the fault: a ``}`` with nothing open is
+    counted and a file that ends deep is measured, so ``balanced`` is ``False``,
+    ``confidence`` is ``low`` and ``parse_error`` says which way it is out;
   * every floor hit ``FLOOR_SPAN_CAP``, so nothing could be bounded.  A
     *fraction* of floors hitting the cap is not the file's fault: each of those
     floors carries ``Floor.truncated``, and the file names the count.
@@ -268,6 +274,39 @@ def _scan_substitution(source: str, i: int, n: int, on_newline: Callable[[], Non
     return -1
 
 
+def _is_rust_lifetime(source: str, i: int, n: int) -> bool:
+    """Whether the `'` at `i` is a Rust lifetime rather than a character literal.
+
+    Rust has no multi-character `'` string.  The only literals there are are
+    `'a'`, `'\n'`, `'\\''` and `'\\u{1F600}'`, so a `'` whose literal does not close
+    the way one of those does is a lifetime: `&'static str`, `struct S<'a>`,
+    `impl<'a, 'b>`.  Read as a string opener it masked the rest of its line,
+    because a `'`-string cannot span lines -- so in `fn f() -> &'static str {`
+    the `{` was swallowed, the matching `}` arrived with nothing open, and one
+    of the commonest signatures in the language was reported as unbalanced.
+    A lifetime masks nothing, so the line is left to be read as code.
+
+    This cannot be a rule for every language here: `'` opens a real string in
+    js, c, csharp, java, kotlin, scala, swift, php, dart, go, groovy, solidity,
+    zig and objectivec, and none of them may be changed.  Rust is the one that
+    spells an identifier with `'`.
+    """
+    if i >= n or source[i] != "'":
+        return False
+    j = i + 1
+    if j < n and source[j] == "\\":
+        j += 1
+        if j < n and source[j] == "u" and j + 1 < n and source[j + 1] == "{":
+            close = source.find("}", j + 2)
+            if close < 0:
+                return False  # unterminated escape: let the flat scan report it
+            j = close
+        return not (j + 1 < n and source[j + 1] == "'")
+    if j < n:
+        j += 1
+    return not (j < n and source[j] == "'")
+
+
 class _Stripped(NamedTuple):
     """What one masking pass over a source produced."""
 
@@ -276,6 +315,8 @@ class _Stripped(NamedTuple):
     comment_only: set[int]    # lines that carry a comment and no code
     debt: int                 # debt markers written inside comments
     unterminated: str         # "" or the construct that ran off the end of the file
+    negative_depth: int       # `}` seen with nothing open: a brace with no partner
+    final: int                # the depth at end of file, above 0 if a `{` never closed
 
 
 def _strip(source: str, language: str) -> _Stripped:
@@ -292,6 +333,22 @@ def _strip(source: str, language: str) -> _Stripped:
     after it is then *invisible* rather than *absent*.  The pass names it in
     `unterminated` so the caller can demote the file and say why, rather than
     reporting the floors it could see as though they were all of them.
+
+    One quote is not a quote in every language.  A `'` opens a string everywhere
+    except Rust, where it opens a one-character literal or a lifetime; see
+    `_is_rust_lifetime`, which is what keeps `fn f() -> &'static str {` from
+    having its `{` masked away by the rest of the signature.
+
+    Depth **is** clamped at zero, and that clamp is load-bearing: every
+    comparison this module makes is against `base`, the shallowest depth any
+    declaration was found at, so an unclamped extra `}` drags `base` below the
+    file's own top level and silently deletes the floors that were above it --
+    measured, one stray `}` after `class Store` cost the plan the `Store` floor
+    entirely.  Clamping is therefore kept, and the two facts the verdict needs are
+    read off the walk instead, which clamping loses neither of: `negative_depth`
+    counts the `}` that arrived with nothing open, and `final` is the depth the
+    walk ended at.  Either being non-zero says the braces do not balance, and the
+    caller reports that rather than the scanner absorbing it.
     """
     hash_comments = language in {"php", "perl", "shell", "ruby", "python", "r"}
     regex_langs = language in REGEX_LANGS
@@ -302,6 +359,7 @@ def _strip(source: str, language: str) -> _Stripped:
     unterminated = ""
 
     depth = 0
+    negative_depth = 0
     line = 1
     i = 0
     n = len(source)
@@ -368,7 +426,7 @@ def _strip(source: str, language: str) -> _Stripped:
                 last_word = ""
                 i = end
                 continue
-        if ch in STRING_QUOTES:
+        if ch in STRING_QUOTES and not (language == "rust" and _is_rust_lifetime(source, i, n)):
             end = _scan_quoted(source, i, n, newline)
             if end < 0:
                 # A quote with no partner before the end of the file: what
@@ -384,7 +442,12 @@ def _strip(source: str, language: str) -> _Stripped:
         if ch == "{":
             depth += 1
         elif ch == "}":
-            depth = max(0, depth - 1)
+            # Clamped, because an unclamped dip moves `base` and deletes the
+            # floors above it; counted, because that is the whole fault.
+            if depth:
+                depth -= 1
+            else:
+                negative_depth += 1
         elif ch == "(":
             paren_stack.append(last_word)
         elif ch == ")":
@@ -410,7 +473,8 @@ def _strip(source: str, language: str) -> _Stripped:
         i += 1
 
     return _Stripped(
-        "".join(out).splitlines(), depth_at_line, comment_only, debt, unterminated
+        "".join(out).splitlines(), depth_at_line, comment_only, debt, unterminated,
+        negative_depth, depth,
     )
 
 
@@ -632,6 +696,29 @@ def parse_brace(source: str, language: str) -> ParseResult:
             f"unterminated {stripped.unterminated}: everything after it is masked, "
             f"so the floors above are only what could be read"
         )
+        confidence = "low"
+
+    # Braces that do not balance are the file's own fault, and both directions
+    # are reported the same way.  An extra `}` has no partner to close; a `{` that
+    # never closed leaves the walk `final` levels deep at end of file.  Neither can
+    # be absorbed into a floor plan -- `_strip` clamps depth, so the plan is still
+    # reported whole, but the depths it rests on are not the file's -- so the file
+    # says which way it is out, is rated low, and `balanced` is False.  `balanced`
+    # used to mean only "no unterminated literal", so a file with a stray `}` read
+    # as balanced and as `medium`, and no reader could tell the plan was a guess.
+    if stripped.negative_depth:
+        notes.append(
+            f"unbalanced braces: {stripped.negative_depth} closing brace(s) with no "
+            f"partner; depth is clamped, so every depth after it is approximate"
+        )
+        balanced = False
+    if stripped.final:
+        notes.append(
+            f"unbalanced braces: {stripped.final} opening brace(s) never closed; "
+            f"the file ends {stripped.final} level(s) deep"
+        )
+        balanced = False
+    if not balanced:
         confidence = "low"
 
     class_count, abstract = _abstractness(masked_lines, language)
