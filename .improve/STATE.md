@@ -5,7 +5,7 @@
 - **WORK_BRANCH:** `improve/auto-20261002`
 - **START_SHA:** `ca6db55` (branch point from `main`)
 - **Phase:** 4 — Improvement loop
-- **Current item:** IMP-035 (IMP-007 waits on IMP-010)
+- **Current item:** IMP-034 (next ready)
 - **Last commit:** f30cbbe (IMP-002)
 
 ## Settings

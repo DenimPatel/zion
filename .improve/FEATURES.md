@@ -252,7 +252,7 @@ ordering is by that value descending, ties by ID.
 
 - Dispose `customDepthMaterial` in `disposeGroup`
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** robustness    **Type:** bug-fix
 - **Area / files:** `viewer/js/main.js:2568-2576`, `viewer/js/facade.js:462-463`, `viewer/js/city.js:1569`, `viewer/js/city.js:2198`, `viewer/js/city.js:2247`
 - **Intent:** Stop the monotone `MeshDepthMaterial` leak that makes a long tour grow the page's memory for the life of the session, for anyone who leaves the viewer running.
@@ -265,7 +265,7 @@ ordering is by that value descending, ties by ID.
 
 - Bound the file-supplied `count` in `decodeStrings`
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** robustness    **Type:** bug-fix
 - **Area / files:** `viewer/js/loader.js:58-67`, `viewer/js/loader.js:134`, `viewer/js/loader.js:250`, `viewer/js/loader.js:259`
 - **Intent:** Turn a truncated or hostile `strings.bin` from a dead viewer at boot into a named, reportable error, so a bad artifact never takes the page down.
@@ -278,7 +278,7 @@ ordering is by that value descending, ties by ID.
 
 - Render one legend group heading per group
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** visual-design    **Type:** bug-fix
 - **Area / files:** `viewer/js/main.js:617-624`, `analyzer/emit.py:48` (`LEGEND_SPEC`)
 - **Intent:** Stop the City Guide from printing 18 group headings for 7 groups, so the legend reads as the 57-row list it is and not as a repeating mess.
@@ -291,7 +291,7 @@ ordering is by that value descending, ties by ID.
 
 - Close the unclosed code fence at README.md:40
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** documentation    **Type:** bug-fix
 - **Area / files:** README.md:40 (the fence that opens here is not closed until README.md:327); it swallows the three headings at README.md:48 (`## The legend`), :203 (`### The five new cards`) and :296 (`### Structure, ownership, tests and change`), plus the 52-row table at README.md:52-103
 - **Intent:** The three headings at README.md:48, :203 and :296 and the whole legend table render as monospace code on GitHub, so every `#the-legend` anchor is dead and the document's design section is invisible. The file has 21 `^#+ ` headings; exactly three of them are inside the fence.
@@ -305,7 +305,7 @@ ordering is by that value descending, ties by ID.
 
 - Add an install-and-prerequisites section naming Python 3.9
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** onboarding    **Type:** new-feature
 - **Area / files:** new `## Install and requirements` section after `README.md:45`; the words "Python 3" appear in none of `README.md`, `CLAUDE.md`, `zion.py`, `.github/workflows/pages-vllm.yml`
 - **Intent:** a reader cloning the repo cannot learn that Python ≥ 3.9 and `git` are required, and with no `pyproject.toml`, `setup.py` or `requirements.txt` in the tree, `git clone` *is* the install step.
@@ -318,7 +318,7 @@ ordering is by that value descending, ties by ID.
 
 - Correct the `serve` command's "open a browser" claim
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** documentation    **Type:** bug-fix
 - **Area / files:** `README.md:23`; `--open` is declared `action="store_true"` at `zion.py:707` and honoured only at `zion.py:433-434`; the same claim is repeated in the module docstring at `zion.py:7`
 - **Intent:** the single documented "just show me" command leaves the user staring at a terminal, because `--open` is opt-in and appears nowhere in the README's command list.
@@ -331,7 +331,7 @@ ordering is by that value descending, ties by ID.
 
 - Replace the flat command block with an ordered quickstart
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** onboarding    **Type:** docs
 - **Area / files:** `README.md:20-28` (seven commands, no ordering) and `README.md:30-39` (where a city is written); viewer orientation table at `README.md:724-733`
 - **Intent:** a newcomer cannot tell that `stats` is the safe no-artifacts first step or that `serve` is the one-liner that reaches a city, because seven commands sit at equal weight with two `--compare` examples mixed in.
@@ -344,7 +344,7 @@ ordering is by that value descending, ties by ID.
 
 - Bound the quadratic `_RE_METHOD_FORM` method-shape pattern
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** security    **Type:** bug-fix
 - **Area / files:** analyzer/parse/brace.py:51-56 (`_RE_METHOD_FORM`), analyzer/parse/brace.py:59 (`METHOD_FORM_LANGS`), analyzer/parse/brace.py:45-49 (`_RE_ASSIGN_FN`, for the two-pass shape to match)
 - **Intent:** `(?:(?:public|…|\s)+)` is a `+` over an alternation that includes `\s`, and the class after the lazy quantifier also contains `\s`, so a long whitespace run is re-partitioned O(n²) ways per start position on every line of every java/c/cpp/csharp/kotlin/scala/dart/groovy file — a ReDoS-shaped stall on minified or generated Java/C input.
@@ -357,7 +357,7 @@ ordering is by that value descending, ties by ID.
 
 - Turn a `serve` port clash into a one-line error with exit 2
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** error-handling    **Type:** bug-fix
 - **Area / files:** zion.py:427 (`with Server(("127.0.0.1", args.port), QuietHandler)` is unguarded), zion.py:421-426 (`Server` subclass), zion.py:376-420 (`cmd_serve`)
 - **Intent:** `zion serve --port <bound>` raises a raw `OSError` and prints a 14-line traceback with exit 1 (reproduced), so a scripted port conflict is indistinguishable from a crash.
@@ -370,7 +370,7 @@ ordering is by that value descending, ties by ID.
 
 - Reject an unknown `--fail-on` condition with exit 2
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** error-handling    **Type:** bug-fix
 - **Area / files:** analyzer/report.py:693-734 (`evaluate_gates`, unknown condition pushed to `skipped` at :732), zion.py:718-721 (`p_report.add_argument("--fail-on", …)`), zion.py:355-367 (gate exit code: `failures` → 1, otherwise 0)
 - **Intent:** `zion report --fail-on nonsense` prints `- ⚠️ not evaluated: nonsense: unknown condition` and exits 0 (reproduced), so a typo in a CI gate silently passes and there is no `unknown` condition name that a name check could catch.
@@ -383,7 +383,7 @@ ordering is by that value descending, ties by ID.
 
 - Parse git timestamps as UTC so age, heat and census are machine-independent
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** correctness    **Type:** bug-fix
 - **Area / files:** analyzer/gitmeta.py:454-479 (`_iso_to_ts`, naive `strptime` fallback at :474), analyzer/history.py:259 (`headTs` in `summary.json`), analyzer/gitmeta.py:406-412 (consumer of `ts`)
 - **Intent:** The `ValueError` fallback builds a **naive** datetime and `.timestamp()` then interprets it in the machine's local timezone, so the same clone yields different `age_days`, `cranes`, `heat` and `census.json` on a UTC box vs an Asia/Tokyo box — and only on Python 3.9/3.10, where `fromisoformat` rejects git's nanosecond `%aI` output (CI pins 3.12 and never runs the branch).
@@ -396,7 +396,7 @@ ordering is by that value descending, ties by ID.
 
 - Add a test that fails if `FLAG2_*` and `FLAG_BITS2` drift apart
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** testing    **Type:** test
 - **Area / files:** analyzer/emit.py:2226-2239 (`FLAG2_ZOMBIE` :2226, `FLAG2_REVERT_HEAVY` :2232, `FLAG2_SOLE_FLOOR` :2239), viewer/js/facets.js:58-62 (`FLAG_BITS2`), whose comment at :48-56 states "nothing below asserts the two agree", tests/test_third_layer.py:304-325 (the existing partial `FLAG_*` mirror)
 - **Intent:** `city.json`'s `flags2` column is produced by Python and read by the viewer with no machine check, so swapping `FLAG2_ZOMBIE`'s and `FLAG2_REVERT_HEAVY`'s bits silently re-labels every `is:revertheavy` query; the append-only rule makes such a swap a format break.
@@ -424,7 +424,7 @@ ordering is by that value descending, ties by ID.
 
 - Add a test that fails if `build_single_file`'s HTML literals drift from `index.html`
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** testing    **Type:** test
 - **Area / files:** analyzer/emit.py:3153-3180 (`importmap` construction at :3153, `import('./js/main.js')` rewrite at :3166, `</script>` splice at :3162, `hud.css` link rewrite at :3178), viewer/index.html
 - **Intent:** Four hardcoded HTML literals in Python must match `viewer/index.html` byte for byte; renaming any one in the HTML silently emits a broken `city.html` that no existing test opens.
@@ -646,7 +646,7 @@ ordering is by that value descending, ties by ID.
 
 - Stop clamping brace depth at zero so unbalanced source is reported
 
-- **Status:** TODO
+- **Status:** DONE
 - **Category:** correctness    **Type:** bug-fix
 - **Area / files:** analyzer/parse/brace.py:361 (`depth = max(0, depth - 1)`), analyzer/parse/brace.py:560-575 (`block_end` extent per floor), analyzer/parse/brace.py:604-609 (the existing unterminated-literal demotion)
 - **Intent:** A stray `}` at depth 0 clamps back to 0 instead of signalling, so a file with a missing brace reports `balanced=True` and `confidence="medium"` while every subsequent floor's `block_end` measures the wrong extent — reproduced by parsing a JS file with one deleted `}`.
