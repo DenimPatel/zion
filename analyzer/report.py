@@ -49,6 +49,7 @@ as an answer:
 
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import re
 
@@ -797,6 +798,45 @@ def evaluate_gates(report: dict, conditions: list[str]) -> tuple[list[str], list
     return failures, skipped
 
 
+def utc_stamp(stamp: str) -> str:
+    """`stamp` -- a build time written by `datetime.now().astimezone()` -- in UTC.
+
+    Every other time this project shows a reader is UTC: `historyDate` in
+    `viewer/js/main.js` is `toISOString()`, and `analyzer/gitmeta.py` parses
+    commit dates to UTC epoch seconds precisely so that two machines agree. The
+    one exception is a build stamp, which records the offset of whichever
+    machine wrote it -- so a baseline built in Kiritimati reads
+    ``2026-10-04T16:04:22+14:00`` and the same baseline built in New York reads
+    ``2026-10-03T22:04:30-04:00``, which are different *days* on the page for
+    what a reader cannot tell is the same night.
+
+    The instant was never in doubt: the offset is right there in the string.
+    What is wrong is showing a reader somebody else's wall clock under a heading
+    that reads "Since", in a report whose every other number is UTC. So the
+    offset is normalised in the *label*, not in the artifact: `summary.json`,
+    `census.json` and `city.json` keep the stamp exactly as written, because
+    they are data and something may legitimately want the builder's local time,
+    while this is prose and only the reader is looking at it.
+
+    A stamp this cannot read is returned unchanged rather than guessed at. The
+    writer is `history.summarize`, so the shape is known -- but a baseline
+    loaded from a hand-edited or older file need not be, and rendering a
+    mangled label is worse than rendering an honest one.
+    """
+    text = (stamp or "").strip()
+    if not text:
+        return text
+    try:
+        moment = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if moment.tzinfo is None:
+        # No offset means the writer never said one. Reading it as UTC would
+        # invent a precision this function does not have.
+        return text
+    return moment.astimezone(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
 def render_markdown(report: dict) -> str:
     out: list[str] = []
     add = out.append
@@ -829,7 +869,15 @@ def render_markdown(report: dict) -> str:
 
     if report["delta"]:
         d = report["delta"]
-        label = d["baseline"].get("label") or (d["baseline"].get("head") or "")[:12] or d["baseline"].get("generated", "")
+        # `generated` is the last fallback and the only one that can be a date:
+        # it is a build stamp, so it arrives carrying the writing machine's
+        # offset. `utc_stamp` takes that out of the label -- see its docstring
+        # for why the artifact keeps the offset and the prose does not.
+        label = (
+            d["baseline"].get("label")
+            or (d["baseline"].get("head") or "")[:12]
+            or utc_stamp(d["baseline"].get("generated", ""))
+        )
         add(f"## Since {label}")
         add("")
         add(f"{d['added']} file(s) added, {d['removed']} removed, {d['grownCount']} grown and "

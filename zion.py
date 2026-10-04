@@ -306,7 +306,16 @@ def cmd_build(args) -> int:
     print(f"  total         {total:.2f}s")
     delta = analysis.delta
     if delta:
-        label = delta["baseline"].get("label") or delta["baseline"].get("generated", "the last build")
+        # The same label `zion report` prints under "## Since", and for the same
+        # reason: `generated` is a build stamp carrying the writing machine's
+        # offset, and no other time either command shows a reader is in anything
+        # but UTC. See `analyzer.report.utc_stamp`.
+        from analyzer.report import utc_stamp
+        label = (
+            delta["baseline"].get("label")
+            or utc_stamp(delta["baseline"].get("generated", ""))
+            or "the last build"
+        )
         print(f"  changed       since {label}: {len(delta['added'])} added, {len(delta['removed'])} removed, "
               f"{len(delta['grown'])} grown, {len(delta['shrunk'])} shrunk")
     if args.encrypt:

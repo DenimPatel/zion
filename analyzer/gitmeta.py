@@ -57,6 +57,37 @@ HEAT_HALF_LIFE_DAYS = 30.0
 # memo is invisible in the output and worth a great deal in the loop.
 _ISO_TS: dict[str, float] = {}
 
+# Every timestamp this module produces is a **UTC** instant, and it has to be:
+# `age_days`, `heat`, the activity buckets, `recency_days` and `summary.json`'s
+# `headTs` are all differences between two of them, so a single timestamp read
+# in the machine's timezone moves a building's era and new-ness, the note that
+# explains why a lens is off, a `--fail-on` gate, and the date the History
+# slider names -- and two developers analysing the same commit get different
+# cities. (Height is not one of these: `metrics.height_for` is a function of
+# logical lines alone, so a city's massing is already machine-independent.)
+# UTC is also the only unambiguous choice for the fields a city ships: an epoch
+# second is the same number on every machine, and the strings it prints are read
+# back by `viewer/js/main.js` with `toISOString()`, which is UTC by definition.
+#
+# `datetime.UTC` is the 3.11 spelling of this; `datetime.timezone.utc` is the one
+# that exists on the 3.9 floor, so that is what is written here.
+_UTC = _dt.timezone.utc
+
+# The shape git's `%aI`/`%cI` prints: date, `T`, time, an optional fractional
+# part of *any* length (git emits nanoseconds when a commit carries them) and an
+# optional offset.  Matched by regex rather than handed to
+# `datetime.fromisoformat` because that function's answer depends on the
+# interpreter: 3.11 widened it to accept nine fractional digits, 3.9 and 3.10
+# still raise on them.  A parse whose result moves with the Python version is a
+# parse whose output cannot be compared between machines, which is the property
+# this module exists to provide.
+_ISO_RE = re.compile(
+    r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"[T ](?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?"
+    r"(?:[.,](?P<fraction>\d+))?"
+    r"(?P<offset>[Zz]|[+-]\d{2}:?\d{2})?"
+)
+
 # A commit whose subject says it repairs something. Conventional-commit
 # prefixes (`fix:`, `fix(api):`), the words people actually write, and issue
 # references with a closing verb. Deliberately narrow: "prefix" and "debug"
@@ -451,30 +482,77 @@ def _finalize_activity(index: "GitIndex") -> None:
         record._author_log = []
 
 
-def _iso_to_ts(iso: str) -> float:
-    """Parse an ISO-8601 date from git without requiring Python 3.11's fromisoformat quirks.
+def _offset_zone(text: str | None) -> _dt.tzinfo:
+    """`*text*` as a fixed UTC offset, or UTC itself when it names none.
 
-    Memoised on the exact string: `fromisoformat` is a pure function of its
+    A date that carries no offset is read as UTC rather than left to the
+    machine: "unspecified" has to become one specific instant for the timestamp
+    to mean the same thing twice, and UTC is the one that does not make the
+    answer depend on where the build is running.
+    """
+    if not text or text in ("Z", "z"):
+        return _UTC
+    digits = text[1:].replace(":", "")
+    delta = _dt.timedelta(hours=int(digits[:2]), minutes=int(digits[2:4]))
+    return _dt.timezone(-delta if text[0] == "-" else delta)
+
+
+def _iso_to_epoch(iso: str) -> float | None:
+    """The instant `iso` names, or None when it names none.
+
+    Never returns a naive datetime's `.timestamp()`: the offset is attached
+    here, on every path, because `.timestamp()` on a naive value is defined by
+    the interpreter's local timezone and that is the whole defect this replaces.
+    """
+    match = _ISO_RE.fullmatch(iso)
+    if match is None:
+        return None
+    parts = match.groupdict()
+    # Microseconds are the resolution `datetime` keeps, so git's extra digits are
+    # truncated rather than rounded: the value can only move down, and by less
+    # than a microsecond.
+    fraction = (parts["fraction"] or "")[:6]
+    try:
+        moment = _dt.datetime(
+            int(parts["year"]),
+            int(parts["month"]),
+            int(parts["day"]),
+            int(parts["hour"]),
+            int(parts["minute"]),
+            int(parts["second"] or 0),
+            int(fraction.ljust(6, "0")) if fraction else 0,
+            tzinfo=_offset_zone(parts["offset"]),
+        )
+        return moment.timestamp()
+    except ValueError:
+        return None
+
+
+def _iso_to_ts(iso: str) -> float:
+    """Git's ISO-8601 commit date as a UTC unix timestamp, or 0.0 for none.
+
+    Memoised on the *stripped* string: the parse is a pure function of its
     argument, so a repository with 200,000 commits and 40 distinct dates parses
-    40 times rather than 200,000.  The import that used to sit inside this
+    40 times rather than 200,000. The import that used to sit inside this
     function ran once per commit, which is the other half of the cost and the
     reason it is at module scope now.
     """
+    iso = iso.strip()
     cached = _ISO_TS.get(iso)
     if cached is not None:
         return cached
-    iso = iso.strip()
-    if not iso:
-        _ISO_TS[iso] = 0.0
-        return 0.0
-    candidate = iso.replace("Z", "+00:00")
-    try:
-        value = _dt.datetime.fromisoformat(candidate).timestamp()
-    except ValueError:
+    value = _iso_to_epoch(iso)
+    if value is None:
+        # Not the shape git writes, but still a date somebody can mean.  3.11's
+        # `fromisoformat` accepts forms the regex above does not (a basic-format
+        # `20240101T100000`, say), and it may hand back a naive datetime, so the
+        # offset is attached here too rather than left to the machine.
         try:
-            value = _dt.datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").timestamp()
+            moment = _dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
         except ValueError:
             value = 0.0
+        else:
+            value = (moment if moment.tzinfo else moment.replace(tzinfo=_UTC)).timestamp()
     _ISO_TS[iso] = value
     return value
 

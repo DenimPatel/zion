@@ -1942,3 +1942,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** none
 - **Priority score:** 20
 - **Notes:** Found by the IMP-002 implementer. Note that Python 3.9's `re` has **no** atomic groups or possessive quantifiers (both are 3.11+), so the fix must be structural rather than a regex-engine flag. `_RE_ABSTRACT_DECL` at `brace.py:490-492` is the same class and is already tracked as IMP-021.
+
+### IMP-148 — Test the UTC stamp helper that labels a build-time date
+
+- **Status:** TODO
+- **Category:** testing    **Type:** test
+- **Area / files:** `analyzer/report.py` (`utc_stamp`, added while implementing IMP-005), `analyzer/report.py:879` (its call site), `analyzer/history.py:334` (a secondary sort key that is still a zone-formatted string)
+- **Intent:** IMP-005 added `utc_stamp` to normalise the build-time label in the Markdown report to UTC, so a human-facing date no longer carries a machine-chosen offset. **It shipped with no unit test**, so a later edit could reintroduce a machine-dependent date in a human-facing report without any suite noticing — which is precisely the class of bug IMP-005 existed to remove. The same gap applies to `history.py:334`'s secondary sort key, still a zone-formatted string.
+- **Acceptance criteria:** 1. A test asserts `utc_stamp` returns a UTC-labelled value for an offset-bearing, an offset-free and an unparseable input. 2. A test asserts the emitted Markdown report is byte-identical when analysed under two very different `TZ` values. 3. `history.py:334`'s secondary sort key is either made zone-independent or documented as order-stable-only, with a test.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_gitmeta.py' -q`; analyse the same repo under `TZ=UTC` and `TZ=Pacific/Kiritimati` and compare the Markdown report
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-005
+- **Priority score:** 10
+- **Notes:** Disclosed by the IMP-005 attempt-2 implementer.
