@@ -300,6 +300,99 @@ class CensusTests(TempRepoCase):
         self.assertNotIn(b"lib/", read_bytes(os.path.join(out, "census.json")))
 
 
+# --- The second bitmask: the one cross-language contract with no check -------
+#
+# `analyzer/emit.py` writes index.json's `flags2` column and `viewer/js/facets.js`
+# reads it with `&`. The two lists are kept by hand on either side of the
+# language boundary and nothing asserted they agreed, so swapping two bits
+# relabelled every field of every city that had ever been built. The rule the
+# code actually relies on, in one sentence:
+#
+#   Every FLAG2_* constant is exactly one bit at an index in 0..30, the viewer
+#   holds a key of the same name at the same index, no index is used twice on
+#   either side, and both sides list the flags in ascending index order.
+#
+# Three parts of that are doing real work. "Same name" is derived, not
+# asserted, so a rename on either side breaks the test rather than leaving a
+# query word that matches nothing. Distinct indices are what makes a bit
+# readable back into exactly one flag. The ascending-order rule is the
+# append-only rule made checkable: a new flag takes the next free index, so a
+# reorder is a format break for every city already on disk, and it is the one
+# drift a same-set comparison like `test_deeper.ContractTests` performs for the
+# first mask would not see.
+#
+# 30 is the ceiling and 31 is reserved on purpose: `1 << 31` is -2147483648 in
+# JavaScript, so a bit there would sign-extend through the `&` that reads the
+# column and corrupt every other bit (CLAUDE.md).
+
+FLAG2_PREFIX = "FLAG2_"
+FLAG2_MAX_BIT = 30
+_JS_FLAG_ENTRY = re.compile(r"([A-Za-z_$][\w$]*)\s*:\s*1\s*<<\s*(\d+)\s*,")
+
+
+def _flag2_key(name: str) -> str:
+    """`FLAG2_REVERT_HEAVY` -> `revertheavy`, the word the viewer answers to."""
+    return name[len(FLAG2_PREFIX) :].lower().replace("_", "")
+
+
+def _flag2_from_emit(module) -> "list[tuple[str, int]]":
+    """The emitter's FLAG2_* bits, in assignment order, as (key, index)."""
+    bits = []
+    for name, value in vars(module).items():
+        if not name.startswith(FLAG2_PREFIX) or not isinstance(value, int) or isinstance(value, bool):
+            continue
+        if value < 1 or value & (value - 1):
+            raise AssertionError(f"{name} is not a single bit: {value!r}")
+        bits.append((_flag2_key(name), value.bit_length() - 1))
+    return bits
+
+
+def _flag2_from_facets(text: str) -> "list[tuple[str, int]]":
+    """`facets.js::FLAG_BITS2`'s entries, in file order, as (key, index)."""
+    start = text.index("export const FLAG_BITS2 = {")
+    block = text[start : text.index("};", start)]
+    bits = []
+    for line in block.splitlines()[1:]:
+        statement = line.split("//", 1)[0].strip()
+        if not statement:
+            continue
+        match = _JS_FLAG_ENTRY.fullmatch(statement)
+        if not match:
+            raise AssertionError(f"FLAG_BITS2 has an entry that is not one literal bit: {statement!r}")
+        bits.append((match.group(1), int(match.group(2))))
+    return bits
+
+
+def _assert_flag2_agree(python: "list[tuple[str, int]]", viewer: "list[tuple[str, int]]") -> None:
+    """Raise unless the emitter and the viewer describe the same bits."""
+    if not python or not viewer:
+        raise AssertionError(f"a side is empty: {len(python)} from the emitter, {len(viewer)} from the viewer")
+    here, there = dict(python), dict(viewer)
+    if set(here) != set(there):
+        raise AssertionError(
+            "the two sides name different flags: emitter only %s, viewer only %s"
+            % (sorted(set(here) - set(there)), sorted(set(there) - set(here)))
+        )
+    if len(here) != len(python):
+        raise AssertionError("the emitter names a flag twice")
+    wrong = {key: (index, there[key]) for key, index in here.items() if index != there[key]}
+    if wrong:
+        raise AssertionError("the two sides give a flag different bits: %s" % wrong)
+    for label, bits in (("emitter", python), ("viewer", viewer)):
+        indices = [index for _key, index in bits]
+        if len(set(indices)) != len(indices):
+            raise AssertionError(f"the {label} uses one bit twice: {sorted(indices)}")
+        if max(indices) > FLAG2_MAX_BIT:
+            raise AssertionError(f"the {label} hands out bit {max(indices)}; {FLAG2_MAX_BIT} is the last usable bit")
+        if indices != sorted(indices):
+            raise AssertionError(
+                f"the {label} is not in ascending bit order, so a bit was renumbered: {bits}. "
+                "A new flag is appended at the next free index (CLAUDE.md: append-only, never renumbered)."
+            )
+    if python != viewer:
+        raise AssertionError("the two sides list the same flags in a different order: %s vs %s" % (python, viewer))
+
+
 class MirrorTests(unittest.TestCase):
     def test_viewer_flag_bits_and_legend_rows_match_the_emitter(self):
         from analyzer import emit
@@ -346,6 +439,104 @@ class MirrorTests(unittest.TestCase):
             self.assertTrue(label.strip(), entry_id)
             self.assertTrue(unit.strip(), entry_id)
             self.assertIn(group, ("Size & shape", "Ground", "Construction & time", "People", "Civic", "Health", "Structure"), entry_id)
+
+
+class Flag2MirrorTests(unittest.TestCase):
+    """The `flags2` contract (IMP-006); `facets.js:48-56` points here for the check.
+
+    `MirrorTests` above only samples three names out of the first mask, and
+    `test_deeper.ContractTests` compares the first mask as a *set* of bit
+    indices, so neither would notice a name added to the second mask and missed
+    in the viewer, a bit swapped between two `flags2` names, or the second mask
+    emptied. These read both structures whole.
+    """
+
+    def _both_sides(self):
+        from analyzer import emit
+
+        with open(os.path.join(ROOT, "viewer", "js", "facets.js"), encoding="utf-8") as fh:
+            facets = fh.read()
+        return _flag2_from_emit(emit), _flag2_from_facets(facets)
+
+    def test_every_flag2_bit_is_the_bit_the_viewer_reads(self):
+        python, viewer = self._both_sides()
+        _assert_flag2_agree(python, viewer)
+        self.assertGreaterEqual(
+            len(python),
+            3,
+            "the emitter now has %d FLAG2_* bits; a floor of three keeps this check from "
+            "passing on a table that was emptied or truncated" % len(python),
+        )
+
+    def test_bit_31_is_reserved_in_the_flags2_pair(self):
+        from analyzer import emit
+
+        python, viewer = self._both_sides()
+        for key, index in python:
+            self.assertLessEqual(index, FLAG2_MAX_BIT, f"FLAG2_* hands out bit 31 for {key}")
+        for key, index in viewer:
+            self.assertLessEqual(index, FLAG2_MAX_BIT, f"FLAG_BITS2 hands out bit 31 for {key}")
+        # The first mask has the same ceiling, and nothing in it may reach bit 31
+        # either. `test_deeper.ContractTests` compares it as a set, so it catches a
+        # bit 31 on one side only; this is the statement that neither side has it.
+        for name, value in vars(emit).items():
+            if name.startswith("FLAG_") and isinstance(value, int) and not isinstance(value, bool):
+                self.assertNotEqual(value, 1 << 31, f"{name} is the sign bit, unusable in the browser")
+
+    def test_every_drift_the_two_sides_could_develop_is_caught(self):
+        """The check is only worth having if it fails, so it is run over drift."""
+        agree = [("zombie", 0), ("revertheavy", 1), ("solefloor", 2)]
+        _assert_flag2_agree(agree, list(agree))  # the undrifted case must pass, or nothing below means anything
+        added_here = agree + [("newflag", 3)]
+        drifts = {
+            "a flag added to the emitter but not the viewer": (added_here, agree),
+            "a flag added to the viewer but not the emitter": (agree, added_here),
+            "a name spelled differently in the viewer": (agree, [("zombie", 0), ("revertheavy", 1), ("sole_floor", 2)]),
+            "two flags' bits swapped": (agree, [("zombie", 1), ("revertheavy", 0), ("solefloor", 2)]),
+            "a bit renumbered in the viewer only": (agree, [("zombie", 0), ("revertheavy", 1), ("solefloor", 3)]),
+            "a bit renumbered in the emitter only": ([("zombie", 0), ("revertheavy", 1), ("solefloor", 4)], agree),
+            "one bit given to two flags in the viewer": (agree, [("zombie", 0), ("revertheavy", 0), ("solefloor", 2)]),
+            "one bit given to two flags in the emitter": ([("zombie", 0), ("revertheavy", 0), ("solefloor", 2)], agree),
+            "bit 31 handed out": ([("zombie", 0), ("revertheavy", 1), ("solefloor", 31)], agree),
+            "the flags listed out of order": (agree, [("revertheavy", 1), ("zombie", 0), ("solefloor", 2)]),
+            "the viewer's table emptied": (agree, []),
+            "the emitter's table emptied": ([], agree),
+        }
+        for drift, (python, viewer) in drifts.items():
+            with self.subTest(drift=drift):
+                with self.assertRaises(AssertionError):
+                    _assert_flag2_agree(python, viewer)
+
+    def test_the_flags2_bits_already_shipped_keep_their_numbers(self):
+        """The one drift a two-table comparison cannot see: both edited together.
+
+        `city.json` is a wire format and `flags2` is on it, so a bit that moves
+        is a format break for every city already on disk, whatever the two
+        tables say today. A new flag is added at the next free index; these
+        three never move. (The same freeze `test_emit` holds over the first 21
+        columns of `INDEX_COLUMNS`.)
+        """
+        from analyzer import emit
+
+        shipped = (("FLAG2_ZOMBIE", 0), ("FLAG2_REVERT_HEAVY", 1), ("FLAG2_SOLE_FLOOR", 2))
+        for name, index in shipped:
+            self.assertTrue(hasattr(emit, name), f"{name} was renamed; flags2 is a wire format")
+            self.assertEqual(getattr(emit, name), 1 << index, name)
+        self.assertEqual(
+            _flag2_from_emit(emit)[: len(shipped)],
+            [(_flag2_key(name), index) for name, index in shipped],
+            "a flags2 bit was renumbered",
+        )
+
+    def test_a_flag2_constant_that_is_not_one_bit_is_rejected(self):
+        module = type("module", (), {"FLAG2_ZOMBIE": 1 << 0, "FLAG2_REVERT_HEAVY": (1 << 1) | (1 << 4), "NOT_A_FLAG": 3})
+        with self.assertRaises(AssertionError):
+            _flag2_from_emit(module)
+
+    def test_a_flag_bits2_entry_that_is_not_one_bit_is_rejected(self):
+        text = "export const FLAG_BITS2 = {\n  zombie: 1 << 0,\n  revertheavy: 1 << 1,\n  broken: 1 << 1 | 1 << 2,\n};\n"
+        with self.assertRaises(AssertionError):
+            _flag2_from_facets(text)
 
 
 if __name__ == "__main__":

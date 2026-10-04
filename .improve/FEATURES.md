@@ -1954,3 +1954,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-005
 - **Priority score:** 10
 - **Notes:** Disclosed by the IMP-005 attempt-2 implementer.
+
+### IMP-149 — Close two blind spots in the FLAG2 mirror test
+
+- **Status:** TODO
+- **Category:** testing    **Type:** test
+- **Area / files:** `tests/test_third_layer.py::Flag2MirrorTests` (added by IMP-006), `viewer/js/facets.js:345`, `analyzer/emit.py`
+- **Intent:** IMP-006's mirror test catches 24 of 29 drift injections, but a review found two kinds of drift it still misses. **(a) Shadowing:** appending a new `FLAG2_*` entry consistently to `FLAG2_BITS` and `FLAG_ALIASES` while the viewer's own `FLAG_BITS` does not learn the bit — `facets.js:345` checks `FLAG_BITS` first, so the new bit is silently **unreachable** in the viewer while every test stays green. **(b) Non-integer:** a `FLAG2_` entry whose value is not an `int` is skipped rather than rejected, so a malformed bit slips through.
+- **Acceptance criteria:** 1. The test fails when a `FLAG2_*` entry is added without the viewer mirror learning it. 2. The test fails when a `FLAG2_*` value is not an integer. 3. Both are proven by mutation: introduce each in a scratch tree copy and observe a failure. 4. No existing test is weakened.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_third_layer.py' -q` with the mutation battery re-run
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-006
+- **Priority score:** 10
+- **Notes:** Found by the IMP-006 verifier, left open by the IMP-006 corrective pass.

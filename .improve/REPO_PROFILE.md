@@ -213,7 +213,7 @@ roadmap-derived item against `recon-viewer.md` section B, `recon-analyzer.md` an
 
 ### Cross-language contracts with no machine check
 
-**C14** (JS/Python PBKDF2 + AES-GCM interop — highest risk), **C2** (`FLAG2_*`, 31 bits),
+**C14** (JS/Python PBKDF2 + AES-GCM interop — highest risk), **C2** (`FLAG2_*`; **3** entries at bits 0-2 — the recon's "31" was the *first* mask's count, now covered by `tests/test_third_layer.py::Flag2MirrorTests`),
 **C17** (4 hardcoded HTML literals in `build_single_file`), **C15** (note anchors; 3 broken),
 **C4**, **C10**, **C11**, **C18**. **C5**'s test iterates an empty set, so it asserts nothing.
 

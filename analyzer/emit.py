@@ -2227,8 +2227,8 @@ FLAG_HIDDEN_COUPLING = 1 << 30
 # but `1 << 31` is -2147483648, so `facets.js` reading the column with `&`
 # would see every bit of the number sign-extended.  This column starts again at
 # bit 0 and its bits are appended here, never renumbered.  `viewer/js/facets.js`
-# needs a `FLAG_BITS2` mirror beside its `FLAG_BITS` (test_deeper.ContractTests
-# checks the first, and this block is what the second has to agree with).
+# needs a `FLAG_BITS2` mirror beside its `FLAG_BITS`, name for name; this
+# block is the authority: test_third_layer.Flag2MirrorTests checks the pair.
 FLAG2_ZOMBIE = 1 << 0
 # Reverted often enough to be a habit rather than a correction: a quarter of a
 # file's commits taken back, over enough of them for the ratio to mean

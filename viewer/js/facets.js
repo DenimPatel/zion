@@ -50,10 +50,10 @@ export const FLAG_BITS = {
  *
  * `FLAG_BITS` is exhausted: the sign bit (index 31) is not usable in JS, so
  * this map mirrors `analyzer/emit.py`'s `FLAG2_*` constants, which start again
- * at bit 0. The emitter is authoritative: a bit it adds is legal here before
- * this map has caught up, so nothing below asserts the two agree -- a word
- * missing here simply matches nothing, as an unknown `is:` word always has.
- * If the two ever disagree, the Python name wins.
+ * at bit 0. The emitter is authoritative, and this map has to catch up in the
+ * same change -- `tests/test_third_layer.py::Flag2MirrorTests` reads both whole
+ * and fails if they name different flags, give one flag different bits, use an
+ * index twice or reach bit 31. If the two ever disagree, the Python name wins.
  */
 export const FLAG_BITS2 = {
   zombie: 1 << 0, // FLAG2_ZOMBIE: old, unimported, untested, not a way in
