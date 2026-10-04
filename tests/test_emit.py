@@ -10,6 +10,7 @@ import subprocess
 import unittest
 
 from support import (
+    ROOT,
     TempRepoCase,
     git_commit,
     load_manifest,
@@ -724,6 +725,420 @@ class SingleFileTests(TempRepoCase):
         # only pin the reason-free invariant that the threshold exists and is
         # not silently ignored.
         self.assertGreater(SINGLE_FILE_MAX_BUILDINGS, 0)
+
+
+# The only splice literal named here rather than derived: the assertions about
+# the *output* of a build need to say what a correct one looks like, and that is
+# the point at which the derived needles are checked against something external
+# rather than against each other. Nothing about the mirror rule depends on it.
+IMPORTMAP_TAG = '<script type="importmap">'
+
+# The delimiters a splice literal is built from. Quotes are deliberately not
+# among them: inside a tag a `'` can be a character of an attribute value rather
+# than a delimiter, and miscounting one is not what this is for.
+_SPLICE_PAIRS = {"<": ">", "(": ")", "[": "]", "{": "}"}
+
+
+def _is_whole_unit(literal: str) -> bool:
+    """Is `literal` a self-contained, delimiter-balanced unit of the document?
+
+    A literal that stops inside its own token still occurs verbatim, so "the
+    needle must be in viewer/index.html" cannot see it: `import('./js/main.js'`
+    is in the viewer exactly once, and the builder then rewrites only the prefix
+    and leaves the viewer's own `)` behind, so the emitted module script reads
+    `await import('zion/main'));` -- a `SyntaxError` that kills the whole
+    single-file city with every presence check green. The same truncation of
+    `<link ... href="./css/hud.css"`, of `</script` or of the replacement
+    itself looks the same way, so both what the builder matches on and what it
+    emits are asked the same question.
+
+    The limit is worth stating: this is delimiter balance, so a literal
+    truncated *within* an already balanced run of characters -- the tail of a
+    bare URL, say -- cannot be seen from the literal alone.
+    """
+    stack: list[str] = []
+    for char in literal:
+        if char in _SPLICE_PAIRS:
+            stack.append(_SPLICE_PAIRS[char])
+        elif char in _SPLICE_PAIRS.values():
+            if not stack or stack.pop() != char:
+                return False
+    return not stack
+
+
+def _splice_points(source: str, function: str = "build_single_file"):
+    """Read the HTML strings `emit.build_single_file` splices on, from the builder.
+
+    Returns ``(needles, terminators)``. A needle is a ``(lineno, needle,
+    replacement)`` triple and a terminator a ``(lineno, text)`` pair: the first
+    argument of every ``html.replace(...)`` and of every ``html.find(...)`` in
+    the function, less the markers the builder substitutes in and then searches
+    for -- `<!--ZION_IMPORTMAP-->` is shell it invents, not text the viewer has
+    to agree with, and `</script>` is real.
+
+    `replacement` is what the builder puts in the needle's place when that is a
+    plain string the emitted document is meant to contain, and `None` when it is
+    not one worth checking: a marker it searches for again (internal shell,
+    which never reaches the output) or a computed one such as
+    `"<style>\\n" + css + "</style>"`, which has no literal to compare against.
+
+    Reading the literals out of the AST rather than listing them here is the
+    point of the test. A hand-written copy of the five literals would still
+    agree with a builder whose own literals had drifted, which is exactly the
+    failure being guarded; derived, the list cannot.
+
+    Raises `AssertionError` if a splice site stops being a plain string, so a
+    future edit cannot quietly move a site out of the contract.
+    """
+    import ast
+
+    fn = next(
+        (
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.FunctionDef) and node.name == function
+        ),
+        None,
+    )
+    if fn is None:
+        raise AssertionError("analyzer/emit.py defines no %s()" % function)
+
+    sites = [
+        node
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("replace", "find")
+        and node.args
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "html"
+    ]
+    for node in sites:
+        if not (
+            isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+        ):
+            raise AssertionError(
+                "analyzer/emit.py:%d splices the viewer on a computed string, so "
+                "this test cannot see the contract any more" % node.lineno
+            )
+    # Anything the builder searches for is a marker on its way somewhere else in
+    # its own code, so a `replace` that writes one is internal shell rather than
+    # a claim about the emitted document.
+    searched = {
+        node.args[0].value for node in sites if node.func.attr == "find"
+    }
+
+    needles: list[tuple[int, str, str | None]] = []
+    searches: list[tuple[int, str]] = []
+    substituted: set[str] = set()
+    for node in sites:
+        first = node.args[0].value
+        second = node.args[1] if len(node.args) > 1 else None
+        if node.func.attr == "find":
+            searches.append((node.lineno, first))
+            continue
+        literal = (
+            second.value
+            if isinstance(second, ast.Constant)
+            and isinstance(second.value, str)
+            and second.value not in searched
+            else None
+        )
+        needles.append((node.lineno, first, literal))
+        if isinstance(second, ast.Constant) and isinstance(second.value, str):
+            substituted.add(second.value)
+
+    # A `find` for something the builder just substituted in is internal shell;
+    # a `find` for text the viewer owns is a contract the viewer must satisfy.
+    terminators = [(line, text) for line, text in searches if text not in substituted]
+    return needles, terminators
+
+
+class SingleFileLiteralTests(TempRepoCase):
+    """The HTML `build_single_file` splices on must still be the viewer's.
+
+    `--single-file` does not parse `viewer/index.html`; `install_viewer` copies
+    the file in and `build_single_file` then edits the copy with four
+    `str.replace` calls and one `str.find` terminator -- five literals, all of
+    them matched as text. Rename any one of them in the HTML and every
+    substitution becomes a silent no-op, so the emitted `city.html` still asks
+    for `./css/hud.css`, still imports `./js/main.js` and still carries a
+    two-entry import map pointing at `./vendor/three.module.js`. It is
+    megabytes of `file://` requests that resolve to nothing, and the
+    non-single-file city in the very same directory is perfect, so nothing else
+    in the repository notices. That is the recon's contract C17: real, and with
+    no machine guarantee behind it.
+
+    Three rules are tested, and they are different rules:
+
+    1. **The mirror.** Every literal the builder splices on, plus the terminator
+       it splices *at*, must occur verbatim in `viewer/index.html` -- exactly
+       once for a needle, because `replace(..., 1)` and `find` both assume the
+       match is unambiguous, and *complete*, because a literal that stops
+       inside its own token still occurs verbatim. This is the drift alarm, and
+       it fires whichever side moved: a rename in the HTML and a rename in the
+       builder both break it, because the literals are read out of the builder
+       rather than copied.
+
+    2. **The effect.** Running the real `build_single_file` must actually consume
+       each one: no needle may survive into `city.html`, and the single import
+       map that replaces the viewer's must parse and name every inlined module.
+
+    3. **The seams.** What the builder emits where it matched has to be a
+       whole, delimiter-balanced unit of the language it sits in, spliced at an
+       exact boundary: a tag or a call is closed, and the byte after a
+       substitution is the byte that followed the literal in the viewer. This is
+       the rule a literal cannot satisfy by merely existing in the document.
+
+    Rule 2 is what keeps rule 1 from being a string-comparison puppet show: it
+    goes through the real function, so a builder that stopped rewriting (or
+    rewrote to the wrong text) fails even while the literals still match. Rules
+    1 and 3 together are what keep a *truncated* literal honest, which is the
+    failure neither can see alone: `import('./js/main.js'` is in
+    `viewer/index.html` verbatim, exactly once, so the mirror rule is satisfied
+    to the letter, and the emitted module script then reads
+    `await import('zion/main'));` and dies of a `SyntaxError`.
+    `viewer/detail.html` is not part of C17 -- `install_viewer` copies it byte
+    for byte and `build_single_file` never edits it, so it cannot drift.
+    """
+
+    @property
+    def _viewer_html(self) -> str:
+        return read_text(os.path.join(ROOT, "viewer", "index.html"))
+
+    def _points(self):
+        return _splice_points(read_text(os.path.join(ROOT, "analyzer", "emit.py")))
+
+    @staticmethod
+    def _where(html: str, what: str) -> int:
+        """`str.index`, but a missing literal is a failure and not a traceback."""
+        if what not in html:
+            raise AssertionError(
+                "%r does not occur in the document at all, so the single-file "
+                "splice could not have matched it" % what
+            )
+        return html.index(what)
+
+    def test_every_splice_literal_still_occurs_in_the_viewer_html(self):
+        needles, terminators = self._points()
+
+        # Guard the guard: a rename in the builder must move this list, and an
+        # empty list must never read as "nothing to check".
+        self.assertGreaterEqual(len(needles), 4)
+        self.assertGreaterEqual(len(terminators), 1)
+
+        source = self._viewer_html
+        for line, needle, _replacement in needles:
+            with self.subTest(emit_line=line, literal=needle):
+                self.assertIn(
+                    needle,
+                    source,
+                    "analyzer/emit.py:%d splices on a string viewer/index.html no "
+                    "longer contains, so --single-file now emits a city.html that "
+                    "keeps the un-rewritten markup" % line,
+                )
+                # `replace(<needle>, ..., 1)` and `find` both mean "the one
+                # place in the document"; a second occurrence makes either of
+                # them rewrite the wrong span.
+                self.assertEqual(
+                    source.count(needle),
+                    1,
+                    "analyzer/emit.py:%d expects exactly one %r in "
+                    "viewer/index.html and found %d"
+                    % (line, needle, source.count(needle)),
+                )
+                # Occurring verbatim is not the same as being whole: a literal
+                # that stops inside its own token is still a substring of the
+                # document, and the builder then rewrites the prefix and leaves
+                # the viewer's own delimiter behind. `import('./js/main.js'`
+                # is in viewer/index.html exactly once, so without this the
+                # emitted module script reads `await import('zion/main'));` and
+                # the whole single-file city is one SyntaxError from dead.
+                self.assertTrue(
+                    _is_whole_unit(needle),
+                    "analyzer/emit.py:%d matches %r, whose delimiters do not "
+                    "balance, so it stops inside the tag or call it rewrites and "
+                    "the substitution leaves the rest of that token behind"
+                    % (line, needle),
+                )
+
+        importmap = self._where(source, IMPORTMAP_TAG)
+        opened = source.index(">", importmap) + 1
+        for line, terminator in terminators:
+            with self.subTest(emit_line=line, literal=terminator):
+                self.assertIn(terminator, source)
+                self.assertTrue(
+                    _is_whole_unit(terminator),
+                    "analyzer/emit.py:%d stops at the first %r, whose "
+                    "delimiters do not balance, so the import map is cut inside "
+                    "its own closing tag" % (line, terminator),
+                )
+                cut = source.index(terminator, importmap)
+                # The span the terminator closes is the import map's own body,
+                # not some later element: nothing else may open between them, or
+                # the splice swallows markup it was never meant to touch.
+                self.assertNotIn(
+                    "<script",
+                    source[opened:cut],
+                    "analyzer/emit.py:%d closes the import map at the first %r, "
+                    "which now belongs to a different element" % (line, terminator),
+                )
+
+    def test_the_real_single_file_build_consumes_every_splice_literal(self):
+        needles, _terminators = self._points()
+        repo = make_repo(self.scratch())
+        _analysis, _layout, result = self.build_city(
+            repo, out_dir=os.path.join(self._tmp, "city"), single_file=True
+        )
+        self.assertIsNotNone(result.single_file_path)
+        # The document the builder edits is the copy `install_viewer` made, so
+        # "in sync with the viewer" means in sync with *this* file. If that copy
+        # ever stops being verbatim, rule 1 above would be checking the wrong
+        # document and this assertion is what says so.
+        self.assertEqual(
+            read_text(os.path.join(result.out_dir, "index.html")),
+            self._viewer_html,
+        )
+
+        html = read_text(result.single_file_path)
+        # The splices are offset arithmetic on a document: `find` the opening
+        # tag, `find` the closing tag, keep both halves. What this checks is
+        # that the *skeleton* survives -- that no structural tag was added,
+        # dropped or duplicated -- because `str.find` does not raise on a
+        # terminator that no longer matches: it returns -1, and
+        # `html[:start] + importmap + html[8:]` then emits the document
+        # concatenated with itself.
+        #
+        # It is deliberately the weaker of the two document checks. Counting
+        # tag strings says nothing about what lies *between* them, so a splice
+        # that cuts an element in half or drops a closing delimiter leaves all
+        # six counts untouched (the seam checks below are what see that), and
+        # the premise underneath it -- the builder only substitutes whole spans
+        # that lie between structural tags, and inserts one script before the
+        # module script -- is a property of the builder, not something these
+        # counts can establish. A future builder that legitimately inlined the
+        # stylesheet as a new element, or moved the payload, will trip this;
+        # that is a real change to the emitted document, and the question to ask
+        # then is which side moved, not how to make the count agree.
+        source = self._viewer_html
+        for tag in ("<html", "<head>", "</head>", "<body>", "</body>", "</html>"):
+            with self.subTest(tag=tag):
+                self.assertEqual(
+                    html.count(tag),
+                    source.count(tag),
+                    "%r occurs %d times in city.html and %d times in "
+                    "viewer/index.html: the single-file splice duplicated or "
+                    "dropped part of the document skeleton. If build_single_file "
+                    "did not change, the expectation above is what is stale"
+                    % (tag, html.count(tag), source.count(tag)),
+                )
+
+        for line, needle, _replacement in needles:
+            with self.subTest(emit_line=line, literal=needle):
+                self.assertLessEqual(
+                    html.count(needle),
+                    1,
+                    "analyzer/emit.py:%d left %d copies of %r in city.html: the "
+                    "substitution did not happen, so the single-file city is "
+                    "the pre-rewrite markup with a payload bolted on"
+                    % (line, html.count(needle), needle),
+                )
+
+        # The import map is the one needle the builder re-emits (it builds its
+        # own with the same opening tag), so "at most one" above is exactly the
+        # count that proves the original was replaced rather than duplicated.
+        self.assertEqual(html.count(IMPORTMAP_TAG), 1)
+        head = self._where(html, IMPORTMAP_TAG)
+        tail = self._where(html[head:], "</script>") + head
+        imports = json.loads(html[head + len(IMPORTMAP_TAG):tail])
+        self.assertIn("three", imports["imports"])
+        inlined = [key for key in imports["imports"] if key.startswith("zion/")]
+        self.assertIn("zion/main", inlined)
+        self.assertIn("zion/detail", inlined)
+        self.assertIn("zion/parts/beacons", inlined)
+        self.assertTrue(
+            all(value.startswith("data:text/javascript;base64,") for value in imports["imports"].values()),
+            "every import-map entry must be an inlined data URL: file:// has no "
+            "origin to resolve a relative specifier against",
+        )
+        # The element it just parsed has to end where the viewer's did. A
+        # terminator that no longer matches closes the map at the wrong place
+        # and orphans the rest of the tag, so this compares the byte after the
+        # closing tag in city.html with the byte after the original one.
+        cut = source.index("</script>", self._where(source, IMPORTMAP_TAG))
+        self.assertEqual(
+            html[tail + len("</script>"):][:1],
+            source[cut + len("</script>"):][:1],
+            "the emitted import map does not end where the viewer's did, so the "
+            "terminator build_single_file finds belongs to a different element",
+        )
+        # The entry point and the stylesheet are repointed at the inlined copies,
+        # and the payload the loader reads is injected before the module script.
+        self.assertIn("import('zion/main')", html)
+        self.assertNotIn("import('./js/main.js')", html)
+        self.assertNotIn('href="./css/hud.css"', html)
+        self.assertIn("<style>", html)
+        self.assertLess(
+            html.index("__ZION_PAYLOAD__"),
+            self._where(html, "<script type=\"module\">"),
+        )
+
+                # And now the seams. Rule 1 asked whether a literal occurs in the viewer
+        # and whether it is a whole unit; neither of those looks at the emitted
+        # document, so the last of this test's work is to hold what came out to
+        # the same two questions. A literal that reaches the document is replaced
+        # by a plain string today, so it can be: the emitted replacement must be
+        # delimiter-balanced -- a call in JavaScript whose parentheses do not
+        # balance is a syntax error whether or not the needle was whole -- and the
+        # byte after the substitution must be the byte that followed the literal,
+        # which says the splice consumed exactly the span it matched. Note what
+        # this cannot do: both sides of that comparison come from the builder's
+        # own literal, so a literal truncated mid-unit is invisible here by
+        # construction. That is what the balance check in the mirror rule is for.
+        # A literal replaced by a marker the builder searches for again is
+        # internal shell and never appears; its right boundary is the
+        # terminator's, checked above. A computed replacement
+        # (`"<style>\n" + css + "</style>"`) has no literal to hold, so it is
+        # checked as an element instead, below.
+        for line, needle, replacement in needles:
+            if replacement is None:
+                continue
+            with self.subTest(emit_line=line, literal=needle):
+                self.assertTrue(
+                    _is_whole_unit(replacement),
+                    "analyzer/emit.py:%d replaced %r with %r, whose delimiters "
+                    "do not balance, so city.html is malformed where the splice "
+                    "landed" % (line, needle, replacement),
+                )
+                after = source[
+                    self._where(source, needle) + len(needle):
+                ][:1]
+                spliced = self._where(html, replacement) + len(replacement)
+                self.assertEqual(
+                    html[spliced:spliced + 1],
+                    after,
+                    "analyzer/emit.py:%d replaced %r with %r, and what follows the "
+                    "substitution in city.html is not what followed the literal in "
+                    "viewer/index.html, so the splice did not consume exactly the "
+                    "span it matched" % (line, needle, replacement),
+                )
+        # The URL context: what replaced the stylesheet link is the stylesheet
+        # this city actually ships, inside one `<style>` element that is closed.
+        stylesheet = read_text(os.path.join(result.out_dir, "css", "hud.css"))
+        self.assertIn(
+            stylesheet,
+            html,
+            "the <style> element in city.html does not contain css/hud.css, so "
+            "the stylesheet was not inlined",
+        )
+        self.assertEqual(
+            html.count("</style>"),
+            source.count("</style>") + 1,
+            "city.html has %d </style> and the viewer has %d: inlining one "
+            "stylesheet adds exactly one, so the element that replaced the "
+            "stylesheet link is not closed -- or something else opened one"
+            % (html.count("</style>"), source.count("</style>")),
+        )
 
 
 class IndexColumnTests(TempRepoCase):

@@ -1966,3 +1966,15 @@ ordering is by that value descending, ties by ID.
 - **Effort:** S    **Risk:** low    **Depends on:** IMP-006
 - **Priority score:** 10
 - **Notes:** Found by the IMP-006 verifier, left open by the IMP-006 corrective pass.
+
+### IMP-150 — Assert every single-file module specifier, not a sample
+
+- **Status:** TODO
+- **Category:** testing    **Type:** test
+- **Area / files:** `tests/test_emit.py::SingleFileContractTests` (added by IMP-008), `analyzer/emit.py` (`build_single_file`, module-specifier rewriting)
+- **Intent:** IMP-008's criterion 2 sampled only **3 of 29** module specifiers. A drift in any of the other 26 is invisible — exactly the failure mode the item exists to prevent, just narrowed. The specifier map is a table; a table should be checked in full, not sampled.
+- **Acceptance criteria:** 1. The test asserts every module specifier in the emitted single-file city, not a sample, including the exact target each one must resolve to. 2. Removing or renaming any one of the 29 specifiers fails the test. 3. A dropped key cannot pass. 4. `python3 zion.py selftest --check` and the full suite stay green, and a `--single-file` city's skeleton is unchanged.
+- **Verification method:** `python3 -m unittest discover -s tests -p 'test_emit.py' -q`; drop each of the 29 specifiers in turn in a scratch tree copy and confirm a failure for each
+- **Effort:** S    **Risk:** low    **Depends on:** IMP-008
+- **Priority score:** 12
+- **Notes:** Found by the IMP-008 verifier; sampling judged inadequate by the implementer too. A related residual: a truncation *inside* an already-balanced literal (a URL-shaped one) is still uncaught.
