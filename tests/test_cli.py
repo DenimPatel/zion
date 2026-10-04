@@ -490,6 +490,145 @@ class ReportBaselineTests(TempRepoCase):
         self.assertNotIn("# Architect's report", bad.stdout)
 
 
+class FailOnUnknownConditionTests(TempRepoCase):
+    """A `--fail-on` the gate does not recognise is refused, not skipped.
+
+    It used to print `not evaluated: nonsense: unknown condition` next to
+    `every condition passed` and exit 0, so a typo in a pipeline turned a gate
+    off and said so only in a line nobody reads.  A condition that names nothing
+    is not a condition that passed, and the one code for "cannot do what you
+    asked" here is 2 (IMP-003), never the 1 that means the gate fired.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = make_repo(self.scratch("tiny"))
+
+    def gate(self, *conditions, **kwargs):
+        return run_zion("report", self.repo, "--fail-on", ",".join(conditions), **kwargs)
+
+    def test_an_unknown_condition_is_refused_by_name_and_lists_what_is_accepted(self):
+        out = self.scratch("refused.md")
+        proc = self.gate("nonsense", "-o", out)
+
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("error: unknown --fail-on condition: nonsense", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        # The refusal comes before the report, so nothing was rendered and the
+        # file a reader would have published does not exist: a gate that cannot
+        # be evaluated must not leave a report that looks evaluated.
+        self.assertNotIn("# Architect's report", proc.stdout)
+        self.assertNotIn("## Gate", proc.stdout)
+        self.assertFalse(os.path.exists(out))
+
+        # The list has to be the real one.  `zone-of-pain` is documented today;
+        # `bugprone` and `undeclared-dep` are not, and an error that named only
+        # the documented 13 would send a reader looking for a gate that works.
+        from analyzer.report import accepted_conditions
+
+        listed = proc.stderr.split("accepted --fail-on conditions:", 1)[1]
+        for name in ("zone-of-pain", "budgets", "cycles", "bugprone", "undeclared-dep",
+                     "new-cycle", "cycles-up", "pain"):
+            with self.subTest(condition=name):
+                self.assertIn(name, listed)
+        # ... and it must not name the one that was refused as if it worked.
+        self.assertNotIn("nonsense", listed)
+        # Every name, once, and no name lost to a wrapped line: an error whose
+        # list is the accepted set is worth parsing, so it has to survive being
+        # parsed.
+        printed = {n.strip() for n in listed.replace("\n", " ").split(",") if n.strip()}
+        self.assertEqual(printed, accepted_conditions())
+
+    def test_every_refused_condition_is_named_not_just_the_first(self):
+        proc = self.gate("cycles", "nonsense", "worse")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("error: unknown --fail-on condition: nonsense", proc.stderr)
+        self.assertIn("error: unknown --fail-on condition: worse", proc.stderr)
+        # The recognised condition in the same list is not accused.
+        self.assertNotIn("condition: cycles", proc.stderr)
+
+    def test_a_condition_that_differs_only_in_case_is_the_same_condition(self):
+        from analyzer.report import unknown_conditions
+
+        names = ["CYCLES", "Zone-Of-Pain", "New-Cycle", "HotSpots-Up", "BUDGETS", " Defects "]
+        self.assertEqual(unknown_conditions(names), [])
+        for name in names:
+            with self.subTest(condition=name):
+                proc = self.gate(name)
+                self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
+
+    def test_an_empty_condition_list_is_refused_but_an_empty_token_is_not(self):
+        for value in ("", "   ", ","):
+            with self.subTest(value=value):
+                proc = self.gate(value)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("error: --fail-on:", proc.stderr)
+                self.assertIn("no condition given", proc.stderr)
+                self.assertIn("accepted --fail-on conditions:", proc.stderr)
+                self.assertNotIn("## Gate", proc.stdout)
+
+        # A trailing comma is how a shell builds a list from a variable, and it
+        # names a condition as surely as `cycles,` does.
+        trailing = self.gate("cycles,")
+        self.assertIn(trailing.returncode, (0, 1), trailing.stdout + trailing.stderr)
+        payload = json.loads(run_zion(
+            "report", self.repo, "--format", "json", "--fail-on", "cycles,"
+        ).stdout)
+        self.assertEqual(payload["gate"]["conditions"], ["cycles"])
+
+    def test_a_known_condition_still_gates_and_still_exits_one(self):
+        clean = self.gate("cycles")
+        self.assertIn(clean.returncode, (0, 1), clean.stdout + clean.stderr)
+        self.assertIn("## Gate", clean.stdout)
+
+        # A gate that fires must still be 1, not 2: 2 would say the condition
+        # was unusable when it worked exactly as asked.
+        write_file(self.repo, "alpha/main.py", "def main():\n    return 0\n\n# TODO: finish this\n")
+        git_commit(self.repo, "a debt marker")
+        fired = self.gate("debt")
+        self.assertEqual(fired.returncode, 1, fired.stdout + fired.stderr)
+        self.assertIn("gate failed: debt", fired.stderr)
+
+    def test_every_accepted_condition_is_still_accepted(self):
+        """The supported set must not narrow, and the two halves of this fix
+        must not disagree about what it is.
+
+        `accepted_conditions()` is what the CLI rejects against; `evaluate_gates`
+        is what actually runs a condition.  If either drifts from the other, or
+        from the tables they are both derived from, a name that works today
+        starts exiting 2 -- a worse regression than the silent pass it replaced.
+        """
+        from analyzer.report import (
+            SIGNAL_ALIASES,
+            TOTAL_KEYS,
+            accepted_conditions,
+            evaluate_gates,
+        )
+
+        accepted = accepted_conditions()
+        derived = set(TOTAL_KEYS)
+        derived.update(f"{name}-up" for name in TOTAL_KEYS)
+        derived.update(f"new-{signal}" for signal in SIGNAL_ALIASES)
+        derived.update(("budgets", "budget"))
+        self.assertLessEqual(derived, accepted, "a table's own name is no longer accepted")
+
+        # Nothing `evaluate_gates` would merely skip may be advertised as a
+        # condition: the tables say these run, so the gate may not call them
+        # unknown.
+        stub = {"totals": {}, "budgets": None, "overBudgetCount": 0, "delta": None}
+        for name in sorted(accepted):
+            with self.subTest(condition=name):
+                _failures, skipped = evaluate_gates(dict(stub), [name])
+                self.assertEqual([s for s in skipped if "unknown" in s], [])
+
+        # And end to end, one process per condition, so the CLI's own path is
+        # what is measured rather than the function behind it.
+        for name in sorted(accepted):
+            with self.subTest(condition=name):
+                proc = self.gate(name)
+                self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
+
+
 class EncryptFlagTests(TempRepoCase):
     def test_an_empty_passphrase_env_exits_two_and_a_set_one_builds_a_locked_city(self):
         repo = make_repo(self.scratch("tiny"))

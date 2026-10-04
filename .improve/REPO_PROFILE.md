@@ -204,7 +204,7 @@ roadmap-derived item against `recon-viewer.md` section B, `recon-analyzer.md` an
 | `viewer/js/main.js:8175` | `camera.far` / `fov` unguarded. |
 | `zion.py:279` | `getattr(args,"passphrase")` is always `None` on the real build path. |
 | `zion.py:427` | `serve` port clash produces a traceback, exit 1. `--fail-on nonsense` exits 0. |
-| `analyzer/report.py:67-87` | Accepts 24 `--fail-on` conditions; `--help` documents 13. |
+| `analyzer/report.py:712-715` | The gate accepts **79** `--fail-on` conditions (26 bare + 26 `<signal>-up` + 25 `new-<signal>` + 2 budget), derived from `TOTAL_KEYS`/`SIGNAL_ALIASES`/budget spellings; `--help` still documents only 13 (that is IMP-010). An earlier recon said 24 — that figure was wrong. |
 | `zion.py` / `viewer/js` | `build_single_file` holds 4 hardcoded HTML literals. |
 | `viewer/js` | 3 note anchors are broken. |
 | `viewer/js/main.js:617-624` | Legend group heading logic emits a heading whenever the group differs from the previous entry; `city.json`'s legend is not group-contiguous → 18 headings for 7 groups. |

@@ -34,7 +34,14 @@ servable and a build never drops files into the directory you happened to be
 standing in. `serve` runs the build first and refuses to bind if it failed or
 wrote no `city.json`.
 
-Tests (541 tests in 21 modules, stdlib only, no test runner dependency):
+`--fail-on` is refused before the analysis when it names no condition:
+`report.accepted_conditions()` is the whole set, derived from `TOTAL_KEYS`,
+`SIGNAL_ALIASES` and the budget spellings, and an unknown name (or an empty
+`--fail-on ""`) exits 2 with the accepted names rather than exiting 0 having
+evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
+— it would refuse names the gate supports. 1 still means a gate fired.
+
+Tests (547 tests in 21 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'

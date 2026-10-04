@@ -716,13 +716,13 @@ ordering is by that value descending, ties by ID.
 - **Status:** TODO
 - **Category:** error-handling    **Type:** improvement
 - **Area / files:** zion.py:718-721 (`--fail-on` help, 13 hand-listed conditions), analyzer/report.py:67-87 (`TOTAL_KEYS`, 26 keys), analyzer/report.py:89-94 (`BUDGETS`), analyzer/report.py:95-103 (`SIGNAL_ALIASES`), analyzer/report.py:693-734 (`evaluate_gates`)
-- **Intent:** The help text names 13 of the 24 conditions `evaluate_gates` accepts, so a reader cannot discover `oversized`, `orphans`, `knowledge`, `bugprone`, `codes`, `undeclared`, the `<signal>-up` and `new-<signal>` forms without reading the source.
+- **Intent:** The help text names 13 of the **79** conditions the gate accepts (an earlier recon said 24; that was wrong — 26 bare + 26 `<signal>-up` + 25 `new-<signal>` + 2 budget), so a reader cannot discover `oversized`, `orphans`, `knowledge`, `bugprone`, `codes`, `undeclared`, the `<signal>-up` and `new-<signal>` forms without reading the source.
 - **Acceptance criteria:** 1. `python3 zion.py report --help` lists, sorted, every condition name reachable through `report.TOTAL_KEYS`, `report.SIGNAL_ALIASES` and `report.BUDGETS`, plus the literal prefixes `<signal>-up` and `new-<signal>`; the text is built from those tables, not typed. 2. A new `tests/test_cli.py::FailOnHelpCompletenessTests` splits the rendered help into condition tokens and asserts each one is accepted by `evaluate_gates` (never "unknown"). 3. No condition name is removed or renamed, so every gate that works today still works; the exit-2 half of the same finding is IMP-004 and must not be implemented here.
 - **Verification method:** python3 -m unittest discover -s tests -p 'test_*.py'
 - **Effort:** S    **Risk:** low    **Depends on:** none    **Depends on:** none
 - **Priority score:** 15
 - **Notes:** Absorbed IMP-049 and IMP-097 (both proposed help generation *and* exit 2). This item now owns help generation only; IMP-004 owns the unknown-condition exit code. Corrected: `TOTAL_KEYS` is at report.py:67-87 with 26 keys.
-
+- **Extended after IMP-004:** also document that an **empty** `--fail-on ""` is rejected with exit 2 (absent is `None`, empty is `""`), since IMP-004 made that a behaviour change, and that exit 2 means "cannot start / impossible request" while exit 1 means "the gate fired". The accepted set is 79, not 13.
 ### IMP-011 — Make the configured clone thresholds actually decide twins
 
 - Make the configured clone thresholds actually decide twins

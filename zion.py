@@ -329,7 +329,33 @@ def cmd_build(args) -> int:
 
 def cmd_report(args) -> int:
     from analyzer import history
-    from analyzer.report import build_report, evaluate_gates, render_markdown
+    from analyzer.report import (
+        build_report,
+        evaluate_gates,
+        format_conditions,
+        render_markdown,
+        unknown_conditions,
+    )
+
+    # What the gate was asked to check, refused before anything is analyzed: an
+    # unrecognised name cannot fail, so letting it through makes a typo in a
+    # pipeline turn a gate off with nothing but a skipped line to say so.  The
+    # names come from the report's own tables, so this cannot refuse a condition
+    # the gate supports.  `None` means `--fail-on` was not given at all, which is
+    # not an empty list: `--fail-on ""` is somebody who asked for a gate.
+    requested = args.fail_on
+    conditions = [c for c in (requested or "").split(",") if c.strip()]
+    if requested is not None and not conditions:
+        print("error: --fail-on: no condition given, so the gate would pass without checking anything",
+              file=sys.stderr)
+        print(f"error: accepted --fail-on conditions:\n{format_conditions()}", file=sys.stderr)
+        return 2
+    unknown = unknown_conditions(conditions)
+    if unknown:
+        for name in unknown:
+            print(f"error: unknown --fail-on condition: {name}", file=sys.stderr)
+        print(f"error: accepted --fail-on conditions:\n{format_conditions()}", file=sys.stderr)
+        return 2
 
     analysis = prepare_analysis(args.repo, args.include_noise, args.max_buildings)
     layout = build_layout(analysis, args.district_depth)
@@ -346,7 +372,6 @@ def cmd_report(args) -> int:
             return 2
     delta = history.apply_delta(analysis, baseline)
     report = build_report(analysis, layout, delta)
-    conditions = [c for c in (args.fail_on or "").split(",") if c.strip()]
     failures, skipped = evaluate_gates(report, conditions)
     report["gate"] = {"conditions": conditions, "failures": failures, "unevaluated": skipped}
 
@@ -750,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="compare against the repository at REV (tag, branch or commit)")
     p_report.add_argument("--baseline", default=None, metavar="FILE",
                           help="compare against a summary.json written by an earlier build")
-    p_report.add_argument("--fail-on", default="", metavar="LIST",
+    p_report.add_argument("--fail-on", default=None, metavar="LIST",
                           help="exit 1 when any condition holds: cycles, violations, hotspots, untested, drift, "
                                "defects, rising-hotspots, hubs, clones, hidden-coupling, debt, zone-of-pain, "
                                "budgets (from zion.rules.json), <signal>-up, new-<signal> (comma-separated)")

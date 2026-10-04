@@ -533,7 +533,9 @@ table of Ca, Ce, instability, bus factor, test links and who to ask.
 rose against the baseline), `new-hotspot` (a file became one). The third layer
 adds `bugprone`, `codes`, `zone-of-pain`, `undeclared-dep`, `debt-up`,
 `codes-up`, `new-bugprone` and `new-codes`. A condition that needs a baseline
-and has none is reported as not evaluated, never as passed. The report also
+and has none is reported as not evaluated, never as passed; a condition the gate
+does not recognise is not a pass either — the command refuses it and exits 2,
+naming the condition and listing the ones it accepts. The report also
 carries the blast-radius, bug-prone, debt, building-code, main-sequence and
 external-dependency sections, and A and D columns in the folder table.
 
@@ -1258,7 +1260,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **541 tests across 21 modules** as of this revision, all green.
+The suite is **547 tests across 21 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1576,7 +1578,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   541 stdlib tests + committed fixture repositories
+tests/                   547 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional)
 bench/                   synthetic repository generator and measured results
 ```

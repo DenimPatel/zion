@@ -27,7 +27,10 @@ Gate conditions (comma-separated):
 
 The ``-up`` and ``new-`` forms need a baseline (``--compare REV`` or
 ``--baseline summary.json``); without one they cannot fire, and the report says
-so rather than passing silently.
+so rather than passing silently.  A name in none of these forms is not a
+condition at all: ``unknown_conditions`` refuses it, and the gate is never run
+with it, because a gate that does not recognise what it was asked to check and
+passes anyway is worse than no gate.
 
 Two promises this renderer keeps, because a number with nothing behind it reads
 as an answer:
@@ -693,6 +696,60 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
     # because the delta and the externals are cut after the body is built.
     report["caps"] = [caps[cap_id] for cap_id in CAPS if cap_id in caps]
     return report
+
+
+def accepted_conditions() -> set[str]:
+    """Every ``--fail-on`` name ``evaluate_gates`` can actually run.
+
+    Derived from the three tables that decide it, never written out here: a bare
+    signal and its ``-up`` form from ``TOTAL_KEYS``, ``new-<signal>`` from
+    ``SIGNAL_ALIASES``, and the two budget spellings.  That is the point -- this
+    set is what the CLI rejects an unrecognised condition against, so a fourth
+    copy of the vocabulary typed anywhere would be a gate refusing a name it
+    supports, which is the same drift that left ``--help`` naming 13 conditions
+    while this set holds 79.
+    """
+    names = set(TOTAL_KEYS)
+    names.update(f"{name}-up" for name in TOTAL_KEYS)
+    names.update(f"new-{signal}" for signal in SIGNAL_ALIASES)
+    names.update(("budgets", "budget"))
+    return names
+
+
+def unknown_conditions(conditions: list[str]) -> list[str]:
+    """The conditions naming no gate, in the order given.
+
+    Strips and lowercases exactly as ``evaluate_gates`` does, because a name it
+    would only skip is not a condition and a condition the caller spelled in a
+    different case still is one.  An empty token is not reported: it names
+    nothing, and a list of nothing is the caller's own business.
+    """
+    accepted = accepted_conditions()
+    return [raw.strip() for raw in conditions if raw.strip() and raw.strip().lower() not in accepted]
+
+
+def format_conditions(width: int = 72) -> str:
+    """The accepted conditions, sorted and wrapped, for an error that must say
+    what the gate does accept rather than only what it does not.
+
+    Every wrapped line keeps the comma that separates it from the next, so the
+    block is one list a reader can copy and a reader with a script can split: a
+    bare newline turns ``clones`` / ``clones-up`` into two lines that cannot be
+    told from a break inside one name.
+    """
+    names = sorted(accepted_conditions())
+    tokens = [f"{name}," for name in names[:-1]] + [names[-1]]
+    lines: list[str] = []
+    current = ""
+    for token in tokens:
+        candidate = f"{current} {token}" if current else token
+        if current and len(candidate) > width:
+            lines.append(current)
+            current = token
+        else:
+            current = candidate
+    lines.append(current)
+    return "\n".join(lines)
 
 
 def evaluate_gates(report: dict, conditions: list[str]) -> tuple[list[str], list[str]]:

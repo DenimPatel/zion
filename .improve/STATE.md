@@ -5,7 +5,7 @@
 - **WORK_BRANCH:** `improve/auto-20261002`
 - **START_SHA:** `ca6db55` (branch point from `main`)
 - **Phase:** 4 — Improvement loop
-- **Current item:** IMP-004 (next)
+- **Current item:** IMP-005 (next)
 - **Last commit:** f30cbbe (IMP-002)
 
 ## Settings
@@ -23,10 +23,10 @@
 - Never push, never rewrite history, one feature per commit
 
 ## Counters
-- Items DONE: 13 (+ IMP-002, IMP-003)
+- Items DONE: 14 (+ IMP-002, IMP-003, IMP-004)
 - Items BLOCKED: 0
 - Items NEEDS-HUMAN: 0
-- Commits made: 13
+- Commits made: 14
 - Regression sweeps: 0
 - Discovery rounds: 0
 
