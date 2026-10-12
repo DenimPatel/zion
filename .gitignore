@@ -13,5 +13,8 @@ __pycache__/
 # Playwright MCP output
 .playwright-mcp/
 
+# Kilo local config/state
+.kilo/
+
 # macOS
 .DS_Store
