@@ -42,13 +42,22 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (610 tests in 23 modules, stdlib only, no test runner dependency):
+Tests (624 tests in 24 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
 python3 -m unittest discover -s tests -p 'test_layout.py'         # single module
 python3 -m unittest discover -s tests -p 'test_golden.py' -k town_hall   # single test by name
+python3 tools/run_tests.py -j 8                                   # parallel (one subprocess per TestCase class); same verdict as discovery
 ```
+
+`tools/run_tests.py` discovers exactly what discovery does, shards by
+TestCase class, and sums the shards' `Ran N` lines against the discovery
+count (a mismatch fails), prints every failing shard's full unittest
+output, and counts a shard that crashes without a `Ran` line as an
+error, never as zero. Discovery stays the canonical form; the runner is
+faster wall-clock and must agree with it. `tools/check.py --jobs 1`
+keeps the single-process discovery form as an escape hatch.
 
 `tests/capture.py` is a developer tool for screenshotting the HUD via the Chrome DevTools Protocol
 (needs `websocket-client`); it is **not** collected by `test_*.py` discovery.
@@ -138,8 +147,9 @@ Encrypted build: `ZION_PASSPHRASE='…' python3 zion.py build /path/to/repo --en
 
 **One check for everything: `python3 tools/check.py`.** It is the local mirror of
 `.github/workflows/test.yml` — the same legs, in the same order, stopping at the first
-failure with a non-zero exit: the full suite (discovery form, count and wall time read
-back), `zion.py selftest --check`, a plain and an `--encrypt` build of this repo into a
+failure with a non-zero exit: the full suite (parallel via
+`tools/run_tests.py`, count and wall time read back; `--jobs 1` keeps
+single-process discovery), `zion.py selftest --check`, a plain and an `--encrypt` build of this repo into a
 scratch directory with geometry byte-identity (`d/*.json`, `index.json`, `imports.json`,
 `bridges.json`) and summary keying/totals parity, then the leak probe (distinctive
 tracked paths must appear 0 times in the encrypted build's plaintext outputs, with the

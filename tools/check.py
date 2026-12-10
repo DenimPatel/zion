@@ -4,8 +4,10 @@
 This is the local mirror of ``.github/workflows/test.yml``. It runs, in
 order, stopping at the first failure:
 
-1. ``suite`` -- the full unittest suite, discovery form, with the test
-   count and wall time read back out of its own output.
+1. ``suite`` -- the full unittest suite (``tools/run_tests.py``,
+   parallel by TestCase class, unless ``--jobs 1`` keeps the
+   single-process discovery form), with the test count and wall time
+   read back out of its own output.
 2. ``selftest-check`` -- ``python3 zion.py selftest --check``.
 3. ``builds`` -- a plain and an ``--encrypt`` build of this repository
    into a scratch directory (never inside the tree being analysed),
@@ -432,14 +434,21 @@ def _print_output(output, limit=60):
 
 
 def leg_suite(ctx):
-    argv = [ctx["python"], "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+    jobs = ctx.get("jobs") or min(8, os.cpu_count() or 1)
+    if jobs <= 1:
+        argv = [ctx["python"], "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+    else:
+        argv = [
+            ctx["python"], os.path.join("tools", "run_tests.py"),
+            "-j", str(jobs),
+        ]
     print("[suite] $ %s" % shlex.join(argv))
     rc, out, seconds = run_cmd(argv, ROOT, ctx["suite_env"], TIMEOUTS["suite"])
     _print_output(out)
     if rc is None:
         return LegResult("suite", "fail", seconds, "timed out after %ds" % TIMEOUTS["suite"])
     count = parse_ran_tests(out)
-    detail = "%d tests" % count if count else "no Ran-N line in output"
+    detail = "%d tests (jobs=%d)" % (count, jobs) if count else "no Ran-N line in output"
     if rc != 0:
         return LegResult("suite", "fail", seconds, detail + "; unittest exited %d" % rc)
     if count is None:
@@ -602,6 +611,14 @@ def build_parser():
         "when a city-reading leg is selected)" % ", ".join(LEG_ORDER),
     )
     parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="suite-leg parallelism via tools/run_tests.py (default: 8, "
+        "or os.cpu_count() when smaller); --jobs 1 keeps the "
+        "single-process discovery form",
+    )
+    parser.add_argument(
         "--require-browser",
         action="store_true",
         help="fail (instead of SKIP) when Node/Playwright are unavailable",
@@ -650,6 +667,7 @@ def main(argv=None):
     workdir = make_workdir(env)
     ctx = {
         "python": sys.executable,
+        "jobs": args.jobs,
         "workdir": workdir,
         "node": node,
         "browser_ok": browser_ok,
