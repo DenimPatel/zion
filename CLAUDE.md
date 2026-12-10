@@ -17,6 +17,7 @@ python3 zion.py serve  /path/to/repo --open  # build if needed, serve, open a br
 python3 zion.py report /path/to/repo [--format md|json] [--compare REV] [--baseline summary.json] [--fail-on LIST]
 python3 zion.py build  /path/to/repo --compare REV   # delta against a revision instead of the last build
 python3 zion.py selftest [--check]          # derive (and gate) the viewer's check() totals from the tree
+python3 tools/check.py                      # everything, in order, one exit code (see below)
 python3 bench/generate_repo.py bench/tmp/repo-50000 --files 50000 --commits 40   # synthetic repo for scale testing
 ```
 
@@ -41,7 +42,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (582 tests in 22 modules, stdlib only, no test runner dependency):
+Tests (608 tests in 23 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -100,6 +101,21 @@ number again — which is exactly how the four wrong totals in the tree survived
 310k-iteration PBKDF2 in the page, which never settles under the virtual clock.
 
 Encrypted build: `ZION_PASSPHRASE='…' python3 zion.py build /path/to/repo --encrypt`.
+
+**One check for everything: `python3 tools/check.py`.** It is the local mirror of
+`.github/workflows/test.yml` — the same legs, in the same order, stopping at the first
+failure with a non-zero exit: the full suite (discovery form, count and wall time read
+back), `zion.py selftest --check`, a plain and an `--encrypt` build of this repo into a
+scratch directory with geometry byte-identity (`d/*.json`, `index.json`, `imports.json`,
+`bridges.json`) and summary keying/totals parity, then the leak probe (distinctive
+tracked paths must appear 0 times in the encrypted build's plaintext outputs, with the
+plain build as the control that proves the probe can bite). The browser legs — headless
+`?selftest=1` (only `complete` + `ok` + `total == derived` counts) and `verify_city.mjs`
+— run when Node and Playwright are discoverable (`ZION_NODE`, then `PATH`; `ZION_PLAYWRIGHT`
+as `verify_city.mjs` already honours it) and otherwise print `SKIP` with the reason, never
+a silent pass; `--require-browser` makes a skip a failure. Stdlib only, Python 3.9+,
+`git` the one external command the offline legs need. Scratch cities go under
+`$ZION_CACHE` when set, else the system temp dir — never inside the tree being analysed.
 
 ## Architecture
 
