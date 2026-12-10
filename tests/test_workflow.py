@@ -25,6 +25,17 @@ What this module pins, and why each pin exists:
   in-progress per workflow+ref, and no step installs a runtime dependency --
   the analyzer is stdlib-only, so a ``pip install`` would be a lie the green
   check then believed.
+- the 3.9 floor is pinned to ``ubuntu-24.04`` (#157): the
+  ``actions/python-versions`` manifest for 3.9.25 publishes linux x64 builds
+  for 22.04 and 24.04 only -- there is no 26.04 build and ``ubuntu-latest``
+  now resolves to 26.04, so the leg died in setup-python before any test ran.
+  3.12 has 26.04 entries and stays on ``ubuntu-latest``. Bumping 3.9 to 3.10
+  would silence this by moving the floor, which is an owner decision;
+- the builds checkout fetches full history (``fetch-depth: 0``) and the
+  geometry step is presence-safe (#157): in a shallow checkout emit.py has
+  no co-change data and writes no ``bridges.json``, and the old bare ``cmp``
+  crashed on the missing path. Absent in both builds is a noted pass,
+  absent in exactly one is a failure naming the file.
 
 The YAML is read with a small indentation-aware scan, not a parser: PyYAML is
 not a dependency of this repository and the suite must run stdlib-only.  The
@@ -103,6 +114,25 @@ class TestWorkflowTests(unittest.TestCase):
         self.assertIn("3.9", text)
         self.assertIn("3.12", text)
         self.assertIn("python3 -m unittest discover -s tests -p 'test_*.py'", text)
+        # #157: 3.9.25 has no linux x64 build for the current
+        # ubuntu-latest (26.04) -- manifests publish 22.04/24.04 only -- so
+        # the 3.9 leg carries its own runs-on and the suite job reads it
+        # from the matrix. The floor itself must not move to 3.10.
+        self.assertIn('python-version: "3.9"', text)
+        self.assertIn("runs-on: ubuntu-24.04", text)
+        self.assertIn("matrix.runs-on", text)
+        self.assertNotIn('"3.10"', text)
+        # #157: full history in the builds checkout (emit.py needs it for
+        # bridges.json) and a presence-safe geometry step -- absent in
+        # both is a noted pass, absent in one is a named failure, never a
+        # bare cmp crash on a missing path.
+        self.assertIn("fetch-depth: 0", text)
+        self.assertIn("compare_file", text)
+        self.assertIn("absent in both", text)
+        self.assertIn("absent in exactly one", text) or self.assertIn(
+            "present in exactly one", text
+        )
+        self.assertNotIn('cmp "$RUNNER_TEMP/city-plain/bridges.json"', text)
 
     def test_the_gate_steps_are_present(self):
         text = _read(TEST_WORKFLOW)
