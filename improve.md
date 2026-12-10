@@ -41,7 +41,8 @@ Settings come from invocation arguments (`KEY=value`). Anything not given takes 
 | `MAX_PR_FIXES` | 3 | Fix rounds on one PR before it is handed to a human |
 | `TARGET_BACKLOG` | 80 | Soft target for open `status:todo` issues. Quality beats count, so never pad |
 | `REFILL_THRESHOLD` | 15 | Run a discovery round when the backlog falls below this |
-| `CMD_TIMEOUT` / `CHECKS_TIMEOUT` / `DEPLOY_TIMEOUT` | 10 / 25 / 20 min | Per command (the full suite takes ~3 min, a 50k-file bench build longer), PR checks, deploy plus propagation (`pages-vllm.yml` clones vLLM's full history; recent runs took 3–4 min) |
+| `CMD_TIMEOUT` / `CHECKS_TIMEOUT` / `DEPLOY_TIMEOUT` | 10 / 25 / 20 min | Per command (the full suite takes ~2–3 min sequentially, ~30 s through `tools/run_tests.py`; a 50k-file bench build longer), PR checks, deploy plus propagation (`pages-vllm.yml` clones vLLM's full history; recent runs took 3–4 min) |
+| `TEST_JOBS` | 8 | Worker processes for `tools/run_tests.py -j`. Not all 16 cores: the loop's own Chrome and agents share the host |
 | `PERF_TOLERANCE` | 15% | A build-time, peak-memory or city-size increase beyond this against Baseline is a regression unless the issue set out to buy it |
 | `FOCUS` | none | Workstreams (§2) whose score is multiplied by 1.5 |
 | `AVOID` | none | Paths or workstreams never scheduled. These are always avoided: `vendor/` (three.js and the hand-written AES-GCM pinned to NIST vectors), `.improve/`, `out/`, `*.city.html`, `bench/tmp/`, `_site/`, `.playwright-mcp/`, `.kilo/`, `sample-zion.gif`, `sample-zion.png`, `improve.md` |
@@ -191,7 +192,7 @@ report (§12) and exit when any of these holds:
 
 ## 5. Verifier's invariant checklist (details in `CLAUDE.md`)
 
-- [ ] Suite: `python3 -m unittest discover -s tests -p 'test_*.py'` green (until the 3.12 `p0` lands, "green" means no failure beyond the 17 recorded in Baseline), test count ≥ Baseline, no new warnings. Python 3.9 compatibility holds (run under a 3.9 interpreter when one is available; otherwise CI's 3.9 job, once it exists, is the evidence).
+- [ ] Suite: the **full** suite green, run once by the verifier (§8.3 step 3) — `python3 tools/run_tests.py -j $TEST_JOBS` once #155 has landed on the branch under test, `python3 -m unittest discover -s tests -p 'test_*.py'` before that; test count ≥ Baseline and equal to the discovery count, no new warnings. The implementer's targeted run is never this evidence. Python 3.9 compatibility holds (run under a 3.9 interpreter when one is available; otherwise CI's 3.9 job, once it exists, is the evidence).
 - [ ] `python3 zion.py selftest --check` exits 0, and any figure the change moved is updated in `README.md`/`CLAUDE.md` in the same commit.
 - [ ] This repo builds plain and with `--encrypt` into `WORKDIR/cities/`; geometry (`d/*.json`, `city.json` geometry) is byte-identical between the two; the leak probe finds no repository path, file name or floor name in `city.json`, `d/*.json`, `index.json`, `imports.json`, `bridges.json`, `summary.json` or `census.json` of the encrypted build (`ext.bin` is the one documented exception). The analyzed tree's `git status` is unchanged.
 - [ ] Viewer touched: the headless self-test reports `total` equal to the **derived** plain count, `complete: true`, `ok: true` (and the derived encrypted count with `&rawkey=`); `tools/verify_city.mjs` has 0 red states and 0 console errors; screenshots at 1280 and 390 were **looked at**.
@@ -335,12 +336,18 @@ change. After that, primaries rotate to whichever workstream has the lowest
 2. **Implement** (fresh agent, `WORKDIR/batch`).
    - Read the issue and `CLAUDE.md`, and make the smallest complete change.
    - Add or extend tests and self-test checks where the issue requires it, and update any figure the change moves.
-   - Run the relevant gates, but **do not commit**.
-   - Post the report on the issue and return `STATUS: done|stuck`, the files changed, a summary and how to verify it.
+   - Run **targeted** gates only, and **do not commit**. The full suite and the full browser run belong to the verifier; running them here as well is what made testing the slowest part of every issue (about three full suites per issue at 97–180 s each).
+     - **Pipeline change → full suite, once.** 20 of the 21 test modules run the walker, `metrics.analyze`, a build or the CLI (all but `test_parsers.py`), so a change to any module the pipeline executes (`walk`, `gitmeta`, `parse/*`, `metrics`, `health`, `owners`, `testmap`, `deps`, `clones`, `architecture`, `layout`, `grades`, `history`, `emit`) reaches nearly every test, and a direct-import grep would under-select. Run the full suite once, after the change, through `tools/run_tests.py -j $TEST_JOBS` (discovery before #155 lands). The same applies when `tests/support.py` or `tests/fixtures/` changed, or when you cannot tell what is affected.
+     - **Anything else → affected modules only.** Every `tests/test_*.py` you changed or added; every module that imports a changed `analyzer/` module directly (`grep -lE "analyzer(\.parse)?(\.<module>\b| import .*\b<module>\b)" tests/test_*.py`); for `zion.py`, the modules that drive the CLI (`grep -lE "zion\.py|import zion\b" tests/test_*.py`); `test_docs.py` when `README.md`, `CLAUDE.md` or `docs/` changed; `test_emit.py` + `test_third_layer.py` when `viewer/` changed (the Python↔JS mirror tests live there). Run them as `python3 tools/run_tests.py -j $TEST_JOBS <module globs>` (one discovery call per module before #155 lands). Say which rule you used.
+     - **Red before green:** show a new or changed test failing on the base by running **that test alone** (`-k <name>`) in a `verify-` worktree at the base SHA, never by running the whole suite there.
+     - Always run `python3 zion.py selftest --check` (under a second).
+     - **Viewer change:** `node tools/verify_city.mjs --only <the state numbers the change affects, e.g. 03,07> --skip-selftest`; drop `--skip-selftest` only when the change edits `runSelfTest`. One plain build of this repo; the encrypted build and leak probe only when `emit.py`, `crypto.py` or anything written to the output changed.
+   - Post the report on the issue — **listing exactly which tests and states were run and which fallback rule applied** — and return `STATUS: done|stuck`, the files changed, a summary and how to verify it.
 3. **Verify** (fresh agent; read-only on source).
    - Read `git status` and `git diff`, including untracked files, against every acceptance criterion and the §5 checklist.
-   - Run every gate: the full suite, `selftest --check`, plain and encrypted builds with the leak probe, and — when `viewer/`, `emit.py` or anything the manifest carries changed — the headless self-test and `verify_city.mjs`. Compare against Baseline, perf included (`PERF_TOLERANCE`).
-   - For a new check, run it red without the change and green with it.
+   - Run every gate, **each full gate once per attempt**: the full suite (`tools/run_tests.py -j $TEST_JOBS` once it exists, discovery before), `selftest --check`, plain and encrypted builds with the leak probe, and — when `viewer/`, `emit.py` or anything the manifest carries changed — the complete `verify_city.mjs` run including its self-test (no `--only`, no `--skip-selftest`). Compare against Baseline, perf included (`PERF_TOLERANCE`). To understand a failure, re-run only the failing tests; do not repeat the full run.
+   - Never accept the implementer's targeted run as evidence for a gate, and check that its affected-test selection was sound: a module the change reaches that the implementer skipped is a finding, even when the full run is green.
+   - For a new check, run it red without the change and green with it — that test alone, at the base SHA and on the change.
    - For anything visual, use Playwright at 1280 and 390px, actually operate the feature, and **look at the screenshots**.
    - For a moved number, recompute it independently by hand on the fixture.
    - Post every command with its exit code; a report without them is invalid. Return `VERDICT: PASS|FAIL`.
@@ -410,8 +417,8 @@ Record the step reached (R1–R8) in the tracking body.
 - **Profile writer:** `COMMANDS VERIFIED` · `BASELINE` (tests n/time/warnings, self-test total/complete, verify_city reds, leak hits, build s/RSS) · `SCORECARD` link
 - **Architect / Critic / Discovery:** `FILED` · `SKIPPED` · `NEEDS-HUMAN` · `PER WORKSTREAM` counts · `TOP 5`
 - **Selector:** `NEXT #n|NONE` · `REASON`
-- **Implementer:** `STATUS` · `FILES` · `SUMMARY` · `HOW TO VERIFY` · `MOVES A PUBLISHED NUMBER yes/no` · `TOUCHES VIEWER yes/no`
-- **Verifier / PR verifier:** `VERDICT` · `CRITERIA met/unmet` · `FINDINGS` · `COMMENT` link
+- **Implementer:** `STATUS` · `FILES` · `SUMMARY` · `HOW TO VERIFY` · `TESTS RUN` (modules, `verify_city` states, fallback rule used) · `MOVES A PUBLISHED NUMBER yes/no` · `TOUCHES VIEWER yes/no`
+- **Verifier / PR verifier:** `VERDICT` · `CRITERIA met/unmet` · `SUITE ran n in s` · `FINDINGS` · `COMMENT` link
 - **Deploy verifier:** `VERDICT` · `RUN` · `LIVE ASSETS = MERGE SHA yes/no` · `ROUTES n/N` · `SELFTEST total/complete/ok` · `CONSOLE ERRORS n` · `SCORECARD` link
 
 ---
@@ -420,7 +427,7 @@ Record the step reached (R1–R8) in the tracking body.
 
 1. Am I delegating, or reading code and logs myself?
 2. Are commits atomic, within `MAX_DIFF`, one per issue, with `Refs #n`?
-3. Are verifiers independent and running the red/green check, recomputing moved numbers, and citing exit codes, or are they rubber-stamping?
+3. Are verifiers independent and running the red/green check, recomputing moved numbers, and citing exit codes, or are they rubber-stamping? Is the test split holding — implementers on targeted tests, each full gate run once per attempt by the verifier — and how often does a verifier's full run catch what a targeted run missed? If that happens on more than one issue in five, widen the implementer's selection rule and record a lesson.
 4. Did anything weaken a test, a self-test check, `selftest --check`, a baseline or a CI step?
 5. Is the ledger balanced? Has any workstream (especially `correctness`, `security`, `docs` or `repo`) gone two batches with no commit while it has open issues?
 6. Is the Scorecard actually moving, or am I closing cheap issues that move nothing?
