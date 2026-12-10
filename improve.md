@@ -32,7 +32,7 @@ Settings come from invocation arguments (`KEY=value`). Anything not given takes 
 | `BASE_BRANCH` | `main` | PRs merge into it. Never commit to it directly |
 | `LIVE_URL` | `https://denimpatel.github.io/zion/` | Production: a city of `vllm-project/vllm` built and deployed by `pages-vllm.yml` (Pages, `build_type: workflow`) on every push to `main` and weekly |
 | `WORKDIR` | `$HOME/.cache/improver/zion` | Durable home for the loop's worktrees, built cities, tool installs, logs and screenshots. **Never work in the user's checkout** (§4) |
-| `PR_EVERY` | 10 | Commits per batch PR |
+| `PR_EVERY` | 20 | Commits per batch PR |
 | `MERGE_METHOD` | `merge` | Keeps one commit per issue on `main`. Never `squash` |
 | `PILOT` | 0 | Pause and report after this many commits. `0` disables it |
 | `MAX_COMMITS` / `MAX_HOURS` | 150 / 24 | Hard stops |
@@ -385,7 +385,6 @@ Record the step reached (R1–R8) in the tracking body.
   - the verification summary;
   - the **Scorecard delta** this batch is expected to produce;
   - any figure in `README.md`/`CLAUDE.md` the batch changed, so the reviewer can check it;
-  - the ending `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
 
   Mark the PR ready for review.
 - **R4 Verify the PR** (fresh agent).
