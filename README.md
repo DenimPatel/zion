@@ -1260,7 +1260,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **608 tests across 23 modules** as of this revision, all green.
+The suite is **610 tests across 23 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1310,25 +1310,56 @@ floor payload carries `symlink: true` beside its path, and the detail view says
 so in words. Nothing behind a link is ever opened, measured or published.
 
 **The viewer** is verified by a scripted pass through every interactive surface,
-because "it renders" is not the same as "it works":
+because "it renders" is not the same as "it works".
+
+**The gate is a real Playwright-driven browser, never `--dump-dom` alone.**
+`--virtual-time-budget --dump-dom` truncates mid-run by design: the virtual clock
+expires before `runSelfTest` reaches its last line, so the run reports
+`complete:false` with `stoppedAt` naming the step it died on — on this host a
+plain city stops at 73/73 (`stoppedAt:query-owner`, zero reds) — and a truncated
+run is **never a green** and never a product defect by itself. Completion is
+proven only by a wall-clock driver (`tools/verify_city.mjs`, or the headless leg
+of `python3 tools/check.py --legs headless`) reading `complete:true` + `ok:true`
++ `total` == the derived figure below (153 plain, 161 encrypted with `&rawkey=`);
+never judge `ok` alone, since `ok` is false on every truncated run even with no
+reds. Both honour `ZION_PLAYWRIGHT` (path to a Playwright `index.js`, or a module
+specifier) and need Node ≥ 20 on `PATH` (`tools/check.py` also honours `ZION_NODE`, which wins there), with
+Playwright launched as `--no-sandbox --enable-unsafe-swiftshader --use-gl=angle
+--use-angle=swiftshader`; serve over HTTP (`http://127.0.0.1:PORT/`) — never
+`file://`, whose CORS rules block the module/fetch loads the viewer needs. Exact
+invocation:
 
 ```
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \\
-  --headless=new --no-sandbox --enable-unsafe-swiftshader \\
+python3 zion.py build . -o /tmp/zion-city
+ZION_PLAYWRIGHT=/path/to/playwright/index.js \
+  node tools/verify_city.mjs --city /tmp/zion-city --out /tmp/zion-shots
+# the gate leg alone (builds prepended):
+python3 tools/check.py --legs headless
+```
+
+`--dump-dom` remains only a quick smoke — useful to confirm the page boots and
+the first checks pass, never sufficient evidence of completion:
+
+```
+"/path/to/Chrome" --headless=new --no-sandbox --enable-unsafe-swiftshader \
   --virtual-time-budget=60000 --dump-dom "http://127.0.0.1:PORT/?selftest=1"
 ```
 
-which returns `ZION_SELFTEST {…}`: **153 results on a plain city**, every step name distinct and none red;
-161 on an encrypted one opened with `&rawkey=`, which is the same 153 plus the eight `vault-*` steps only a
-locked city reaches. Reproduce it with:
+which returns `ZION_SELFTEST {…}`. The derived totals are **153 results on a plain
+city**, every step name distinct; 161 on an encrypted one opened with `&rawkey=`,
+which is the same 153 plus the eight `vault-*` steps only a locked city reaches.
+Reproduce the smoke with:
 
 ```
 python3 zion.py build . -o /tmp/zion-city
 (cd /tmp/zion-city && python3 -m http.server 8815 --bind 127.0.0.1) &
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+"/path/to/Chrome" \
   --headless=new --enable-unsafe-swiftshader --virtual-time-budget=60000 \
   --dump-dom "http://127.0.0.1:8815/?selftest=1" | grep -o 'ZION_SELFTEST {.*}' | head -c 200
 ```
+
+Expect the smoke to truncate (`complete:false`); prove completion with the
+Playwright gate above, not with this output.
 
 Or, without Chrome at all, derive every figure in this section from the source:
 
@@ -1391,13 +1422,17 @@ rather than the virtual one.
 **A Playwright harness drives the whole thing and takes a picture of each
 state.** `tools/verify_city.mjs` serves a built city over loopback, drives it
 with Playwright through **15 states**, writes one screenshot per state plus a
-`verify-report.json` into `--out`, and prints a JSON summary. It needs node on
-`PATH` and resolves Playwright from a global install rather than from a local
-`node_modules` — it never writes into one:
+`verify-report.json` into `--out`, and prints a JSON summary. It needs Node ≥ 20
+on `PATH` (or named by `ZION_NODE`, but `verify_city.mjs` itself reads no
+`ZION_NODE` — put the binary on `PATH`) and resolves Playwright from
+`ZION_PLAYWRIGHT` or a bare `playwright` specifier rather than from a local
+`node_modules` — it never writes into one. The self-test leg inside it is the
+completion gate above: it polls `ZION_SELFTEST` until `complete` or `--budget`
+expires, which is why it proves what the `--dump-dom` smoke cannot:
 
 ```
-export PATH="/Users/pvrun/.nvm/versions/node/v24.21.0/bin:$PATH"
-node tools/verify_city.mjs --city /tmp/zion-city --out /tmp/zion-shots
+ZION_PLAYWRIGHT=/path/to/playwright/index.js \
+  node tools/verify_city.mjs --city /tmp/zion-city --out /tmp/zion-shots
 ```
 
 **Node is a development dependency only.** Building and serving a city still
@@ -1578,7 +1613,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   608 stdlib tests + committed fixture repositories
+tests/                   610 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results
