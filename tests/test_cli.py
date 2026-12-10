@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -552,9 +553,14 @@ class FailOnUnknownConditionTests(TempRepoCase):
 
         names = ["CYCLES", "Zone-Of-Pain", "New-Cycle", "HotSpots-Up", "BUDGETS", " Defects "]
         self.assertEqual(unknown_conditions(names), [])
+        # One CLI process per name, as before, but the processes are independent
+        # read-only reports of the same fixture, so they run concurrently and
+        # are asserted in the original order.
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            procs = dict(zip(names, pool.map(self.gate, names)))
         for name in names:
             with self.subTest(condition=name):
-                proc = self.gate(name)
+                proc = procs[name]
                 self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
 
     def test_an_empty_condition_list_is_refused_but_an_empty_token_is_not(self):
@@ -622,10 +628,16 @@ class FailOnUnknownConditionTests(TempRepoCase):
                 self.assertEqual([s for s in skipped if "unknown" in s], [])
 
         # And end to end, one process per condition, so the CLI's own path is
-        # what is measured rather than the function behind it.
-        for name in sorted(accepted):
+        # what is measured rather than the function behind it. The processes
+        # are independent read-only reports of the same fixture, so they run
+        # concurrently; results are collected by name and asserted in sorted
+        # order, one subTest per condition, exactly as before.
+        names = sorted(accepted)
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            procs = dict(zip(names, pool.map(self.gate, names)))
+        for name in names:
             with self.subTest(condition=name):
-                proc = self.gate(name)
+                proc = procs[name]
                 self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
 
 

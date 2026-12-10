@@ -303,6 +303,11 @@ def _is_stdlib(name):
     """True when the name resolves inside the interpreter's own library."""
     if name == "__future__" or name in sys.builtin_module_names:
         return True
+    # `sys.stdlib_module_names` (3.10+) is authoritative for frozen/builtin
+    # top-level modules, which report origin "frozen"/"built-in" and carry no
+    # path under the stdlib root; the path test below covers the rest.
+    if name in getattr(sys, "stdlib_module_names", ()):
+        return True
     try:
         spec = importlib.util.find_spec(name)
     except (ImportError, ValueError):
@@ -1063,6 +1068,59 @@ class DocumentedNumbersTests(unittest.TestCase):
                         "%s says %s tests where the tree has %d"
                         % (name, stated_tests, tests),
                     )
+
+
+class SelftestRecipeTests(unittest.TestCase):
+    """The headless self-test recipe: ``--dump-dom`` is a smoke, never the gate (#126).
+
+    The documented ``--virtual-time-budget --dump-dom`` invocation truncates
+    deterministically on this host (plain city: 73/73, ``complete:false``,
+    ``stoppedAt:query-owner``, zero reds) because the virtual clock expires
+    mid-run, while a Playwright-driven browser completes 153/153 with
+    ``complete:true`` and ``ok:true``.  A reader following the old recipe got
+    ``ok:false`` forever and could not tell method-limit from product-red, so
+    both documents must state the truncation caveat and name Playwright
+    completion (``complete:true`` + ``ok:true`` + ``total`` == derived) as the
+    gate.  These assertions fail on the old text -- which had neither the
+    caveat nor the rule anywhere near the recipe -- and pass on the new.
+    """
+
+    # Tokens the old recipe block lacked entirely.  ``complete:false`` is the
+    # shape ``ZION_SELFTEST`` prints; ``stoppedAt`` is the field that names
+    # where a truncated run died.
+    TRUNCATION_TOKENS = ("complete:false", "stoppedAt", "truncates")
+
+    def test_both_documents_warn_that_dump_dom_truncates(self):
+        for name in DOC_FILES:
+            with self.subTest(document=name):
+                text = _read(name)
+                self.assertIn("--dump-dom", text, "%s no longer shows the smoke recipe" % name)
+                for token in self.TRUNCATION_TOKENS:
+                    self.assertIn(
+                        token,
+                        text,
+                        "%s does not warn that --dump-dom truncates (%r missing)" % (name, token),
+                    )
+
+    def test_both_documents_name_playwright_completion_as_the_gate(self):
+        """``complete:true`` + ``ok:true`` + derived ``total`` -- never ``ok`` alone."""
+        for name in DOC_FILES:
+            with self.subTest(document=name):
+                text = _read(name)
+                for token in ("complete:true", "ok:true", "tools/verify_city.mjs", "ZION_PLAYWRIGHT"):
+                    self.assertIn(
+                        token,
+                        text,
+                        "%s does not state the Playwright completion gate (%r missing)" % (name, token),
+                    )
+                # The gate must be stated as a rule, not merely have the words
+                # present somewhere: the documents say a truncated run is
+                # never a green.
+                self.assertRegex(
+                    text,
+                    r"never a (green|pass)",
+                    "%s never says a truncated --dump-dom run is not a pass" % name,
+                )
 
 
 if __name__ == "__main__":

@@ -7,6 +7,14 @@
 // Serves the built city over loopback, drives it with Playwright, writes one
 // screenshot per state into --out, and prints a single JSON report on stdout.
 //
+// This harness is the completion gate for `?selftest=1`: it polls
+// `ZION_SELFTEST` on a wall clock until `complete` or --budget expires, so it
+// proves `complete:true` + `ok:true` + `total` == derived. A raw
+// `--virtual-time-budget --dump-dom` run truncates mid-run by design
+// (`complete:false`, `stoppedAt` set) and is only a smoke, never a pass/fail
+// gate -- see CLAUDE.md/README.md. Needs Node >= 20 on PATH and Playwright via
+// ZION_PLAYWRIGHT (a playwright index.js path or module specifier).
+//
 // A state is green only when its own assertion passes AND it produced no
 // console error. Absence of output is not a verdict here: each state names the
 // surface it exercised and the value it read back, so a city that rendered
