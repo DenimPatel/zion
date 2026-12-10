@@ -1,0 +1,191 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: suite (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Full unittest suite
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Viewer self-test figures still match the tree
+        run: python3 zion.py selftest --check
+
+  builds:
+    name: builds, leak probe, headless self-test, verify_city
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PLAYWRIGHT_VERSION: "1.65.2"
+      PYTHON_VERSION: "3.12"
+      NODE_VERSION: "20"
+      ZION_PASSPHRASE: "ci-probe-passphrase-not-a-secret"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pinned Playwright
+        run: |
+          npm install --prefix "$RUNNER_TEMP/playwright-ci" --no-save "playwright@${PLAYWRIGHT_VERSION}"
+          echo "ZION_PLAYWRIGHT=$RUNNER_TEMP/playwright-ci/node_modules/playwright/index.js" >> "$GITHUB_ENV"
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Playwright chromium
+        run: npx --prefix "$RUNNER_TEMP/playwright-ci" playwright install chromium --with-deps
+      - name: Build plain city of this repo
+        run: python3 zion.py build . -o "$RUNNER_TEMP/city-plain"
+      - name: Build encrypted city of this repo
+        run: python3 zion.py build . -o "$RUNNER_TEMP/city-enc" --encrypt
+      - name: Geometry byte-identical plain vs encrypted
+        run: |
+          diff -rq "$RUNNER_TEMP/city-plain/d" "$RUNNER_TEMP/city-enc/d"
+          cmp "$RUNNER_TEMP/city-plain/index.json" "$RUNNER_TEMP/city-enc/index.json"
+          cmp "$RUNNER_TEMP/city-plain/imports.json" "$RUNNER_TEMP/city-enc/imports.json"
+          cmp "$RUNNER_TEMP/city-plain/bridges.json" "$RUNNER_TEMP/city-enc/bridges.json"
+          python3 - "$RUNNER_TEMP/city-plain" "$RUNNER_TEMP/city-enc" <<'PYEOF'
+          import json, os, sys
+          plain, enc = sys.argv[1], sys.argv[2]
+          ps = json.load(open(os.path.join(plain, "summary.json")))
+          es = json.load(open(os.path.join(enc, "summary.json")))
+          assert ps.get("keying") == "path" and es.get("keying") == "hmac", (ps.get("keying"), es.get("keying"))
+          assert ps.get("totals") == es.get("totals"), (ps.get("totals"), es.get("totals"))
+          print("summary totals match; keying path vs hmac as expected")
+          PYEOF
+      - name: Leak probe (no plaintext path leaves the encrypted build)
+        env:
+          PLAIN_DIR: ${{ runner.temp }}/city-plain
+          ENC_DIR: ${{ runner.temp }}/city-enc
+        run: |
+          python3 - <<'PYEOF'
+          import glob, os, subprocess, sys
+          plain = os.environ["PLAIN_DIR"]
+          enc = os.environ["ENC_DIR"]
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          probe = [p for p in tracked if "/" in p and len(p) >= 20]
+          print("probe paths:", len(probe))
+          assert len(probe) >= 20, "probe set too small -- this check would be vacuous"
+          plain_strings = open(os.path.join(plain, "strings.bin"), "rb").read()
+          present = [p for p in probe if p.encode() in plain_strings]
+          print("control (in plain strings.bin):", len(present))
+          assert len(present) >= 10, "control failed: probe paths absent from PLAIN build, probe proves nothing"
+          targets = ["city.json", "index.json", "imports.json", "bridges.json",
+                     "summary.json", "census.json", "strings.bin"]
+          targets += [os.path.relpath(p, enc) for p in glob.glob(os.path.join(enc, "d", "*.json"))]
+          targets += [os.path.relpath(p, enc) for p in glob.glob(os.path.join(enc, "f", "*.json"))]
+          targets += [os.path.relpath(p, enc) for p in glob.glob(os.path.join(enc, "f", "*.src"))]
+          print("encrypted outputs scanned:", len(targets))
+          hits = []
+          for rel in targets:
+              data = open(os.path.join(enc, rel), "rb").read()
+              for p in probe:
+                  if p.encode() in data:
+                      hits.append((rel, p))
+          for rel, p in hits[:20]:
+              print("LEAK", rel, p)
+          print("leak hits:", len(hits))
+          sys.exit(1 if hits else 0)
+          PYEOF
+      - name: Headless viewer self-test on the plain city
+        run: |
+          cat > "$RUNNER_TEMP/headless-selftest.mjs" <<'MJEOF'
+          import http from 'node:http';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { execFileSync } from 'node:child_process';
+          const CITY = path.resolve(process.argv[2]);
+          const PORT = 8799;
+          const PAGE_BUDGET_MS = Number(process.env.SELFTEST_BUDGET_MS || 240000);
+          const derived = execFileSync('python3', ['zion.py', 'selftest'], { encoding: 'utf-8' });
+          const m = derived.match(/plain city\s+(\d+)/);
+          if (!m) { console.error('could not derive plain-city total:\n' + derived); process.exit(1); }
+          const expected = Number(m[1]);
+          console.log('derived plain-city self-test total: ' + expected);
+          const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+            '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8', '.bin': 'application/octet-stream',
+            '.src': 'text/plain; charset=utf-8' };
+          const server = http.createServer((req, res) => {
+            const url = decodeURIComponent((req.url || '/').split('?')[0]);
+            const file = path.join(CITY, url === '/' ? 'index.html' : url);
+            if (!file.startsWith(CITY)) return void res.writeHead(403).end('forbidden');
+            fs.readFile(file, (err, buf) => {
+              if (err) return void res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
+              res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+              res.end(buf);
+            });
+          });
+          await new Promise((resolve, reject) => { server.on('error', reject); server.listen(PORT, '127.0.0.1', resolve); });
+          const pwPath = process.env.ZION_PLAYWRIGHT || 'playwright';
+          let mod;
+          try { mod = await import(pwPath); } catch { mod = await import('playwright'); }
+          const chromium = (mod.default || mod).chromium;
+          const browser = await chromium.launch({ args: ['--no-sandbox', '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader'] });
+          let exitCode = 1;
+          try {
+            const page = await browser.newPage();
+            await page.goto('http://127.0.0.1:' + PORT + '/?selftest=1', { waitUntil: 'load', timeout: 60000 });
+            await page.waitForFunction(
+              () => (document.getElementById('selftest')?.textContent || '').includes('ZION_SELFTEST'),
+              undefined, { timeout: PAGE_BUDGET_MS });
+            const read = () => page.evaluate(() => {
+              const t = document.getElementById('selftest')?.textContent || '';
+              const i = t.indexOf('ZION_SELFTEST ');
+              if (i === -1) return null;
+              try { return JSON.parse(t.slice(i + 'ZION_SELFTEST '.length)); } catch { return null; }
+            });
+            let data = await read();
+            const deadline = Date.now() + PAGE_BUDGET_MS;
+            while (data && !data.complete && Date.now() < deadline) { await page.waitForTimeout(2000); data = await read(); }
+            console.log(JSON.stringify({ passed: data?.passed, total: data?.total, ok: data?.ok, complete: data?.complete, stoppedAt: data?.stoppedAt ?? null }));
+            const reds = (data?.results || []).filter((r) => !r.ok);
+            for (const r of reds) console.log('RED ' + r.step + ': ' + r.detail);
+            const pass = Boolean(data) && data.complete === true && data.ok === true && data.total === expected;
+            console.log(pass ? 'PASS total==derived (' + expected + ') complete ok' : 'FAIL expected total=' + expected + ' complete=true ok=true');
+            exitCode = pass ? 0 : 1;
+          } finally {
+            await browser.close();
+            server.close();
+          }
+          process.exit(exitCode);
+          MJEOF
+          node "$RUNNER_TEMP/headless-selftest.mjs" "$RUNNER_TEMP/city-plain"
+      - name: verify_city (15 states, 0 reds)
+        run: node tools/verify_city.mjs --city "$RUNNER_TEMP/city-plain" --out "$RUNNER_TEMP/verify-shots" --budget 240000
+      - name: Upload verification artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-city-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-shots
+          if-no-files-found: ignore

@@ -1,0 +1,152 @@
+"""CI workflow tests: the gate set #124 adds must stay shaped as written.
+
+The suite's own numbers are checked in ``test_docs.DocumentedNumbersTests`` by
+counting ``test_`` methods, so a test added here moves two figures in two
+documents at once -- update them in the same commit or the suite goes red for
+the right reason.
+
+What this module pins, and why each pin exists:
+
+- one new workflow file triggers on ``pull_request`` -- ``pages-vllm.yml``
+  deploys on push/weekly and has no ``pull_request`` trigger, which is how the
+  production self-test red shipped silently;
+- every ``uses:`` in the NEW workflow is a full 40-hex commit SHA, never a
+  major tag.  ``pages-vllm.yml`` is deliberately excluded: pinning its actions
+  is owner checklist #10 (rule 6 -- the deploy pipeline is off-limits), and
+  including it would make this test red until the owner acts;
+- both Python floors run the suite (3.9 is the only 3.9 evidence -- there is no
+  local 3.9 interpreter), and the gate steps the issue names are present:
+  ``selftest --check``, plain + ``--encrypt`` builds, the leak probe, the
+  Playwright headless self-test, and ``tools/verify_city.mjs``;
+- browser caching is keyed on the pinned Playwright version, and the headless
+  leg derives its expected total at runtime (``zion.py selftest``) rather than
+  hardcoding 153;
+- ``permissions`` is ``contents: read`` only, ``concurrency`` cancels
+  in-progress per workflow+ref, and no step installs a runtime dependency --
+  the analyzer is stdlib-only, so a ``pip install`` would be a lie the green
+  check then believed.
+
+The YAML is read with a small indentation-aware scan, not a parser: PyYAML is
+not a dependency of this repository and the suite must run stdlib-only.  The
+scan is deliberately narrow -- it looks for the shapes above at the indent
+levels this workflow uses, and a workflow restructured past recognition fails
+here rather than passing silently, which is the point.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import unittest
+
+from support import ROOT
+
+WORKFLOWS = os.path.join(ROOT, ".github", "workflows")
+TEST_WORKFLOW = os.path.join(WORKFLOWS, "test.yml")
+DEPLOY_WORKFLOW = os.path.join(WORKFLOWS, "pages-vllm.yml")
+
+SHA_PIN = re.compile(r"@[0-9a-f]{40}$")
+USES = re.compile(r"(?:^|\n)\s*uses:\s*([^\s#]+)")
+MAJOR_TAG = re.compile(r"@v\d")
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _new_workflows():
+    """Workflow files other than the deploy pipeline (excluded per #124)."""
+    found = []
+    for name in sorted(os.listdir(WORKFLOWS)):
+        if name.endswith((".yml", ".yaml")) and os.path.join(WORKFLOWS, name) != DEPLOY_WORKFLOW:
+            found.append(os.path.join(WORKFLOWS, name))
+    return found
+
+
+class TestWorkflowTests(unittest.TestCase):
+    def test_a_test_workflow_exists(self):
+        self.assertTrue(
+            os.path.exists(TEST_WORKFLOW),
+            "no .github/workflows/test.yml -- the full gate set (#124) lives there",
+        )
+
+    def test_the_new_workflow_triggers_on_pull_request(self):
+        text = _read(TEST_WORKFLOW)
+        head = text.split("\njobs:")[0]
+        self.assertRegex(head, r"(?m)^on:\s*$")
+        self.assertIn("pull_request", head)
+        self.assertIn("push", head)
+
+    def test_every_use_in_the_new_workflow_is_sha_pinned(self):
+        for path in _new_workflows():
+            with self.subTest(workflow=os.path.basename(path)):
+                text = _read(path)
+                uses = USES.findall(text)
+                self.assertTrue(uses, "%s has no `uses:` steps to pin" % os.path.basename(path))
+                for ref in uses:
+                    self.assertRegex(ref, SHA_PIN, "%s is not pinned to a full commit SHA" % ref)
+                    self.assertIsNone(MAJOR_TAG.search(ref), "%s is a mutable major tag" % ref)
+
+    def test_no_uses_in_the_new_workflow_matches_a_major_tag(self):
+        for path in _new_workflows():
+            with self.subTest(workflow=os.path.basename(path)):
+                for line in _read(path).splitlines():
+                    if "uses:" in line:
+                        self.assertIsNone(
+                            re.search(r"@v[0-9]+$", line.strip()),
+                            "unpinned major tag in %s: %s" % (os.path.basename(path), line.strip()),
+                        )
+
+    def test_both_python_floors_run_the_suite(self):
+        text = _read(TEST_WORKFLOW)
+        self.assertIn("3.9", text)
+        self.assertIn("3.12", text)
+        self.assertIn("python3 -m unittest discover -s tests -p 'test_*.py'", text)
+
+    def test_the_gate_steps_are_present(self):
+        text = _read(TEST_WORKFLOW)
+        for step in (
+            "python3 zion.py selftest --check",
+            "python3 zion.py build .",
+            "--encrypt",
+            "tools/verify_city.mjs",
+            "selftest=1",
+        ):
+            with self.subTest(step=step):
+                self.assertIn(step, text)
+
+    def test_the_headless_expected_total_is_derived_not_hardcoded(self):
+        text = _read(TEST_WORKFLOW)
+        self.assertIn("zion.py selftest", text)
+        self.assertNotIn("== 153", text)
+        self.assertNotIn("expected.*153", text.lower())
+
+    def test_playwright_browsers_are_cached_on_the_pinned_version(self):
+        text = _read(TEST_WORKFLOW)
+        self.assertIn("actions/cache@", text)
+        self.assertIn('"1.65.2"', text)
+        self.assertIn("playwright@${PLAYWRIGHT_VERSION}", text)
+        self.assertIn("ms-playwright", text)
+        self.assertIn("PLAYWRIGHT_VERSION", text)
+
+    def test_permissions_and_concurrency_are_the_safe_shape(self):
+        text = _read(TEST_WORKFLOW)
+        self.assertRegex(text, r"permissions:\s*\n\s+contents:\s*read")
+        self.assertIn("cancel-in-progress: true", text)
+        self.assertIn("github.workflow", text)
+        self.assertIn("github.ref", text)
+
+    def test_no_runtime_dependency_is_installed(self):
+        text = _read(TEST_WORKFLOW)
+        self.assertNotIn("pip install", text)
+        self.assertNotIn("pip3 install", text)
+
+    def test_the_test_job_never_checks_out_or_builds_vllm(self):
+        text = _read(TEST_WORKFLOW)
+        self.assertNotIn("vllm-project", text)
+        self.assertNotIn("build vllm", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
