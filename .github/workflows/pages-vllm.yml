@@ -21,10 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out Zion
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check out vLLM (full history for authorship/churn/coupling)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: vllm-project/vllm
           path: vllm
