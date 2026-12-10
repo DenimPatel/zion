@@ -107,8 +107,11 @@ class EntrypointShapeTests(unittest.TestCase):
         README's floor from.
         """
         tree = ast.parse(self.source)
+        # ast.Match arrived in 3.10; on 3.9 the empty tuple matches nothing,
+        # which is correct: 3.9's parser cannot produce Match nodes anyway.
+        match_node = getattr(ast, "Match", ())
         for node in ast.walk(tree):
-            self.assertNotIsInstance(node, ast.Match, "match statements need Python 3.10")
+            self.assertNotIsInstance(node, match_node, "match statements need Python 3.10")
             if isinstance(node, ast.BinOp):
                 self.assertNotIsInstance(
                     node.op, ast.BitOr, "X | Y in an expression needs Python 3.10 (line %d)" % node.lineno
