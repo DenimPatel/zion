@@ -37,7 +37,7 @@ jobs:
       - name: Build city
         run: python3 zion.py build vllm -o _site
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
