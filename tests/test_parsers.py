@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -115,13 +116,17 @@ class PythonParserTests(unittest.TestCase):
 
     # -- Z-254 ------------------------------------------------------------
     def test_a_match_statement_is_reported_not_silently_flattened(self):
-        """A 3.10 `match` is a SyntaxError on 3.9.
+        """A 3.10 `match` is a SyntaxError on 3.9, native on 3.10+.
 
-        Either branch is honest: floors whose complexity reflects the case
-        count, or `confidence == "low"` with a note naming `match`.  What is
-        not honest -- and not acceptable here -- is the generic fallback's
-        answer: `high` confidence, no floors, and no imports, which makes the
-        module an import-graph leaf, an orphan and a pass-through at once.
+        On pre-3.10 interpreters the rewrite branch must be honest: floors
+        whose complexity reflects the case count, or `confidence == "low"`
+        with a note naming `match`.  What is not honest there -- and not
+        acceptable -- is the generic fallback's answer: `high` confidence,
+        no floors, and no imports, which makes the module an import-graph
+        leaf, an orphan and a pass-through at once.
+
+        On 3.10+ the statement parses natively, so the floors, complexity
+        and imports survive at `high` confidence with no re-reading note.
         """
         source = (
             "import os\n"
@@ -139,13 +144,16 @@ class PythonParserTests(unittest.TestCase):
         result = parse_text("dispatch.py", source)
         names = [f.name for f in result.floors]
         self.assertIn("dispatch", names, "a match must not delete the floor plan")
-        self.assertNotEqual(result.confidence, "high")
-        self.assertIn("match", result.parse_error)
-        if result.floors:
-            by_name = {f.name: f for f in result.floors}
-            # Three arms plus the statement itself: at least one decision point
-            # per arm, whether they came from ast.match_case or the rewrite.
-            self.assertGreaterEqual(by_name["dispatch"].complexity, 3)
+        if sys.version_info >= (3, 10):
+            self.assertEqual(result.confidence, "high")
+            self.assertEqual(result.parse_error, "")
+        else:
+            self.assertNotEqual(result.confidence, "high")
+            self.assertIn("match", result.parse_error)
+        by_name = {f.name: f for f in result.floors}
+        # Three arms plus the statement itself: at least one decision point
+        # per arm, whether they came from ast.match_case or the rewrite.
+        self.assertGreaterEqual(by_name["dispatch"].complexity, 3)
         # The re-read keeps the plan real: the import survived.
         self.assertIn("os", result.imports)
 

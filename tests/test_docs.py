@@ -303,6 +303,11 @@ def _is_stdlib(name):
     """True when the name resolves inside the interpreter's own library."""
     if name == "__future__" or name in sys.builtin_module_names:
         return True
+    # `sys.stdlib_module_names` (3.10+) is authoritative for frozen/builtin
+    # top-level modules, which report origin "frozen"/"built-in" and carry no
+    # path under the stdlib root; the path test below covers the rest.
+    if name in getattr(sys, "stdlib_module_names", ()):
+        return True
     try:
         spec = importlib.util.find_spec(name)
     except (ImportError, ValueError):

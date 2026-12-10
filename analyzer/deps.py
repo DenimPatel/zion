@@ -80,9 +80,19 @@ _LATER_STDLIB = {
 }
 _stdlib = getattr(sys, "stdlib_module_names", None)
 # Every builtin C module is standard library on any interpreter, so a 3.9/3.10
-# build gets the private names (`_abc`, `_io`, `_sre`, ...) for free.
+# build gets the private names (`_abc`, `_io`, `_sre`, ...) for free.  The live
+# set, when present, is unioned with both fallbacks rather than replacing
+# them: a 3.12 interpreter no longer lists `asynchat`/`asyncore`/`smtpd`, but a
+# target repo pinned to an older interpreter still imports them as standard
+# library, not trade.
 PY_STDLIB = (
-    set(_stdlib) if _stdlib is not None
+    (
+        set(_stdlib)
+        | _FALLBACK_STDLIB
+        | _LATER_STDLIB
+        | set(sys.builtin_module_names)
+    )
+    if _stdlib is not None
     else _FALLBACK_STDLIB | _LATER_STDLIB | set(sys.builtin_module_names)
 ) | {"__future__"}
 # Namespace packages whose distribution name is the first three segments.
