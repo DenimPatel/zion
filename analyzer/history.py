@@ -629,8 +629,11 @@ def analyze_revision(root: str, rev: str, include_noise: bool = False, max_build
         if max_buildings is not None:
             entries = entries[:max_buildings]
         git = read_git_index(root, {e.rel for e in entries}, rev=sha)
-        with stage_clock().measure("metrics"):
-            analysis = analyze(scratch, entries, git, include_noise=include_noise)
+        # `metrics.analyze` times itself under "metrics" (see metrics.py): this
+        # pass is billed exactly once, by the same wrap the main path uses, so
+        # `manifest.stages` accumulates the two passes rather than counting
+        # this one twice.
+        analysis = analyze(scratch, entries, git, include_noise=include_noise)
         with stage_clock().measure("layout"):
             build_layout(analysis)
         # Paths and summaries are relative, but the root identity must be the

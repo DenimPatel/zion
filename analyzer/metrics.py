@@ -681,6 +681,29 @@ def analyze(
     signal is off, with the reason in ``flags.notes``, and the rest (size, floors,
     imports, complexity, ownership of nothing) is measured as usual.
     """
+    # Timed here, at the pass every caller runs, so each analyze() is billed
+    # exactly once on every path -- the CLI's `prepare_analysis` (build/serve/
+    # stats/report) and `--compare`'s `history.analyze_revision` alike. The
+    # import is function-local for the same reason the finalizers below are:
+    # `history` imports this module at function level, and a module-level
+    # `from .history import stage_clock` would close the cycle
+    # metrics -> gitmeta -> history -> metrics (see walk.py/gitmeta.py/layout.py,
+    # which can import it at module level because nothing here imports them back).
+    # `measure` bills in its `finally`, so a pass that raises still records the
+    # seconds it spent -- it does not hide that it ran, and the exception
+    # propagates unchanged.
+    from .history import stage_clock
+
+    with stage_clock().measure("metrics"):
+        return _analyze(root, entries, git, include_noise)
+
+
+def _analyze(
+    root: str,
+    entries: list[FileEntry],
+    git: GitIndex | None = None,
+    include_noise: bool = False,
+) -> RepoAnalysis:
     analysis = RepoAnalysis(root=root, git=git)
     # Weathering is measured back from the repo's own newest commit, like age
     # and heat: the same clone must build the same city on any day.
