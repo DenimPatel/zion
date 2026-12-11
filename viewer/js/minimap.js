@@ -237,6 +237,25 @@ export class MiniMap {
     this._resizeObserver = 'ResizeObserver' in window ? new ResizeObserver(measure) : null;
     if (this._resizeObserver) this._resizeObserver.observe(this.canvas);
     window.addEventListener('resize', measure);
+    // A pure ratio change (zoom, display move) changes no CSS box, so the
+    // ResizeObserver above never fires and `_measure` -- which does re-read
+    // `window.devicePixelRatio` -- is never called again: the backing store
+    // would stay at the old ratio. Watch the resolution itself, the same
+    // exact-query form `main.js` uses, re-armed for the new ratio (an exact
+    // query matches at one ratio only). Page-lifetime like the observers
+    // above; `_measure` is a no-op while folded, so re-measuring a hidden
+    // map costs a rect read and nothing else.
+    if (typeof window.matchMedia === 'function') {
+      this._ratioQuery = null;
+      const onResolution = () => {
+        if (this._ratioQuery) this._ratioQuery.removeEventListener('change', onResolution);
+        this._ratioQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        this._ratioQuery.addEventListener('change', onResolution);
+        this._measure();
+      };
+      this._ratioQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      this._ratioQuery.addEventListener('change', onResolution);
+    }
   }
 
   /** World window currently mapped onto the canvas: [x, z, w, h]. */

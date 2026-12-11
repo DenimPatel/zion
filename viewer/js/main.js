@@ -111,7 +111,12 @@ const renderer = new THREE.WebGLRenderer({
   // performance, so it is only enabled for capture runs.
   preserveDrawingBuffer: params.has('capture'),
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+// The same clamp `resize()` uses -- the minimap's `Math.min(dpr || 1, 2)`,
+// with its `|| 1` guard against a zero/absent ratio -- so the renderer and
+// the minimap never disagree about how many backing-store pixels a CSS
+// pixel is. (The minimap re-reads on every `_measure()`; this is the
+// renderer's startup twin, and `resize()` keeps it honest afterwards.)
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.shadowMap.enabled = state.shadows;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -148,12 +153,49 @@ let lodRebuiltAt = 0;
 function resize() {
   const width = window.innerWidth;
   const height = window.innerHeight;
+  // Re-read the ratio on every resize: a browser zoom, an OS scale change or
+  // a move to a second display changes `window.devicePixelRatio` without
+  // necessarily changing the CSS size, and the ratio set once at startup
+  // would leave the drawing buffer stale (blurry) for the rest of the
+  // session. The clamp is the minimap's (`Math.min(dpr || 1, 2)`), including
+  // its `|| 1` guard for a zero/absent ratio. `setPixelRatio` only resizes
+  // the buffer via `setSize(_width, _height, false)` with three.js's stored
+  // size, which is still the previous CSS size here, so the explicit
+  // `setSize(width, height, false)` below is what lands the new size -- and
+  // when the ratio has not changed `setPixelRatio` is not called at all.
+  const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
   renderer.setSize(width, height, false);
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
   if (context.interior) context.interior.resize(width / height);
 }
 window.addEventListener('resize', resize);
+// A pure ratio change (zoom, display move) fires no `resize` when the CSS
+// viewport is unchanged, so watch the resolution itself. The query is an
+// exact `(resolution: <current>dppx)` -- the acceptance's form -- and the
+// handler re-arms it for the new ratio before resizing, because an exact
+// query only matches at that one ratio: without re-arming, a second step
+// (1 -> 2 -> 1.25 by zooming) would go unwatched. The listeners are
+// page-lifetime: registered once (and re-armed, never duplicated), never
+// removed, which is the same lifetime as the `resize` listener above.
+// `addEventListener` (not the deprecated `addListener`) is the
+// MediaQueryList API. The handler is named so the re-arm replaces the old
+// query's listener rather than stacking a second one beside it.
+let ratioQuery = null;
+function watchResolution() {
+  if (typeof window.matchMedia !== 'function') return;
+  const next = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+  if (next === ratioQuery) return;
+  if (ratioQuery) ratioQuery.removeEventListener('change', onResolution);
+  ratioQuery = next;
+  ratioQuery.addEventListener('change', onResolution);
+}
+function onResolution() {
+  watchResolution();
+  resize();
+}
+watchResolution();
 resize();
 
 // ---------------------------------------------------------------------------
