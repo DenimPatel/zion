@@ -20,6 +20,12 @@ export class CollisionGrid {
   constructor(placed) {
     this.cells = new Map();
     this.count = 0;
+    // Records skipped because a coordinate was not finite. A skipped
+    // building is NOT solid — walk mode walks through it. That was always
+    // the behaviour for a NaN/missing position (the cell loop simply never
+    // ran), only silent; the counter makes it observable instead of
+    // inventing geometry at an origin the data never claimed.
+    this.skippedNonFinite = 0;
     // Scratch for the per-frame queries; the grid is the only reader.
     this._nearBoxes = [];
     this._nearSeen = new Set();
@@ -30,6 +36,10 @@ export class CollisionGrid {
       const minZ = building.y;
       const maxX = building.x + (building.width || 4);
       const maxZ = building.y + (building.depth || 4);
+      if (!Number.isFinite(minX) || !Number.isFinite(minZ) || !Number.isFinite(maxX) || !Number.isFinite(maxZ)) {
+        this.skippedNonFinite++;
+        continue;
+      }
       const box = {
         rel: building.rel,
         id: building.id,
@@ -60,6 +70,11 @@ export class CollisionGrid {
 
   /** Register an extra box that is not a file, such as the City Hall landmark. */
   addBox(box) {
+    if (!Number.isFinite(box.x0) || !Number.isFinite(box.z0) || !Number.isFinite(box.x1) || !Number.isFinite(box.z1)) {
+      // Same rule as the constructor (#14): not solid, but observable.
+      this.skippedNonFinite++;
+      return;
+    }
     this.count++;
     const cx0 = Math.floor(box.x0 / CELL);
     const cx1 = Math.floor(box.x1 / CELL);
