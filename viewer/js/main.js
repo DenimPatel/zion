@@ -5606,18 +5606,81 @@ async function runSelfTest() {
   check('drag-does-not-inspect', context.inspector.panel.hidden);
 
   // A click on a building's projected position must open the inspector.
-  const target = context.resident.find((b) => {
+  // The premise this check used to carry -- "the first resident building past
+  // the plaza is unobstructed from 40 m south of its centre" -- is false at
+  // vLLM scale (#123): the first resident row is a 3 m park, and the building
+  // in front of it wins the ray, so the check reported the viewer's correct
+  // occlusion as a broken click. The replacement keeps the assertion at
+  // equal strength and fixes only the target selection: try candidates
+  // tallest-first, keep the first one the pick actually returns, and fail
+  // loudly (with the tried count) if none of the top candidates is pickable.
+  // A genuinely broken raycast still fails every candidate; a merely
+  // occluded first row no longer masquerades as one.
+  //
+  // Settle + identity (#123 retry): the candidate list is read from
+  // `context.resident`, but the ray returns a building from `city.records`.
+  // Those are the same objects only until something re-reads the chunks --
+  // `refreshLabelsAfterUnlock` re-runs `buildingsFor`, which spreads fresh
+  // objects into `streamer.resident` without rebuilding the city, so on an
+  // encrypted city opened with `&rawkey=` every probe is a twin of its
+  // candidate: right building (`id`/`path` agree), wrong object. A frame
+  // yield cannot heal that (nothing rebuilds while the self-test runs -- the
+  // render loop starts after it), and `probe !== candidate` then fails all
+  // twelve tries however pickable they are. So each try settles through a
+  // bounded frame wait AND a bounded resident refresh, which rebuilds the
+  // city from the resident set when the camera has travelled, and the
+  // comparisons below are by building `id` -- the identity the viewer itself
+  // uses (`buildingById`, `sameTarget`'s building arm) -- so a twin still
+  // counts as the same building and a different building still fails.
+  const pickAfterFrames = (n) =>
+    new Promise((resolve) => {
+      let left = n;
+      const step = () => (--left > 0 ? requestAnimationFrame(step) : resolve(false));
+      requestAnimationFrame(step);
+    });
+  const sameBuilding = (a, b) => Boolean(a && b && a.id !== undefined && a.id === b.id);
+  // Two orderings, interleaved: tallest-first (the #123 premise fix -- a tall
+  // building is likelier to clear its neighbours) and resident order (the
+  // pre-#123 order, whose first far-from-hall building is the one the old
+  // single-target check clicked). Neither ordering alone survives every
+  // scale: at perf-50k scale every one of the 12 tallest resident buildings
+  // is occluded at its centre by the taller neighbour immediately south of
+  // it, so tallest-first exhausts without a pick, while the resident-order
+  // building the old check used picks cleanly there; on the live vLLM city
+  // the resident-order building is the occluded one and a tall candidate
+  // picks. Interleaving both pools keeps the candidate-identity assertion at
+  // full strength -- the ray must still return the candidate itself -- and
+  // the tried count in the failure detail says how deep the loop went.
+  const farFromPlaza = context.resident.filter((b) => {
     if (!context.hall) return true;
     const c = context.hall.userData.centre;
     const bx = (b.x || 0) + (b.width || 4) / 2;
     const bz = (b.y || 0) + (b.depth || 4) / 2;
     return Math.hypot(bx - c.x, bz - c.z) > 70;
   });
-  if (target) {
+  const tallestFirst = [...farFromPlaza]
+    .sort((a, b2) => (b2.height || 0) - (a.height || 0))
+    .slice(0, 12);
+  const residentOrder = farFromPlaza.slice(0, 12);
+  const pickCandidates = [];
+  const seenPickIds = new Set();
+  for (let i = 0; i < Math.max(tallestFirst.length, residentOrder.length); i++) {
+    for (const b of [tallestFirst[i], residentOrder[i]]) {
+      if (!b || seenPickIds.has(b.id)) continue;
+      seenPickIds.add(b.id);
+      pickCandidates.push(b);
+    }
+  }
+  let pickTried = 0;
+  let picked = null;
+  let pickSettleOk = true;
+  let pickSettleStep = '';
+  for (const candidate of pickCandidates) {
+    pickTried += 1;
     const world = new THREE.Vector3(
-      (target.x || 0) + (target.width || 4) / 2,
-      (target.height || 4) * 0.5,
-      (target.y || 0) + (target.depth || 4) / 2
+      (candidate.x || 0) + (candidate.width || 4) / 2,
+      (candidate.height || 4) * 0.5,
+      (candidate.y || 0) + (candidate.depth || 4) / 2
     );
     // Look straight at it so the projection lands on screen.
     context.fly.position.set(world.x, world.y + 6, world.z + 40);
@@ -5628,6 +5691,7 @@ async function runSelfTest() {
     const projected = world.clone().project(camera);
     const sx = ((projected.x + 1) / 2) * window.innerWidth;
     const sy = ((-projected.y + 1) / 2) * window.innerHeight;
+    if (!(sx >= 0 && sx <= window.innerWidth && sy >= 0 && sy <= window.innerHeight)) continue;
 
     context.inspector.hide();
     // Follow real usage: the cursor is over the building (hover fires), then the
@@ -5635,33 +5699,59 @@ async function runSelfTest() {
     // meaningful claim rather than an accident.
     dispatch('pointermove', sx, sy);
     refreshHover(true);
-    const hoveredBefore = hover.target && hover.target.kind === 'building'
+    // Bounded settle between candidates: yield frames so the hover pass the
+    // render loop would run has run, and refresh the resident city so the
+    // meshes under the ray are the resident buildings being tried. A timeout
+    // here is disclosed in the loop's failure detail, never swallowed -- if
+    // no candidate picks, the verdict names the settle that never landed
+    // alongside the tried count.
+    const settle = await settled('pick-settle', Promise.all([
+      pickAfterFrames(2),
+      refreshResident(true),
+    ]));
+    refreshHover(true);
+    const probe = hover.target && hover.target.kind === 'building'
       ? hover.target.building
       : null;
+    if (!sameBuilding(probe, candidate)) continue;
     dispatch('pointerdown', sx, sy);
     dispatch('pointerup', sx, sy);
-    const selected =
+    const chosen =
       context.inspector.selected && context.inspector.selected.building
         ? context.inspector.selected.building
         : null;
+    picked = { candidate, chosen, hoveredBefore: probe, settleOk: settle.ok, settleStep: settle.step };
+    pickSettleOk = settle.ok;
+    pickSettleStep = settle.step;
+    break;
+  }
+  if (picked) {
+    const { chosen: selected, hoveredBefore } = picked;
     check(
       'click-inspects-building',
       !context.inspector.panel.hidden && Boolean(selected),
-      selected ? `selected ${state.source.label(selected)}` : 'nothing selected'
+      selected ? `selected ${state.source.label(selected)} (candidate ${pickTried} of ${pickCandidates.length} tallest/resident interleaved)` : 'nothing selected'
     );
     // Hover and click must agree: whatever was lit up is what responded.
+    // Compared by building id for the twin reason above: `selected` comes
+    // from the click handler off `hover.target`, so on a healed city the
+    // objects are identical anyway, and on an unhealed one the ids are what
+    // decides whether the same building was lit and acted on.
     check(
       'hover-matches-click',
-      Boolean(selected) && hoveredBefore === selected,
+      Boolean(selected) && sameBuilding(hoveredBefore, selected),
       selected
         ? `hovered ${state.source.label(hoveredBefore || selected)} -> clicked ${
-            hoveredBefore === selected ? 'same building' : 'a different building'
+            sameBuilding(hoveredBefore, selected) ? 'same building' : 'a different building'
           }`
         : 'nothing selected'
     );
     context.inspector.hide();
   } else {
-    check('click-inspects-building', false, 'no resident buildings');
+    check('click-inspects-building', false,
+      `no pickable building among the ${pickCandidates.length} tallest/resident candidates (tried ${pickTried}; last settle ${pickSettleOk ? 'landed' : `did not land: ${pickSettleStep}`})`);
+    check('hover-matches-click', false,
+      `nothing pickable among the ${pickCandidates.length} interleaved candidates`);
   }
 
   // 0b-bis. Every hover target kind must survive the outline pass. A region
@@ -5706,7 +5796,63 @@ async function runSelfTest() {
     const bz = (b.y || 0) + (b.depth || 4) / 2;
     return Math.hypot(bx - hallCentre.x, bz - hallCentre.z) > 70;
   };
-  const hoverTargetBuilding = context.resident.find((b) => b.height > 2 && farFromHall(b));
+  // Same interleaved pools as the click loop: tallest-first and resident
+  // order, alternating, for the reason given there.
+  const hoverFar = context.resident.filter((b) => b.height > 2 && farFromHall(b));
+  const hoverTallest = [...hoverFar]
+    .sort((a, b2) => (b2.height || 0) - (a.height || 0))
+    .slice(0, 12);
+  const hoverResident = hoverFar.slice(0, 12);
+  const hoverCandidates = [];
+  const seenHoverIds = new Set();
+  for (let i = 0; i < Math.max(hoverTallest.length, hoverResident.length); i++) {
+    for (const b of [hoverTallest[i], hoverResident[i]]) {
+      if (!b || seenHoverIds.has(b.id)) continue;
+      seenHoverIds.add(b.id);
+      hoverCandidates.push(b);
+    }
+  }
+  let hoverPicked = null;
+  let hoverTried = 0;
+  let hoverSettleOk = true;
+  for (const candidate of hoverCandidates) {
+    hoverTried += 1;
+    const world = new THREE.Vector3(
+      (candidate.x || 0) + (candidate.width || 4) / 2,
+      (candidate.height || 4) * 0.5,
+      (candidate.y || 0) + (candidate.depth || 4) / 2
+    );
+    context.fly.position.set(world.x, world.y + 5, world.z + 45);
+    context.fly.yaw = 0;
+    context.fly.pitch = 0;
+    context.fly.apply();
+    camera.updateMatrixWorld(true);
+
+    const projected = world.clone().project(camera);
+    const hx = ((projected.x + 1) / 2) * window.innerWidth;
+    const hy = ((-projected.y + 1) / 2) * window.innerHeight;
+    if (!(hx >= 0 && hx <= window.innerWidth && hy >= 0 && hy <= window.innerHeight)) continue;
+
+    dispatch('pointermove', hx, hy);
+    refreshHover(true);
+    // Same bounded settle as the click loop above: frames plus a resident
+    // refresh, so the hover probe is read from the city the candidates were
+    // drawn from, and a settle that never lands moves on to the next
+    // candidate rather than hanging the run. Then settle once more before
+    // the verdict reads, so the outline/tooltip/cursor checks below observe
+    // the state the probe actually settled into.
+    const hoverSettle = await settled('hover-settle', Promise.all([
+      pickAfterFrames(2),
+      refreshResident(true),
+    ]));
+    refreshHover(true);
+    if (hover.target && hover.target.kind === 'building' && sameBuilding(hover.target.building, candidate)) {
+      hoverPicked = candidate;
+      hoverSettleOk = hoverSettle.ok;
+      break;
+    }
+  }
+  const hoverTargetBuilding = hoverPicked;
   if (hoverTargetBuilding) {
     const world = new THREE.Vector3(
       (hoverTargetBuilding.x || 0) + (hoverTargetBuilding.width || 4) / 2,
@@ -5725,11 +5871,16 @@ async function runSelfTest() {
 
     dispatch('pointermove', hx, hy);
     refreshHover(true);
+    await settled('hover-verdict-settle', Promise.all([
+      pickAfterFrames(2),
+      refreshResident(true),
+    ]));
+    refreshHover(true);
     check(
       'hover-detects-building',
       Boolean(hover.target) && hover.target.kind === 'building',
       hover.target && hover.target.kind === 'building'
-        ? `hovering ${state.source.label(hover.target.building)}`
+        ? `hovering ${state.source.label(hover.target.building)} (candidate ${hoverTried} of ${hoverCandidates.length} tallest/resident interleaved)`
         : `kind=${hover.target ? hover.target.kind : 'none'}`
     );
     check(
@@ -5759,7 +5910,8 @@ async function runSelfTest() {
       hover.target ? 'still hovering' : 'cleared'
     );
   } else {
-    check('hover-detects-building', false, 'no buildings to hover');
+    check('hover-detects-building', false,
+      `no pickable building among the ${hoverCandidates.length} interleaved candidates (tried ${hoverTried})`);
   }
 
   // 0d. District plates are folders, so they are hoverable and clickable too.
@@ -7012,20 +7164,76 @@ async function runSelfTest() {
     // empty InstancedMesh to prove a layer exists. So the invariant is: the row
     // and the key and the manifest agree, and either the cluster is there or
     // nothing in the repository asks for it.
+    //
+    // Tier scope (#123): `zombie-marks` is the NEAR-tier cluster and
+    // `zombie-marks-far` its far counterpart (`city.js` splits candidates by
+    // tier). At vLLM scale all 134 zombies sit outside the near tier at the
+    // opening camera, so the near cluster correctly does not exist while the
+    // far one carries every mark -- asking only for the near name reported
+    // drawn geometry as missing. The check now requires each tier's cluster
+    // exactly when that tier holds a qualifier, in both directions, which is
+    // the same rule `new-props-drawn` applies to every near cluster.
+    const tierQualifiers = (qualifies) => {
+      let nearN = 0;
+      let farN = 0;
+      for (const [uuid, members] of context.city.records) {
+        const mesh = context.city.meshes.get(uuid);
+        if (!mesh) continue;
+        const n = members.filter(qualifies).length;
+        if (/-far$/.test(mesh.name)) farN += n;
+        else if (!/-mid$/.test(mesh.name)) nearN += n;
+      }
+      return { nearN, farN };
+    };
     for (const id of ['zombie', 'reverts', 'cohesion']) {
       const row = document.querySelector(`#guide-list .key-row[data-key="legend:${id}"]`);
       const spec = LEGEND_KEYS[id];
-      const cluster = spec && spec.kind === 'mesh' ? context.city.group.getObjectByName(spec.target) : null;
       const flagOn = Boolean(manifest.legend.find((entry) => entry.id === id && entry.enabled));
-      const qualifying = spec && spec.query ? (countFor(spec.query) || 0) : null;
-      const nobodyAsks = qualifying === 0;
-      check(`legend-${id}`,
-        Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (!flagOn || Boolean(cluster) || nobodyAsks),
-        cluster
-          ? `target "${spec.target}" drawn`
-          : nobodyAsks
-            ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
-            : `target "${spec.target}" MISSING although ${spec.query} → ${qualifying}`);
+      const nobodyAsks = !spec || !spec.query || (countFor(spec.query) || 0) === 0;
+      let legendVerdict;
+      if (id === 'zombie' || id === 'reverts') {
+        const qualifies = id === 'zombie' ? (x) => x.zombie : (x) => (x.revertRatio || 0) > 0.2;
+        const { nearN, farN } = tierQualifiers(qualifies);
+        const nearCluster = context.city.group.getObjectByName(spec.target);
+        const farCluster = context.city.group.getObjectByName(`${spec.target}-far`);
+        const drawnCount = (node) => (!node ? 0 : node.isInstancedMesh ? node.count : 1);
+        const problems = [];
+        if (flagOn && nearN > 0 && (!nearCluster || drawnCount(nearCluster) < 1)) {
+          problems.push(`${spec.target} missing although ${nearN} qualifying on the near tier`);
+        }
+        if (flagOn && nearN === 0 && nearCluster && drawnCount(nearCluster) > 0) {
+          problems.push(`${spec.target} built with nothing to show (0 qualifying on the near tier)`);
+        }
+        if (flagOn && farN > 0 && (!farCluster || drawnCount(farCluster) < 1)) {
+          problems.push(`${spec.target}-far missing although ${farN} qualifying on the far tier`);
+        }
+        if (flagOn && farN === 0 && farCluster && drawnCount(farCluster) > 0) {
+          problems.push(`${spec.target}-far built with nothing to show (0 qualifying on the far tier)`);
+        }
+        if (!flagOn && (nearCluster || farCluster)) {
+          problems.push(`${spec.target} drawn although the legend entry is off for this repository`);
+        }
+        legendVerdict = {
+          ok: Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (nobodyAsks || problems.length === 0),
+          detail: problems.length
+            ? problems.join('; ')
+            : nobodyAsks
+              ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
+              : `near "${spec.target}" ${nearN} qualifying, drawn ${Boolean(nearCluster)}; far "${spec.target}-far" ${farN} qualifying, drawn ${Boolean(farCluster)}`,
+        };
+      } else {
+        const cluster = spec && spec.kind === 'mesh' ? context.city.group.getObjectByName(spec.target) : null;
+        const qualifying = spec && spec.query ? (countFor(spec.query) || 0) : null;
+        legendVerdict = {
+          ok: Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (!flagOn || Boolean(cluster) || nobodyAsks),
+          detail: cluster
+            ? `target "${spec.target}" drawn`
+            : nobodyAsks
+              ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
+              : `target "${spec.target}" MISSING although ${spec.query} → ${qualifying}`,
+        };
+      }
+      check(`legend-${id}`, legendVerdict.ok, legendVerdict.detail);
     }
 
     // A switch has to control the geometry its own name says. The grade row was

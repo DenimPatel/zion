@@ -122,7 +122,7 @@ any verdict from it.
 Those numbers are **derived, not asserted**. `python3 zion.py selftest` reads `viewer/js/main.js::runSelfTest`
 and reports them; `python3 zion.py selftest --check` holds every self-test figure in this file and in
 `README.md` to the derived value and exits 1 on a mismatch. The derivation: **157 distinct `check()` names**
-across 200 call sites; **ten** are `vault-*`, of which eight live inside `if (encrypted)` and are
+across 201 call sites; **ten** are `vault-*`, of which eight live inside `if (encrypted)` and are
 encrypted-only, and the other two run on every city; that leaves 149 literal steps a plain city reaches; four
 more are emitted without a literal call site — `dom-probe` pushed directly, and `legend-zombie`,
 `legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 149 + 4 =

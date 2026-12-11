@@ -1369,7 +1369,7 @@ python3 zion.py selftest --check    # exit 1 if this file or CLAUDE.md disagrees
 ```
 
 `selftest` reads `viewer/js/main.js::runSelfTest` and reports the distinct
-`check()` names, the call sites (**200** of them, across **157** distinct names),
+`check()` names, the call sites (**201** of them, across **157** distinct names),
 how many are `vault-*`, how many of those are encrypted-only, the steps pushed
 without a literal call site, the steps a loop emits once per id, and the plain and
 encrypted totals. `--check` holds four
