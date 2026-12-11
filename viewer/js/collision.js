@@ -8,6 +8,8 @@
  * handful of boxes around the player.
  */
 
+import { isTypingTarget } from './cameras.js';
+
 const CELL = 16;
 const EYE_HEIGHT = 1.7;
 const PLAYER_RADIUS = 0.9;
@@ -194,7 +196,10 @@ export class WalkCamera {
     this._wish = new THREE.Vector3();
     this._resolved = { x: 0, z: 0 };
 
-    window.addEventListener('keydown', (event) => this.keys.add(event.code));
+    window.addEventListener('keydown', (event) => {
+      if (isTypingTarget(event)) return;
+      this.keys.add(event.code);
+    });
     window.addEventListener('keyup', (event) => this.keys.delete(event.code));
   }
 

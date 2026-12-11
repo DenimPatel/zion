@@ -281,6 +281,17 @@ const STATES = [
         why: 'the inspector showed no building, or rendered almost nothing',
       };
     },
+    // `showBuilding` (wireInspectorAccessibility) moves focus to
+    // #inspector-close on open and `inspector.hide()` restores the opener's
+    // focus. State 06 opens the inspector and never closes it, so without
+    // this teardown focus sits on a BUTTON when the next state starts --
+    // and since #20 a keystroke aimed at a button is the button's, not the
+    // camera's, so state 08's P was correctly swallowed. Hiding in cleanup
+    // (which runs after the screenshot) restores the pre-state focus; the
+    // screenshot and the assertion above are untouched.
+    cleanup: async (page) => {
+      await page.evaluate(`(() => { window.zion?.context?.inspector?.hide?.(); })()`);
+    },
   },
   {
     name: '07-interior',
@@ -300,6 +311,15 @@ const STATES = [
       await page.keyboard.press('Escape');
       await wait(page, 1200);
       return { probe: p, expect: (v) => !v.error && v.mode === 'interior', why: 'the interior never opened' };
+    },
+    // `enterInterior` calls `showBuilding`, which focuses #inspector-close;
+    // the Escape above exits the interior (one layer, #13) but leaves that
+    // inspector open with focus still on its close BUTTON, so it leaks into
+    // state 08 exactly as state 06 did. Hiding here (after the screenshot)
+    // restores the opener's focus via the same wrapper gate as 06. The
+    // assertion and picture above are untouched.
+    cleanup: async (page) => {
+      await page.evaluate(`(() => { window.zion?.context?.inspector?.hide?.(); })()`);
     },
   },
   {

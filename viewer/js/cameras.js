@@ -11,6 +11,27 @@
  * mean the picture on screen never jumps: only who is driving it changes.
  */
 
+/**
+ * Is this keydown headed for a form control rather than the city? (#20)
+ *
+ * One predicate, shared by every camera key collector and by main.js's
+ * global handler: INPUT (text, range and the rest), TEXTAREA, SELECT and
+ * BUTTON -- plus a contentEditable surface should one ever appear (the HUD
+ * has none today; the clause costs a tag check and keeps a future editable
+ * surface from leaking keystrokes into the camera the day it ships).
+ * Escape is deliberately NOT decided here: each caller's Escape policy
+ * differs (main.js exempts it so the #13 ladder still closes a panel from
+ * inside a control; the held-key collectors simply never act on it).
+ * Defined here and imported by main.js so the gate cannot drift between
+ * the discrete handler and the per-frame collectors.
+ */
+export function isTypingTarget(event) {
+  const target = event && event.target;
+  if (!target) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || target.isContentEditable === true;
+}
+
 export class FlyCamera {
   constructor(THREE, camera, bounds) {
     this.THREE = THREE;
@@ -50,6 +71,7 @@ export class FlyCamera {
 
     this._onKeyDown = (event) => {
       if (event.repeat) return;
+      if (isTypingTarget(event)) return;
       this.keys.add(event.code);
     };
     this._onKeyUp = (event) => this.keys.delete(event.code);
@@ -422,6 +444,7 @@ export class TopCamera {
     this._active = false;
     this._onKeyDown = (event) => {
       if (event.repeat) return;
+      if (isTypingTarget(event)) return;
       this.keys.add(event.code);
     };
     this._onKeyUp = (event) => this.keys.delete(event.code);

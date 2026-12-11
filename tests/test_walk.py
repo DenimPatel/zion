@@ -462,8 +462,14 @@ class CollisionGridGuardTests(unittest.TestCase):
             # The viewer ships bare .js modules (no package.json to mark
             # them ESM), so copy the real source next to the probe as .mjs;
             # same bytes, only the extension node needs to load it.
+            # collision.js imports isTypingTarget from ./cameras.js (#20),
+            # so copy that module alongside too -- cameras.js has no imports
+            # of its own, so the pair is the complete closure. The probe
+            # still loads the real collision source unmodified.
             module_copy = os.path.join(work, "collision.mjs")
             shutil.copyfile(os.path.join(ROOT, "viewer", "js", "collision.js"), module_copy)
+            shutil.copyfile(os.path.join(ROOT, "viewer", "js", "cameras.js"),
+                            os.path.join(work, "cameras.js"))
             proc = subprocess.run(
                 [node, probe, module_copy],
                 capture_output=True, text=True, timeout=30,

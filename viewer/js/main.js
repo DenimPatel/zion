@@ -35,7 +35,7 @@ import {
 } from './city.js';
 import { SkyRig } from './sky.js';
 import { hash32, stableHue } from './facade.js';
-import { FlyCamera, OrbitCamera, TopCamera, CameraFlight } from './cameras.js';
+import { FlyCamera, OrbitCamera, TopCamera, CameraFlight, isTypingTarget } from './cameras.js';
 import { CollisionGrid, WalkCamera } from './collision.js';
 import { Interior, ROOM_LIMITS, cutReport } from './interior.js';
 import { CityHall, Tour } from './tour.js';
@@ -3487,12 +3487,17 @@ function setupFilterAndLens() {
       rememberLens(event.target.value);
     });
   }
-  // A <select> is a text field to a keyboard: typing a letter on one used to
-  // fire the global shortcut of the same name, so the picker's own arrow keys
-  // also moved the camera. Every select in the HUD stops here.
-  for (const select of document.querySelectorAll('#hud select')) {
-    select.addEventListener('keydown', (event) => event.stopPropagation());
-  }
+  // A <select> is a text field to a keyboard: typing a letter on one must
+  // never fire a camera shortcut of the same name. That is now the shared
+  // `typing` gate (`isTypingTarget` in cameras.js, #20) -- it covers SELECT
+  // alongside INPUT/TEXTAREA/BUTTON, gates `/` and every movement key in
+  // the global handler, and gates the held-key collectors. The per-select
+  // `keydown` stopper that used to sit here is gone on purpose: it stopped
+  // Escape too, stranding the #13 ladder whenever focus was in a picker
+  // (Esc from a SELECT closed nothing). The gate exempts Escape instead,
+  // so one Esc still closes exactly one panel layer (#13), and the
+  // picker's own arrow keys keep their native meaning (they change the
+  // selection; they no longer also fly the camera).
   // The territory pickers: the manifest's own author table, so a locked city
   // offers no names until it is unlocked.
   for (const select of authorSelects()) {
@@ -3594,10 +3599,10 @@ function setupGuideColour() {
     applyLens(event.target.value);
     rememberLens(event.target.value);
   });
-  guide.addEventListener('keydown', (event) => event.stopPropagation());
-  // Arrow keys on the author picker must not reach the global handler either.
-  const author = document.getElementById('guide-lens-author');
-  if (author) author.addEventListener('keydown', (event) => event.stopPropagation());
+  // No keydown stopper on the guide copy either (#20): the shared `typing`
+  // gate covers SELECT, exempts Escape for the ladder (#13), and leaves the
+  // native arrow behaviour alone. (The author picker below is likewise
+  // ungated-for; `syncAuthorSelects` only mirrors its value.)
 }
 
 /** Switch the colour lens, keeping the select, the key and the city in step. */
@@ -5107,7 +5112,19 @@ document.getElementById('detail-passphrase').addEventListener('keydown', (event)
 window.addEventListener('keydown', async (event) => {
   const target = event.target;
   // Go to anything: Ctrl/Cmd+K from anywhere, or / when not typing.
-  const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+  // `typing` is the shared predicate from cameras.js (#20): INPUT, TEXTAREA,
+  // SELECT, BUTTON or a contentEditable surface -- a keystroke aimed at any
+  // HUD control is that control's, never the camera's. The held-key
+  // collectors in cameras.js/collision.js gate on the same predicate; this
+  // site owns `/`, the tour stop, the orbit keys and the mode switch below.
+  // Exceptions that keep working from inside a control, deliberately:
+  //   - Ctrl/Cmd+K (checked first, above the gate): the palette toggle
+  //     answers from anywhere, exactly as before.
+  //   - Escape (exempted below, #13): the ladder closes one panel layer.
+  // The palette's own keys while it is open never reach here: palette.js
+  // `_key` is document-level, stops propagation and closes itself first
+  // (#140) -- and its input is an INPUT, so the gate would hold anyway.
+  const typing = isTypingTarget(event);
   if (context.palette && ((event.ctrlKey || event.metaKey) && event.code === 'KeyK' || (!typing && event.key === '/'))) {
     event.preventDefault();
     if (context.palette.isOpen) context.palette.close();
@@ -7967,6 +7984,28 @@ async function runSelfTest() {
         `open=${trapOpened} tabsInside=${tabsStayed.filter(Boolean).length}/10 escRestores=${escRestored}`);
     } else {
       check('palette-trap', true, 'no palette');
+    }
+
+    // A movement key aimed at a HUD control must not fly the camera (#20):
+    // with #lens-select focused, W changes neither the fly position nor the
+    // lens -- and a held W must not even enter the fly camera's key set,
+    // which is what `update()` integrates every frame. The event is
+    // dispatched on the select itself (bubbling, as a real keydown does),
+    // so `event.target` is the SELECT exactly as the global handler and
+    // the collectors receive it from a keyboard. Synchronous, like
+    // palette-trap above: no await, so no new bound is owed. At base the
+    // select's own stopper masked the discrete handler on this surface, so
+    // the held-key set is what fails there -- the camera still flew.
+    {
+      const lensCtl = document.getElementById('lens-select');
+      const flyBefore = context.fly.position.clone();
+      const lensBefore = lensCtl.value;
+      lensCtl.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', bubbles: true, cancelable: true }));
+      const discreteStill = context.fly.position.distanceTo(flyBefore) < 1e-9 && lensCtl.value === lensBefore;
+      const heldCollected = context.fly.keys.has('KeyW');
+      lensCtl.dispatchEvent(new KeyboardEvent('keyup', { key: 'w', code: 'KeyW', bubbles: true }));
+      check('camera-keys-ignored-in-a-control', discreteStill && !heldCollected,
+        `flyMoved=${context.fly.position.distanceTo(flyBefore).toFixed(3)}m lens ${lensBefore}->${lensCtl.value} heldKeyCollected=${heldCollected}`);
     }
 
     // The CSV export has a row per file and a signal column that agrees with the index.

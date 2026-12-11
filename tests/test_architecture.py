@@ -1725,8 +1725,11 @@ class EscapeClosesPanelsTests(unittest.TestCase):
                          "the metrics exemption must bubble to the ladder, not hide here (#13r)")
         # The global handler exempts Escape from its typing gate, or the
         # bubbled note-field Esc dies there (the flipped capture-log check).
+        # Window widened #20: the shared-predicate comment above the gate
+        # documents the exception table, which pushed the exemption past
+        # the old 1200-char slice; the assertion is unchanged.
         gi = self.main.index("window.addEventListener('keydown'")
-        gate = self.main[gi:gi + 1200]
+        gate = self.main[gi:gi + 2500]
         self.assertIn("event.code !== 'Escape'", gate,
                       "the typing gate must exempt Escape (#13r)")
         # The passphrase capture sites stop propagation, or the exempt
@@ -1842,6 +1845,103 @@ class TouchDragThresholdTests(unittest.TestCase):
             "moved <= (event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD)",
             "moved <= DRAG_THRESHOLD") if "TOUCH_DRAG_THRESHOLD" in handler else handler,
             "pointerup lost its mouse DRAG_THRESHOLD comparison (#22)")
+
+
+class CameraKeysIgnoredInControlTests(unittest.TestCase):
+    """#20 (IMP-071): a movement key aimed at a HUD control must not fly.
+
+    The issue prescribes this pin shape: the `typing` expression includes
+    `'SELECT'` and `'BUTTON'`, and `camera-keys-ignored-in-a-control`
+    appears inside `runSelfTest`. The predicate now lives in
+    `cameras.js::isTypingTarget` (shared by the global handler in main.js
+    and the held-key collectors in cameras.js/collision.js, so the gate
+    cannot drift between them), so the pin reads that expression where it
+    lives and follows the import in main.js -- a main.js-local copy that
+    dropped a tag would fail here exactly as the old inline expression
+    did. Escape stays exempt in the global handler (#13) and the palette
+    keeps its own document-level handler (#140); both are pinned by their
+    own classes above. The behavioural proof is the Playwright real-key
+    probe quoted on #20 (SELECT/BUTTON/range + W/arrows, Esc ladder).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.cameras = read_text(os.path.join(ROOT, "viewer", "js", "cameras.js"))
+        self.collision = read_text(os.path.join(ROOT, "viewer", "js", "collision.js"))
+
+    def _typing_expression(self) -> str:
+        # The predicate body: from its declaration to the closing brace of
+        # the return. `isTypingTarget` holds no braces inside strings, so a
+        # brace-balanced scan from the first `{` is exact here.
+        i = self.cameras.find("function isTypingTarget")
+        if i == -1:
+            return ""
+        j = self.cameras.index("{", i)
+        depth = 0
+        k = j
+        while k < len(self.cameras):
+            c = self.cameras[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        return self.cameras[i:k + 1]
+
+    def test_typing_covers_select_and_button(self):
+        expr = self._typing_expression()
+        for tag in ("INPUT", "TEXTAREA", "SELECT", "BUTTON"):
+            self.assertIn(f"'{tag}'", expr,
+                          f"the typing predicate must include '{tag}' (#20)")
+
+    def test_global_handler_and_collectors_gate_on_the_predicate(self):
+        self.assertIn("isTypingTarget", self.main,
+                      "the global keydown handler must gate on isTypingTarget (#20)")
+        gi = self.main.index("window.addEventListener('keydown'")
+        gate = self.main[gi:gi + 2500]
+        self.assertIn("isTypingTarget(event)", gate,
+                      "the global handler must call isTypingTarget(event) (#20)")
+        self.assertIn("if (typing)", gate,
+                      "the handler must early-return while typing (#20)")
+        self.assertIn("event.code !== 'Escape'", gate,
+                      "the typing gate must still exempt Escape (#13/#20)")
+        # Every held-key collector gates on the same predicate: these sets
+        # are what update() integrates, so gating only the discrete handler
+        # would still fly the camera from a focused control.
+        self.assertIn("isTypingTarget(event)", self.cameras,
+                      "the Fly/Top camera collectors must gate on isTypingTarget (#20)")
+        self.assertIn("isTypingTarget(event)", self.collision,
+                      "the WalkCamera collector must gate on isTypingTarget (#20)")
+
+    def test_camera_keys_step_exists_in_run_self_test(self):
+        i = self.main.find("async function runSelfTest")
+        body = self.main[i:] if i != -1 else ""
+        self.assertIn("camera-keys-ignored-in-a-control", body,
+                      "runSelfTest must pin SELECT+W leaves fly/lens unchanged "
+                      "as 'camera-keys-ignored-in-a-control' (#20)")
+
+    def test_select_stoppers_do_not_strand_escape(self):
+        # The per-select stoppers are subsumed by the gate and stranded
+        # Escape (#13-class): no blanket stopPropagation may remain on a
+        # SELECT keydown in main.js, or Esc from a picker dies there.
+        self.assertNotIn(
+            "querySelectorAll('#hud select')",
+            self.main,
+            "the #hud select stopper must not return: the typing gate "
+            "subsumes it and it stranded Escape (#20, cf. #13)",
+        )
+        # Scoped to SELECT sites, not every blanket stopper in the file:
+        # `#guide-health` keeps its own (it is a DIV panel, not a control,
+        # and its keys are the panel's own). The guide copy of the lens
+        # picker must likewise carry no keydown stopper.
+        self.assertNotIn(
+            "guide.addEventListener('keydown'",
+            self.main,
+            "the guide lens SELECT must not regain a keydown stopper: the "
+            "typing gate covers it and a stopper strands Escape (#20)",
+        )
 
 
 if __name__ == "__main__":
