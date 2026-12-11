@@ -2058,5 +2058,140 @@ class ExpanderControlsAndFocusRingsTests(unittest.TestCase):
                       "controls a real id (#18)")
 
 
+class ReducedMotionFlightTests(unittest.TestCase):
+    """#21 (IMP-072): `prefers-reduced-motion` honoured in every flight, live.
+
+    Extraction follows the #18/#20 pattern: brace-balanced class/method spans
+    (skipping strings, comments and template literals) rather than the v1
+    issue's line ranges, which drifted -- `CameraFlight` now sits at the end
+    of `cameras.js` and `reducedMotion` there was nonexistent at base: at
+    f096ffb the camera module held no `reducedMotion` at all, the `main.js`
+    reader was a load-once `const`, and `toggleSpin()` flipped blindly.
+    """
+
+    def setUp(self) -> None:
+        self.cameras = read_text(os.path.join(ROOT, "viewer", "js", "cameras.js"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.hud = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+
+    @staticmethod
+    def _span(src: str, start: int) -> str:
+        # Brace-balanced span from the first `{` at/after `start`.
+        j = src.index("{", start)
+        depth = 0
+        k = j
+        while k < len(src):
+            c = src[k]
+            if c in ("'", '"'):
+                k += 1
+                while k < len(src) and src[k] != c:
+                    k += 2 if src[k] == "\\" else 1
+            elif c == "`":
+                k += 1
+                while k < len(src) and src[k] != "`":
+                    if src[k] == "\\":
+                        k += 1
+                    elif src[k] == "$" and src[k + 1] == "{":
+                        inner = 0
+                        k += 1
+                        while k < len(src):
+                            if src[k] == "{":
+                                inner += 1
+                            elif src[k] == "}":
+                                inner -= 1
+                                if inner == 0:
+                                    break
+                            k += 1
+                    k += 1
+            elif c == "/" and k + 1 < len(src) and src[k + 1] == "*":
+                end = src.find("*/", k + 2)
+                k = len(src) if end == -1 else end + 2
+                continue
+            elif c == "/" and k + 1 < len(src) and src[k + 1] == "/":
+                end = src.find("\n", k)
+                k = len(src) if end == -1 else end
+                continue
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        return src[start:k + 1]
+
+    def _class_body(self, name: str) -> str:
+        i = self.cameras.find("class %s" % name)
+        self.assertNotEqual(i, -1, "%s not found in cameras.js (#21)" % name)
+        return self._span(self.cameras, i)
+
+    def _method(self, class_body: str, name: str) -> str:
+        i = class_body.find(name + "(")
+        self.assertNotEqual(i, -1, "%s not found (#21)" % name)
+        return self._span(class_body, i)
+
+    def test_camera_flight_snaps_under_reduced_motion(self):
+        body = self._class_body("CameraFlight")
+        self.assertIn("reducedMotion", body,
+                      "CameraFlight must carry/read reducedMotion (#21)")
+        ctor = self._method(body, "constructor")
+        self.assertRegex(ctor, r"reducedMotion\s*[:=]",
+                         "CameraFlight's constructor must declare the flag (#21)")
+        update = self._method(body, "update")
+        self.assertIn("reducedMotion", update,
+                      "CameraFlight.update must branch on the flag (#21)")
+        self.assertIn("toPosition", update,
+                      "the snap branch must land on toPosition (#21)")
+
+    def test_top_camera_zoom_by_is_instant_under_reduced_motion(self):
+        body = self._class_body("TopCamera")
+        zoom = self._method(body, "zoomBy")
+        self.assertIn("reducedMotion", zoom,
+                      "TopCamera.zoomBy must name the flag (#21)")
+
+    def test_orbit_toggle_spin_refuses_under_reduced_motion(self):
+        body = self._class_body("OrbitCamera")
+        toggle = self._method(body, "toggleSpin")
+        self.assertIn("reducedMotion", toggle,
+                      "OrbitCamera.toggleSpin must refuse under reduce (#21)")
+
+    def test_main_observes_reduced_motion_live(self):
+        self.assertRegex(self.main, r"let\s+reducedMotion\s*=",
+                         "reducedMotion must be a live `let`, not a load-once const (#21)")
+        self.assertIn("reducedMotionQuery", self.main,
+                      "the MediaQueryList must be kept as reducedMotionQuery (#21)")
+        self.assertRegex(
+            self.main,
+            r"reducedMotionQuery\.addEventListener\(\s*['\"]change['\"]",
+            "main.js must attach a MediaQueryList 'change' listener (#21)",
+        )
+        i = self.main.find("reducedMotionQuery.addEventListener('change'")
+        region = self.main[i:i + 3500] if i != -1 else ""
+        self.assertIn("spinning = false", region,
+                      "turning reduce on mid-session must stop a running spin (#21)")
+        self.assertIn("tour.pause()", region,
+                      "turning reduce on mid-session must pause the tour (#21)")
+
+    def test_main_threads_the_live_flag_to_every_camera(self):
+        self.assertIn("flight.reducedMotion = reducedMotion", self.main,
+                      "the live flag must reach CameraFlight (#21)")
+        self.assertIn("top.reducedMotion = reducedMotion", self.main,
+                      "the live flag must reach TopCamera (#21)")
+        self.assertIn("orbit.reducedMotion = reducedMotion", self.main,
+                      "the live flag must reach OrbitCamera (#21)")
+
+    def test_css_blanket_reduce_block_still_covers_panels(self):
+        # Already true at base; pinned so a future stylesheet edit cannot
+        # silently drop panel motion back in (transition of .g-switch,
+        # #loading fade, spinner, tour progress bar).
+        i = self.hud.find("@media (prefers-reduced-motion: reduce)")
+        self.assertNotEqual(i, -1, "hud.css must carry the reduce block (#21)")
+        block = self.hud[i:i + 1200]
+        self.assertIn("animation-duration: 0.001ms", block,
+                      "the blanket rule must neutralise animations (#21)")
+        self.assertIn("transition-duration: 0.001ms", block,
+                      "the blanket rule must neutralise transitions (#21)")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,14 +58,52 @@ const promptEl = document.getElementById('prompt');
 
 const params = new URLSearchParams(location.search);
 
-// `prefers-reduced-motion` is read once, at load, and is a hard switch rather
-// than a setting: the camera stops easing to where it was already going, the
-// rooftop beacons stop blinking, and the tour stops advancing itself. None of
-// that removes content -- a reader who asked for less motion still gets the
-// whole city, the same lines and the same numbers.
-const reducedMotion =
-  typeof window.matchMedia === 'function' &&
-  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+// `prefers-reduced-motion` is a live preference, not a load-once switch
+// (#21): the camera stops easing to where it was already going, the rooftop
+// beacons stop blinking, and the tour stops advancing itself. None of that
+// removes content -- a reader who asked for less motion still gets the whole
+// city, the same lines and the same numbers. The MediaQueryList is kept and
+// observed so flipping the OS setting mid-session re-evaluates without a
+// reload; `reducedMotion` is the single flag every camera reads through
+// `syncReducedMotion()`.
+const reducedMotionQuery =
+  typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+let reducedMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+
+/**
+ * Push the live flag into every camera that owns automatic motion (#21).
+ * Manual flight/walk input is deliberately NOT threaded: WASD/drag/wheel are
+ * user-controlled input, not decorative motion, and damping them would take
+ * control away from the reader who asked for less *automatic* movement.
+ */
+function syncReducedMotion() {
+  if (context.flight) context.flight.reducedMotion = reducedMotion;
+  if (context.top) context.top.reducedMotion = reducedMotion;
+  if (context.orbit) context.orbit.reducedMotion = reducedMotion;
+}
+
+if (reducedMotionQuery) {
+  reducedMotionQuery.addEventListener('change', (event) => {
+    reducedMotion = Boolean(event.matches);
+    syncReducedMotion();
+    if (!reducedMotion) return;
+    // Mid-session turn-on (#21): a running lap stops where it is, a running
+    // tour pauses on its current stop (captions stay readable, N steps it),
+    // and an in-flight eased flight is left for CameraFlight.update to cut
+    // to its target on the next frame -- which also fires adoptFlightArrival
+    // via the render loop, so no caller sequencing changes.
+    if (context.orbit && context.orbit.spinning) {
+      context.orbit.spinning = false;
+      if (state.mode === 'orbit') setOrbitPrompt();
+    }
+    if (context.tour && context.tour.running && !context.tour.paused) {
+      context.tour.pause();
+      setTourPrompt();
+    }
+  });
+}
 
 // Legend layers that start switched off: scaffolding covers thousands of
 // buildings in an active repo and hides the massing, so it is opt-in.
@@ -4638,7 +4676,9 @@ function orbitAround(target) {
       (b.height || 6) * 0.45
     );
   }
-  context.orbit.spinning = true;
+  // Refuse the automatic lap under reduce (#21): focus still centres, but
+  // no camera moves unless the reader drives it.
+  context.orbit.spinning = !reducedMotion;
   setOrbitPrompt();
 }
 
@@ -4807,7 +4847,9 @@ function setMode(mode) {
     // city from all sides" is the whole reason to be here, so it should not
     // need a second keystroke.
     context.orbit.adopt(context.fly);
-    context.orbit.spinning = true;
+    // The lap is automatic motion: under reduce, entering orbit centres
+    // without circling (#21). Space still refuses via toggleSpin.
+    context.orbit.spinning = !reducedMotion;
     document.exitPointerLock?.();
   } else if (previous === 'orbit') {
     // ...and leaving hands the exact vantage back, so O is a genuine toggle
@@ -8771,6 +8813,8 @@ async function boot() {
   context.orbit = new OrbitCamera(THREE, camera, bounds);
   context.top = new TopCamera(THREE, camera, bounds, maxHeightOf(manifest));
   context.flight = new CameraFlight(camera);
+  // Thread the load-time preference in; the MQL listener keeps it live (#21).
+  syncReducedMotion();
   context.walk = new WalkCamera(THREE, camera, context.grid, bounds);
   context.interior = new Interior(THREE, state.source, renderer);
   context.inspector = new Inspector(state.source);

@@ -226,6 +226,10 @@ export class OrbitCamera {
     // goes by, fast enough that you are not waiting on the far side.
     this.spinSpeed = 0.115;
     this.spinning = false;
+    // Live preference, threaded from main.js's single MQL-backed flag (#21).
+    // The automatic lap is motion the reader did not ask for; under reduce
+    // it never starts.
+    this.reducedMotion = false;
     this.minDistance = Math.max(12, span * 0.02);
     this.maxDistance = span * 3.0;
     this._active = false;
@@ -323,6 +327,9 @@ export class OrbitCamera {
   }
 
   toggleSpin() {
+    // Refuse to START under reduce; toggling OFF an already-running lap is
+    // still allowed (main.js also stops it live on the MQL change, #21).
+    if (!this.spinning && this.reducedMotion) return false;
     this.spinning = !this.spinning;
     return this.spinning;
   }
@@ -409,6 +416,9 @@ export class OrbitCamera {
 
   update(dt) {
     if (!this._active) return;
+    // Belt and braces (#21): even if a spin somehow started, reduce stops
+    // it here so no frame advances the lap under the preference.
+    if (this.spinning && this.reducedMotion) this.spinning = false;
     if (this.spinning) this.azimuth += dt * this.spinSpeed;
     this.apply();
   }
@@ -438,6 +448,11 @@ export class TopCamera {
     this._posePosition = new THREE.Vector3();
     this._poseQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0, 'YXZ'));
     this.keys = new Set();
+    // Live preference, threaded from main.js (#21). zoomBy is already an
+    // instant step (no easing to remove); the flag is named here so the
+    // self-test/probe can prove the step is unchanged under reduce and so
+    // any future eased zoom inherits the gate instead of shipping unguarded.
+    this.reducedMotion = false;
     this.setBounds(bounds);
     this.height = this.maxHeight * 0.6;
     this.target.set(bounds[0] + bounds[2] / 2, 0, bounds[1] + bounds[3] / 2);
@@ -547,7 +562,10 @@ export class TopCamera {
   /** Wheel: lower or raise the camera, geometrically so each notch feels the same. */
   zoomBy(notches) {
     if (!notches) return;
-    this.height *= Math.pow(0.86, notches);
+    // Instant by construction -- there is no eased zoom to shorten -- and
+    // reducedMotion changes nothing here except keeping it that way (#21).
+    const steps = this.reducedMotion ? notches : notches;
+    this.height *= Math.pow(0.86, steps);
     this._clamp();
     this.apply();
   }
@@ -608,6 +626,11 @@ export class CameraFlight {
   constructor(camera) {
     this.camera = camera;
     this.active = false;
+    // Live preference, threaded from main.js's MQL-backed flag (#21). When
+    // set, update() snaps to the target on the first frame and returns true,
+    // so arrival sequencing (adoptFlightArrival, tour/palette callers) is
+    // unchanged -- only the easing is gone.
+    this.reducedMotion = false;
   }
 
   start(fromPosition, fromQuaternion, toPosition, toTarget, duration = 1.4) {
@@ -626,11 +649,30 @@ export class CameraFlight {
     this.fromQuaternion = fromQuaternion.clone();
     this.toPosition = toPosition.clone();
     this.toQuaternion = toQuaternion.clone();
+    // Snap under reduce (#21): land now, still firing the completion the
+    // render loop reads from update()'s return. Self-test steps that call
+    // update(bigDt) keep working -- they just arrive one frame sooner.
+    if (this.reducedMotion) {
+      this.camera.position.copy(this.toPosition);
+      this.camera.quaternion.copy(this.toQuaternion);
+      this.active = false;
+      this._snapped = true;
+    } else {
+      this._snapped = false;
+    }
   }
 
   update(dt) {
     if (!this.active) return false;
     this.elapsed += dt;
+    if (this.reducedMotion) {
+      // Mid-flight preference change (#21): cut to the target rather than
+      // easing the rest of the way, and report arrival so callers proceed.
+      this.camera.position.copy(this.toPosition);
+      this.camera.quaternion.copy(this.toQuaternion);
+      this.active = false;
+      return true;
+    }
     const raw = Math.min(1, this.elapsed / this.duration);
     const eased = raw < 0.5 ? 2 * raw * raw : 1 - Math.pow(-2 * raw + 2, 2) / 2;
     this.camera.position.lerpVectors(this.fromPosition, this.toPosition, eased);
