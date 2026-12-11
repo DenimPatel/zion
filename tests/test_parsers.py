@@ -114,6 +114,125 @@ class PythonParserTests(unittest.TestCase):
         result = parse_text("s.py", source)
         self.assertEqual(result.comment_lines, 1)
 
+    def test_trailing_comment_lines_still_count_their_code(self):
+        """#127 F1: a comment token on a code line must not delete the code."""
+        # Hand: 1 code line + trailing comment -> 1. Before: 0.
+        result = parse_text("t.py", "x=1  # hi\n")
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual(result.comment_lines, 1)
+        # Hand: five code lines, each with a trailing comment -> 5. Before: 0.
+        source = "".join(f"x{i}={i}  # note\n" for i in range(5))
+        self.assertEqual(parse_text("t.py", source).logical_loc, 5)
+        # Hand: code+trailing (1) + comment-only (0) + plain code (1) + blank
+        # (0) -> 2. Before: 1 (the trailing line was subtracted too).
+        result = parse_text("t.py", "x=1  # hi\n# only\ny=2\n\n")
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.comment_lines, 2)
+        # Hand: def (1) + return with trailing comment (1) -> 2. Before: 1.
+        result = parse_text("t.py", "def f():\n    return 1  # hi\n")
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual([f.name for f in result.floors], ["f"])
+
+    def test_comment_only_lines_do_not_count(self):
+        """#127 F1 converse: a line holding only a comment is not code."""
+        # Hand: comment-only (0) + code (1) -> 1, unchanged by the fix.
+        result = parse_text("t.py", "# just a comment\nx=1\n")
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual(result.comment_lines, 1)
+        # Hand: two code lines and one comment-only line -> 2 (the existing
+        # #-in-string fixture: the `#` inside the string is not a comment).
+        result = parse_text("s.py", 'x = "# not a comment"\n# real comment\ny = 1\n')
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.comment_lines, 1)
+
+    def test_docstring_blank_is_subtracted_once(self):
+        """#127 F2: a blank inside a docstring is one blank, not two."""
+        # Hand: def (1) + return (1) = 2; the 3 docstring lines (one of them
+        # blank) are documentation. Before: 1 (blank counted, then the whole
+        # docstring span subtracted again).
+        source = 'def f():\n    """line1\n\n    line3"""\n    return 1\n'
+        result = parse_text("t.py", source)
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.doc_lines, 3)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 1, 5)])
+        # Hand: module docstring (0) + x=1 (1) -> 1. Before: 0.
+        result = parse_text("t.py", '"""mod\n\nmore"""\nx=1\n')
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual(result.doc_lines, 3)
+        # Hand: class (1) + pass (1) -> 2. Before: 1.
+        result = parse_text("t.py", 'class C:\n    """docs\n\n    more"""\n    pass\n')
+        self.assertEqual(result.logical_loc, 2)
+        # The committed tiny fixture: code lines are 4, 10, 13, 16, 18, 20, 21
+        # -> 7. Before: 6 (line 6, the blank inside `documented`'s docstring,
+        # was subtracted twice). Documentation lines are unchanged at 8.
+        path = os.path.join(TINY_TEMPLATE, "alpha", "main.py")
+        with open(path, encoding="utf-8") as fh:
+            result = parse_text("main.py", fh.read())
+        self.assertEqual(result.logical_loc, 7)
+        self.assertEqual(result.comment_lines, 1)
+        self.assertEqual(result.doc_lines, 8)
+        self.assertEqual([f.name for f in result.floors],
+                         ["documented", "Alpha", "described", "bare"])
+
+    def test_a_shared_def_and_docstring_line_still_counts(self):
+        """#127 F2 shared line: the def line is code even when the docstring
+        lives on it."""
+        # Hand: the single line carries `def f():` plus the docstring -> 1.
+        # Before: 0 (the whole line was subtracted as docstring).
+        result = parse_text("t.py", 'def f(): """doc"""\n')
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 1, 1)])
+        # Hand: class line + pass -> 2 is false here; the class line alone -> 1.
+        result = parse_text("t.py", 'class C: """d"""\n')
+        self.assertEqual(result.logical_loc, 1)
+        result = parse_text("t.py", 'async def f(): """d"""\n')
+        self.assertEqual(result.logical_loc, 1)
+        # Hand: docstring then `; pass` on one line -> the line counts once.
+        result = parse_text("t.py", 'def f(): """doc"""; pass\n')
+        self.assertEqual(result.logical_loc, 1)
+        # Hand: a docstring-only line with a trailing comment is still only
+        # documentation (def + return -> 2); the comment does not make the
+        # docstring line code.
+        result = parse_text("t.py", 'def f():\n    """docs"""  # hi\n    return 1\n')
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.doc_lines, 1)
+        # Hand: a multi-line docstring opening on the def line counts that
+        # line (def) and not its continuation line -> 1.
+        result = parse_text("t.py", 'def f(): """a\n    b"""\n')
+        self.assertEqual(result.logical_loc, 1)
+
+    def test_plain_multiline_string_lines_count_as_code(self):
+        """#127 scope pin: only docstrings are documentation; an ordinary
+        multi-line string is code on every line it spans, blank included."""
+        # Hand: assignment spans lines 1-3 (line 2 is blank but inside the
+        # string value) plus y=1 -> 4. Before: 3 (the in-string blank was
+        # subtracted as a blank line).
+        result = parse_text("t.py", 'x = """a\n\nb"""\ny=1\n')
+        self.assertEqual(result.logical_loc, 4)
+        self.assertEqual(result.doc_lines, 0)
+        # Hand: a bare string that is not a docstring (not first in its body)
+        # is code -> 3 lines, all code.
+        result = parse_text("t.py", 'x=1\n"""not a docstring"""\ny=2\n')
+        self.assertEqual(result.logical_loc, 3)
+        self.assertEqual(result.doc_lines, 0)
+
+    def test_complexity_nodes_match_the_documented_promise(self):
+        """#127 criterion 3: the promise names With/Match too, and the count
+        is one node each (a BoolOp chain and a Try are single nodes)."""
+        with_src = "def f():\n    with open('x') as fh:\n        return fh.read()\n"
+        result = parse_text("t.py", with_src)
+        self.assertEqual(result.floors[0].complexity, 1)
+        try_src = (
+            "def f():\n    try:\n        x()\n    except A:\n        pass\n"
+            "    except B:\n        pass\n"
+        )
+        result = parse_text("t.py", try_src)
+        self.assertEqual(result.floors[0].complexity, 1)
+        result = parse_text("t.py", "def f():\n    return a and b and c\n")
+        self.assertEqual(result.floors[0].complexity, 1)
+
     # -- Z-254 ------------------------------------------------------------
     def test_a_match_statement_is_reported_not_silently_flattened(self):
         """A 3.10 `match` is a SyntaxError on 3.9, native on 3.10+.
