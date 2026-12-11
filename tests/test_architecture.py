@@ -1557,5 +1557,57 @@ class StringCountGuardTests(TempRepoCase):
         self.assertIn("hold at most %d" % empty, one_past["message"])
 
 
+class PaletteTrapTests(unittest.TestCase):
+    """#140: Tab must cycle inside the open palette; Esc must work from anywhere.
+
+    The behaviour proof is a real-key Playwright probe (quoted on #140);
+    this pin holds the binding shape it relies on, so a revert to an
+    input-only keydown -- the Esc-dead root cause -- fails here without a
+    browser. #84 owns `aria-modal`/`inert`; nothing here asserts those.
+    """
+
+    def setUp(self) -> None:
+        self.palette = read_text(os.path.join(ROOT, "viewer", "js", "palette.js"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def test_the_palette_keydown_is_not_bound_to_the_input_alone(self):
+        self.assertNotIn(
+            "this.input.addEventListener('keydown'",
+            self.palette,
+            "the palette keydown is bound to the input alone again: Esc dies "
+            "the moment Tab (or a click) moves focus off it (#140)",
+        )
+        self.assertIn(
+            "document.addEventListener('keydown'",
+            self.palette,
+            "the palette keydown must be document-level (gated on isOpen in "
+            "_key) so Tab/Esc work from any focus position while open (#140)",
+        )
+
+    def test_tab_and_escape_are_trapped_while_open(self):
+        # `_key` is a class method, not a top-level function, so scope to the
+        # whole module rather than _js_function (which matches `function name(`).
+        self.assertRegex(
+            self.palette,
+            r"_key\(event\)\s*\{[^}]*this\.isOpen",
+            "_key must no-op while the palette is closed (#140)",
+        )
+        self.assertIn("event.key === 'Tab'", self.palette, "_key must handle Tab (the trap) (#140)")
+        self.assertIn("event.key === 'Escape'", self.palette, "_key must handle Escape from any position (#140)")
+
+    def test_the_trap_step_exists_in_run_self_test(self):
+        self.assertIn(
+            "check('palette-trap'",
+            self.main,
+            "runSelfTest must pin the trap (Tab stays inside, Esc restores "
+            "the invoker) as the 'palette-trap' step (#140)",
+        )
+        self.assertIn(
+            "'palette-trap'",
+            self.main,
+            "the palette-trap step name must be present in the self-test",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

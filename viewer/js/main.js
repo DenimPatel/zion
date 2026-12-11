@@ -7768,6 +7768,41 @@ async function runSelfTest() {
       check('palette-go-to', true, 'locked or no index');
     }
 
+    // Tab must stay inside the open palette, and Esc must close it (restoring
+    // focus to the invoker) from every focus position inside it -- #140. The
+    // palette's keydown site is document-level while open, so even a focus
+    // position the palette did not put there is trapped; the real-key proof
+    // is the Playwright probe quoted on #140, and this step pins the handler
+    // contract synchronously (no await, so no new bound is owed).
+    if (context.palette) {
+      const palRoot = document.getElementById('palette');
+      const trapBtn = document.getElementById('panels-toggle');
+      const trapInput = document.querySelector('#palette input');
+      trapBtn.focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true }));
+      const trapOpened = context.palette.isOpen;
+      const tabEv = (shift) => new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: !!shift, bubbles: true, cancelable: true });
+      const tabsStayed = [];
+      for (let i = 0; i < 5; i++) {
+        trapInput.dispatchEvent(tabEv(false));
+        tabsStayed.push(context.palette.isOpen && palRoot.contains(document.activeElement));
+      }
+      for (let i = 0; i < 5; i++) {
+        trapInput.dispatchEvent(tabEv(true));
+        tabsStayed.push(context.palette.isOpen && palRoot.contains(document.activeElement));
+      }
+      // Esc from a focus position outside the palette's own controls: the
+      // document-level site must still close it and hand focus back.
+      document.getElementById('view-link').focus();
+      trapInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const escRestored = !context.palette.isOpen && document.activeElement === trapBtn;
+      if (context.palette.isOpen) context.palette.close();
+      check('palette-trap', trapOpened && tabsStayed.every(Boolean) && escRestored,
+        `open=${trapOpened} tabsInside=${tabsStayed.filter(Boolean).length}/10 escRestores=${escRestored}`);
+    } else {
+      check('palette-trap', true, 'no palette');
+    }
+
     // The CSV export has a row per file and a signal column that agrees with the index.
     if (!state.source.locked && context.facetIndex) {
       const text = csvText();

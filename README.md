@@ -1265,7 +1265,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **656 tests across 24 modules** as of this revision, all green.
+The suite is **659 tests across 24 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1325,7 +1325,7 @@ plain city stops at 73/73 (`stoppedAt:query-owner`, zero reds) — and a truncat
 run is **never a green** and never a product defect by itself. Completion is
 proven only by a wall-clock driver (`tools/verify_city.mjs`, or the headless leg
 of `python3 tools/check.py --legs headless`) reading `complete:true` + `ok:true`
-+ `total` == the derived figure below (154 plain, 162 encrypted with `&rawkey=`);
++ `total` == the derived figure below (155 plain, 163 encrypted with `&rawkey=`);
 never judge `ok` alone, since `ok` is false on every truncated run even with no
 reds. Both honour `ZION_PLAYWRIGHT` (path to a Playwright `index.js`, or a module
 specifier) and need Node ≥ 20 on `PATH` (`tools/check.py` also honours `ZION_NODE`, which wins there), with
@@ -1350,9 +1350,9 @@ the first checks pass, never sufficient evidence of completion:
   --virtual-time-budget=60000 --dump-dom "http://127.0.0.1:PORT/?selftest=1"
 ```
 
-which returns `ZION_SELFTEST {…}`. The derived totals are **154 results on a plain
-city**, every step name distinct; 162 on an encrypted one opened with `&rawkey=`,
-which is the same 154 plus the eight `vault-*` steps only a locked city reaches.
+which returns `ZION_SELFTEST {…}`. The derived totals are **155 results on a plain
+city**, every step name distinct; 163 on an encrypted one opened with `&rawkey=`,
+which is the same 155 plus the eight `vault-*` steps only a locked city reaches.
 Reproduce the smoke with:
 
 ```
@@ -1374,7 +1374,7 @@ python3 zion.py selftest --check    # exit 1 if this file or CLAUDE.md disagrees
 ```
 
 `selftest` reads `viewer/js/main.js::runSelfTest` and reports the distinct
-`check()` names, the call sites (**202** of them, across **158** distinct names),
+`check()` names, the call sites (**204** of them, across **159** distinct names),
 how many are `vault-*`, how many of those are encrypted-only, the steps pushed
 without a literal call site, the steps a loop emits once per id, and the plain and
 encrypted totals. `--check` holds four
@@ -1618,7 +1618,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   656 stdlib tests + committed fixture repositories
+tests/                   659 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results

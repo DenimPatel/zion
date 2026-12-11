@@ -182,7 +182,16 @@ export class GoToPalette {
     this._askedChunks = new Set();
     this._loadingChunks = new Set();
     this.input.addEventListener('input', () => this._typed());
-    this.input.addEventListener('keydown', (event) => this._key(event));
+    // One keydown site for the whole palette (#140): document-level and
+    // gated on `isOpen` in `_key`, so Tab and Esc work from ANY focus
+    // position while open -- not only from the input, which is where this
+    // used to be bound and what stranded Esc once Tab leaked focus behind
+    // the dialog. #84 (still open) owns the `aria-modal`/`inert`
+    // attributes on the background; this trap must keep composing with
+    // that when it lands (inert removes the background from the tab
+    // order and the trap cycles what is left), so do not add a second
+    // keydown site for the palette.
+    document.addEventListener('keydown', (event) => this._key(event));
     root.addEventListener('mousedown', (event) => {
       if (event.target === root) this.close();
     });
@@ -559,12 +568,53 @@ export class GoToPalette {
     this.host.pick(item);
   }
 
+  /**
+   * Focusables inside the palette, in tab order: the input, then anything
+   * focusable the rows grow later (rows are mouse targets today, so the
+   * input is usually the whole cycle). Recomputed per keystroke -- the
+   * list is small and the palette is open for moments, so caching a stale
+   * set across a re-render would only trap the wrong elements.
+   */
+  _focusables() {
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return [...this.root.querySelectorAll(selector)].filter(
+      (el) => el.offsetParent !== null || el === document.activeElement
+    );
+  }
+
+  /**
+   * One keydown site, gated on open (#140).
+   *
+   * While open, Tab/Shift+Tab cycle within the palette and Esc closes
+   * (restoring the invoker) from ANY focus position, so a stray click or
+   * a future focusable cannot strand an open palette with a dead Esc.
+   * The choice keys (arrows/Enter) still act only from inside the
+   * palette: the ranking did not move, and a keydown aimed at a footer
+   * control behind the dialog must not fly the camera from here.
+   */
   _key(event) {
-    event.stopPropagation();
+    if (!this.isOpen) return;
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      event.stopPropagation();
+      const focusables = this._focusables();
+      if (!focusables.length) return;
+      const at = focusables.indexOf(document.activeElement);
+      const next = event.shiftKey
+        ? focusables[(at <= 0 ? focusables.length : at) - 1]
+        : focusables[(at + 1) % focusables.length];
+      next.focus();
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       this.close();
-    } else if (event.key === 'ArrowDown') {
+      return;
+    }
+    if (!this.root.contains(event.target)) return;
+    event.stopPropagation();
+    if (event.key === 'ArrowDown') {
       event.preventDefault();
       this.index = Math.min(this.results.length - 1, this.index + 1);
       this.render();
