@@ -531,12 +531,13 @@ async function unlockFlow(source) {
         const passphrase = new FormData(vaultForm).get('passphrase');
         const vault = new Vault(source.manifest);
         source.vault = vault;
-        await vault.unlock(String(passphrase || ''));
         try {
+          await vault.unlock(String(passphrase || ''));
           await source.unlockStrings();
           vaultForm.hidden = true;
           resolve();
         } catch (error) {
+          vault.lock();
           vaultForm.querySelector('.hint').textContent = `Could not unlock: ${error.message}`;
         }
       },

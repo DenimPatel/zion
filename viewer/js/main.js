@@ -40,7 +40,7 @@ import { CollisionGrid, WalkCamera } from './collision.js';
 import { Interior, ROOM_LIMITS, cutReport } from './interior.js';
 import { CityHall, Tour } from './tour.js';
 import { DistrictStreamer } from './stream.js';
-import { Vault, vaultDisclosure } from './vault.js';
+import { Vault, vaultDisclosure, validateVaultParams } from './vault.js';
 import { Inspector } from './inspector.js';
 import { FLAG_BITS, FLAG_BITS2, FLAG_ALIASES, HELP as QUERY_HELP, buildFacets, columnIndex, edgeMaps, parseQuery, runQuery, queryColumnUses, similarity, SIMILAR_MARKS, SIMILAR_MIN } from './facets.js';
 import { SelectionOverlay, PlanFlows, LINK_COLOURS, IMPACT_COLOURS, IMPACT_HOPS, blastRadius, linkSummary } from './selection.js';
@@ -5822,6 +5822,28 @@ async function runSelfTest() {
           wrong.value === false ? 'rejected, and the city is still locked' : 'the vault accepted a wrong passphrase');
       }
     }
+    // #135: a tampered manifest must be refused *before* PBKDF2, not after
+    // ~18 minutes of it. `validateVaultParams` is synchronous, so this needs
+    // no `bounded()` and no real derivation: it proves the named refusal on
+    // the live manifest's own block with absurd values substituted, and the
+    // no-deriveKey half is proven under node by
+    // `tests/test_crypto.py::VaultParamGuardTests` (WebCrypto calls cannot
+    // be stubbed from inside this page without stubbing the product).
+    const paramsRefused = (overrides) => {
+      try {
+        validateVaultParams({ ...state.source.manifest.crypto, ...overrides });
+        return false;
+      } catch (error) {
+        return /truncated or corrupt/.test(error.message);
+      }
+    };
+    check('vault-params-bounded',
+      paramsRefused({ iterations: 2147483647 }) &&
+      paramsRefused({ iterations: 0 }) &&
+      paramsRefused({ iterations: 310000.5 }) &&
+      paramsRefused({ keyBits: 512 }) &&
+      paramsRefused({ saltBytes: 65536 }),
+      'absurd iterations/keyBits/saltBytes refused by name before deriveKey');
   }
 
   // The unlock panel has to tell the reader what the lock does and does not

@@ -13,6 +13,77 @@
 
 const FRAME_MAGIC = 'ZIONENC1';
 
+// Bounds on the file-supplied KDF parameters, checked before any WebCrypto
+// work (#135). `city.json` is plaintext even under `--encrypt`, so anyone
+// holding a copy can rewrite `manifest.crypto.iterations`/`keyBits`/`salt`
+// and the reader who clicks unlock pays for it: at this machine's measured
+// ~1.9M PBKDF2-HMAC-SHA256 iterations/s (520 ms for 1,000,000, Node 24), a
+// tampered 2^31-1 hangs the tab for ~18 minutes before WebCrypto even
+// answers. The emitter writes exactly `analyzer/crypto.py`'s
+// `ITERATIONS = 310_000`, `KEY_BYTES*8 = 256` and `SALT_BYTES = 16`, so the
+// ceilings are derived from those published numbers, not picked:
+// iterations admit about an order of magnitude of emitter headroom
+// (2,000,000 is ~6.5x 310k, so a future OWASP-style raise from 310k to
+// ~600k still unlocks, while the hang is capped near a second);
+// keyBits is restricted to the emitter's 256 exactly (AES-128/192 were
+// never emitted and would silently derive the *wrong* key length for a
+// city built at 256); salt admits [8, 64] bytes -- half the emitter's 16
+// at the floor (a shorter salt is a weakened KDF, which is the attacker's
+// goal, not a DoS), and 4x at the ceiling (a multi-kilobyte "salt" is a
+// mis-shapen manifest, not a stronger one). A missing keyBits/saltBytes
+// is the one tolerated absence: older manifests wrote no `keyBits`, and
+// falsy-to-256 was always the safe direction. `saltText` is validated
+// as text too, because `atob` on garbage throws an unnamed DOMException
+// in the constructor before `unlock()` is ever reached.
+const MAX_ITERATIONS = 2000000;
+const EXPECTED_KEY_BITS = 256;
+const MIN_SALT_BYTES = 8;
+const MAX_SALT_BYTES = 64;
+
+function describeParam(value) {
+  if (typeof value === 'string') return `"${value}"`;
+  if (value === undefined) return 'missing';
+  const json = JSON.stringify(value);
+  return json === undefined ? String(value) : json;
+}
+
+/**
+ * Validate the manifest's KDF parameters *before* `importKey`/`deriveKey`.
+ *
+ * Mirrors `loader.js::decodeStrings`'s shape: refuse by name, stating what
+ * was declared and what would have been accepted, rather than stalling the
+ * tab inside PBKDF2 or dying in WebCrypto with a bare `OperationError`.
+ * Throws `Error`; the city stays locked and no key material is touched.
+ */
+export function validateVaultParams(cryptoMeta) {
+  const meta = cryptoMeta || {};
+  const iterations = meta.iterations;
+  if (!Number.isInteger(iterations) || iterations <= 0 || iterations > MAX_ITERATIONS) {
+    throw new Error(
+      `manifest.crypto.iterations is ${describeParam(iterations)}, but unlock accepts an integer ` +
+      `between 1 and ${MAX_ITERATIONS} (the emitter writes 310000). ` +
+      'The manifest is truncated or corrupt.'
+    );
+  }
+  const keyBits = meta.keyBits === undefined ? EXPECTED_KEY_BITS : meta.keyBits;
+  if (keyBits !== EXPECTED_KEY_BITS) {
+    throw new Error(
+      `manifest.crypto.keyBits is ${describeParam(meta.keyBits)}, but unlock supports only ` +
+      `${EXPECTED_KEY_BITS} (the emitter's AES-256-GCM key length). ` +
+      'The manifest is truncated or corrupt.'
+    );
+  }
+  if (meta.saltBytes !== undefined &&
+      (!Number.isInteger(meta.saltBytes) || meta.saltBytes < MIN_SALT_BYTES || meta.saltBytes > MAX_SALT_BYTES)) {
+    throw new Error(
+      `manifest.crypto.saltBytes is ${describeParam(meta.saltBytes)}, but unlock accepts an integer ` +
+      `between ${MIN_SALT_BYTES} and ${MAX_SALT_BYTES} (the emitter writes 16). ` +
+      'The manifest is truncated or corrupt.'
+    );
+  }
+  return { iterations, keyBits };
+}
+
 const STREETS = [
   'Kessler', 'Rowan', 'Amber', 'Beacon', 'Cobalt', 'Dover', 'Ellery', 'Fenwick',
   'Garland', 'Haven', 'Ivory', 'Juniper', 'Kingsway', 'Lantern', 'Marlow',
@@ -224,7 +295,13 @@ export class Vault {
     this.manifest = manifest;
     this.crypto = (manifest && manifest.crypto) || null;
     this.key = null;
-    this.saltBytes = this.crypto ? base64ToBytes(this.crypto.salt) : null;
+    // Decode lazily, on first use, rather than in the constructor: a tampered
+    // or missing `salt` used to throw an unnamed `atob` DOMException here,
+    // before `unlock()` could refuse it by name (#135). `addressFor` decodes
+    // for the HMAC key the same way, so a bad salt fails there too -- with
+    // this named error, not a bare decoder complaint.
+    this.saltBytes = null;
+    this._saltBytesCache = null;
     this._addressCache = new Map();
     // The truth about the lock, told in the panel that asks for it. Not finding a
     // panel is not a failure: the inspector's `Vault` is built for its own
@@ -240,8 +317,46 @@ export class Vault {
     return Boolean(this.crypto);
   }
 
+  /** Decoded manifest salt, or a named refusal when it is not decodable text
+   *  or not salt-shaped. */
+  decodedSalt() {
+    if (this._saltBytesCache) return this._saltBytesCache;
+    const saltText = this.crypto ? this.crypto.salt : undefined;
+    if (typeof saltText !== 'string' || saltText.length === 0) {
+      throw new Error(
+        `manifest.crypto.salt is ${describeParam(saltText)}, but unlock needs the base64 salt ` +
+        `the emitter wrote (${MAX_SALT_BYTES} bytes at most). The manifest is truncated or corrupt.`
+      );
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(saltText);
+    } catch (error) {
+      throw new Error(
+        `manifest.crypto.salt is not base64 (${describeParam(saltText)}): ${error.message}. ` +
+        'The manifest is truncated or corrupt.',
+        { cause: error }
+      );
+    }
+    if (bytes.byteLength < MIN_SALT_BYTES || bytes.byteLength > MAX_SALT_BYTES) {
+      throw new Error(
+        `manifest.crypto.salt decodes to ${bytes.byteLength} bytes, but unlock accepts ` +
+        `${MIN_SALT_BYTES}..${MAX_SALT_BYTES} bytes (the emitter writes 16). ` +
+        'The manifest is truncated or corrupt.'
+      );
+    }
+    this._saltBytesCache = bytes;
+    this.saltBytes = bytes;
+    return bytes;
+  }
+
   async unlock(passphrase) {
     if (!this.crypto) return false;
+    // Refuse before allocating anything: no `importKey`, no `deriveKey`, and
+    // the city stays locked (#135). A tampered iteration count must cost the
+    // reader a named error, not a hung tab.
+    const { iterations, keyBits } = validateVaultParams(this.crypto);
+    const saltBytes = this.decodedSalt();
     const encoder = new TextEncoder();
     const material = await crypto.subtle.importKey(
       'raw',
@@ -253,12 +368,12 @@ export class Vault {
     this.key = await crypto.subtle.deriveKey(
       {
         name: 'PBKDF2',
-        salt: this.saltBytes,
-        iterations: this.crypto.iterations,
+        salt: saltBytes,
+        iterations,
         hash: 'SHA-256',
       },
       material,
-      { name: 'AES-GCM', length: this.crypto.keyBits || 256 },
+      { name: 'AES-GCM', length: keyBits },
       false,
       ['decrypt']
     );
@@ -335,7 +450,7 @@ export class Vault {
 
   async addressFor(buildingId) {
     if (this._addressCache.has(buildingId)) return this._addressCache.get(buildingId);
-    const address = await proceduralAddress(buildingId, this.saltBytes);
+    const address = await proceduralAddress(buildingId, this.decodedSalt());
     this._addressCache.set(buildingId, address);
     return address;
   }
