@@ -1141,6 +1141,88 @@ class SingleFileLiteralTests(TempRepoCase):
         )
 
 
+
+class DegenerateAgeTests(TempRepoCase):
+    """`flags.age` off means age was never measured: the published number must
+    say so (`-1`, era "unknown"), not read as "born today" (#130).
+
+    Hand-computed fixture: every file born 2023-01-01T10:00Z, then only edits
+    on 2024-01-01T10:00Z. One birth day => `flags.age` False, so every file is
+    unmeasured even though `historyDays` is 365 and `recencyDays` of the file
+    never edited is 365.0. A second file born 2023-12-20 measures normally:
+    age 12.0 days (2024-01-01 - 2023-12-20), era "new", isNew True; files born
+    2023-01-01 measure 365.0 days.
+    """
+
+    def _single_birth_repo(self):
+        repo = self.scratch("single-birth")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@x"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        _write(repo, "alpha/main.py", "def main():\n    return 1\n")
+        _write(repo, "beta/unused.py", "def unused():\n    return 2\n")
+        _write(repo, "README.md", "# Fixture\n")
+        git_commit(repo, "initial", date="2023-01-01T10:00:00+00:00")
+        _write(repo, "alpha/main.py", "def main():\n    return 3\n")
+        _write(repo, "README.md", "# Fixture\nedited\n")
+        git_commit(repo, "edit", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def _two_birth_repo(self):
+        repo = self.scratch("two-birth")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@x"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        _write(repo, "alpha/main.py", "def main():\n    return 1\n")
+        _write(repo, "beta/unused.py", "def unused():\n    return 2\n")
+        _write(repo, "README.md", "# Fixture\n")
+        git_commit(repo, "initial", date="2023-01-01T10:00:00+00:00")
+        _write(repo, "alpha/fresh.py", "def fresh():\n    return 9\n")
+        git_commit(repo, "add fresh", date="2023-12-20T10:00:00+00:00")
+        _write(repo, "alpha/main.py", "def main():\n    return 3\n")
+        git_commit(repo, "edit", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def _buildings(self, result):
+        manifest = load_manifest(result.out_dir)
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        by_path = {}
+        for district in manifest["districts"]:
+            for building in read_json(os.path.join(result.out_dir, district["chunk"]))["buildings"]:
+                by_path[strings[building["path"]]] = building
+        return manifest, strings, by_path
+
+    def test_unmeasured_age_publishes_the_sentinel_not_born_today(self):
+        _analysis, _layout, result = self.build_city(self._single_birth_repo())
+        manifest, strings, by_path = self._buildings(result)
+        self.assertFalse(manifest["flags"]["age"])
+        self.assertEqual(manifest["meta"]["historyDays"], 365.0)
+        for rel, building in by_path.items():
+            self.assertEqual(building["ageDays"], -1.0, rel)
+            self.assertEqual(building["era"], "unknown", rel)
+            self.assertFalse(building["isNew"], rel)
+        # The index "age" column must agree with the building record: one
+        # published number, so `age<30` cannot say "born today" either.
+        cols = {n: i for i, n in enumerate(manifest["indexColumns"])}
+        for row in read_json(os.path.join(result.out_dir, "index.json")):
+            self.assertEqual(row[cols["age"]], -1.0)
+        # Recency is measured in the same city and must stay measured.
+        self.assertEqual(by_path["beta/unused.py"]["recencyDays"], 365.0)
+
+    def test_measured_age_is_unchanged(self):
+        _analysis, _layout, result = self.build_city(self._two_birth_repo())
+        manifest, _strings, by_path = self._buildings(result)
+        self.assertTrue(manifest["flags"]["age"])
+        self.assertEqual(by_path["alpha/fresh.py"]["ageDays"], 12.0)
+        self.assertEqual(by_path["alpha/fresh.py"]["era"], "new")
+        self.assertTrue(by_path["alpha/fresh.py"]["isNew"])
+        self.assertEqual(by_path["alpha/main.py"]["ageDays"], 365.0)
+        self.assertNotEqual(by_path["alpha/main.py"]["era"], "new")
+
+
+
 class IndexColumnTests(TempRepoCase):
     """The index is the whole-city query table: every column has to be there,
     named, the right type, and the same length as every other row."""

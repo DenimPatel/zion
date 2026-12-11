@@ -2297,6 +2297,22 @@ def _top_decile_churn(files: list[FileMetrics]) -> set[str]:
     return {f.rel for f in churny[:cutoff]}
 
 
+def _age_published(record, age_known: bool):
+    """The `(ageDays, era)` pair a building record publishes.
+
+    `-1.0` / "unknown" when the age signal was never measured (`flags.age`
+    false: every file shares one birth date, or there is no git history at
+    all). Same sentinel discipline as `ageImpact`, `instability` and the
+    testmap ratio: zero would read as "born today", and a measured tertile
+    label would claim a ranking nobody computed. One helper for both publish
+    paths (the `f/*.json` record and the `index.json` "age" column) so the
+    two numbers cannot disagree.
+    """
+    if not age_known:
+        return -1.0, "unknown"
+    return round(record.age_days, 1), record.era
+
+
 def _building_record(
     index: int,
     record: FileMetrics,
@@ -2306,7 +2322,9 @@ def _building_record(
     placed=None,
     top_churn: frozenset[str] = frozenset(),
     order: dict[str, int] | None = None,
+    age_known: bool = True,
 ) -> dict:
+    age_days, era = _age_published(record, age_known)
     order = order or {}
     placement = {
         "x": round(placed.x, 3) if placed else 0.0,
@@ -2339,9 +2357,9 @@ def _building_record(
         "churn": record.churn,
         "topChurn": record.rel in top_churn,
         "recencyDays": round(record.recency_days, 1),
-        "ageDays": round(record.age_days, 1),
+        "ageDays": age_days,
         "isNew": record.is_new,
-        "era": record.era,
+        "era": era,
         "activity": list(record.activity),
         "heat": round(record.heat, 4),
         "centrality": round(record.centrality, 4),
@@ -2456,6 +2474,7 @@ def _build_index(
     strings: StringTable,
     ext_strings: StringTable,
     top_churn: frozenset[str],
+    age_known: bool = True,
 ) -> list[list]:
     """Build ``index.json``: one compact row per building, for whole-repo
     filtering/counting without fetching every district chunk (the viewer only
@@ -2552,7 +2571,7 @@ def _build_index(
                 strings.add(record.name),
                 flags,
                 record.logical_loc,
-                round(record.age_days, 1),
+                _age_published(record, age_known)[0],
                 round(record.heat, 4),
                 strings.add(record.rel),
                 strings.add(record.primary_author) if record.primary_author else -1,
@@ -2888,6 +2907,7 @@ def emit_city(
             _building_record(
                 building_index[m.rel], m, strings, district_id, manifest["meta"],
                 placement.get(m.rel), top_churn, building_index,
+                age_known=analysis.flags.age,
             )
             for m in sorted(members, key=lambda f: f.rel)
         ]
@@ -2977,7 +2997,10 @@ def emit_city(
 
     # ---- whole-repo facet index ----
     ext_strings = StringTable()
-    index_rows = _build_index(analysis, building_index, district_order, strings, ext_strings, top_churn)
+    index_rows = _build_index(
+        analysis, building_index, district_order, strings, ext_strings, top_churn,
+        age_known=analysis.flags.age,
+    )
     bytes_written += _write(os.path.join(out_dir, "index.json"), _json(index_rows))
     # Always plaintext, regardless of --encrypt: an extension is not a
     # filename, so withholding it behind the vault would disable ext: filters

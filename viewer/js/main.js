@@ -7159,6 +7159,91 @@ async function runSelfTest() {
       `${biggest.count} matches either way; biggest first is #${natural.order.indexOf(biggest.order[0]) + 1}, ` +
         `smallest first is #${natural.order.indexOf(smallest.order[0]) + 1}`);
 
+    // The `-1` sentinel means "not measured" (`age` when `flags.age` is off,
+    // `instab` when a file has no imports either way), never a measured -1.
+    // A numeric predicate must answer nothing for such a row -- `-1 < 30`
+    // made every unmeasured file "born within 30 days" -- and a sort must
+    // rank it last in BOTH directions rather than first/youngest under asc.
+    // Each probe is judged against ITS OWN column (a file with a measured
+    // young age and an unmeasured instability matches `age<30` legitimately;
+    // only an `instab` probe may fault it). Measured rows compared here are
+    // read from this city's own index, so the check has teeth on any city
+    // that carries a sentinel beside a measurement, and passes vacuously
+    // (by the measured-arm half) where every row is measured. Negation is
+    // the complement, so `-age<30` keeps unmeasured rows: it means
+    // "not (measured and under 30)".
+    {
+      const cols = columnIndex(manifest.indexColumns);
+      const byId = new Map((context.facetIndex || []).map((row) => [row[cols.id], row]));
+      const cellOf = (id, column) => (byId.has(id) ? Number(byId.get(id)[cols[column]]) || 0 : 0);
+      // Per-column sentinel sets: a row is unmeasured FOR A COLUMN when that
+      // column's cell is the sentinel. The union would fault a legitimately
+      // measured young age on a file whose instability is unmeasured.
+      const sentinelOf = (column) => new Set((context.facetIndex || [])
+        .filter((row) => (Number(row[cols[column]]) || 0) === -1)
+        .map((row) => row[cols.id]));
+      const ageSentinels = sentinelOf('age');
+      const instabSentinels = sentinelOf('instab');
+      const measuredAge = (context.facetIndex || [])
+        .map((row) => Number(row[cols.age]) || 0).filter((v) => v >= 0);
+      const measuredInstab = (context.facetIndex || [])
+        .map((row) => Number(row[cols.instab]) || 0).filter((v) => v >= 0);
+      const probes = [
+        ['age<30', ageSentinels], ['age<=30', ageSentinels], ['age>=0', ageSentinels],
+        ['age>0', ageSentinels], ['age=0', ageSentinels], ['age=-1', ageSentinels],
+        ['age<0', ageSentinels], ['instab<0.5', instabSentinels], ['instab>=0', instabSentinels],
+      ];
+      const leaked = [];
+      for (const [q, sentinels] of probes) {
+        const out = runQuery(context.facetIndex, compileQuery(q), manifest.indexColumns);
+        for (const id of out.ids) {
+          if (sentinels.has(id)) leaked.push(`${q} matched #${id} (${q.startsWith('instab') ? 'instab' : 'age'} -1)`);
+        }
+      }
+      // Measured arm: the predicate still answers for a value it can see.
+      // `age>=0` must keep every measured-age row and no age-sentinel one;
+      // `instab>=0` likewise for instability.
+      const young = measuredAge.filter((v) => v < 30).length;
+      const nonNeg = runQuery(context.facetIndex, compileQuery('age>=0'), manifest.indexColumns);
+      const measuredOk = nonNeg.count === measuredAge.length &&
+        [...nonNeg.ids].every((id) => cellOf(id, 'age') >= 0);
+      const instabNonNeg = runQuery(context.facetIndex, compileQuery('instab>=0'), manifest.indexColumns);
+      const instabOk = instabNonNeg.count === measuredInstab.length &&
+        [...instabNonNeg.ids].every((id) => cellOf(id, 'instab') >= 0);
+      // Sort arm (age column): age-sentinels last in both directions over the
+      // age-measured prefix, which must itself be ordered.
+      const asc = runQuery(context.facetIndex, compileQuery('sort:age:asc'), manifest.indexColumns).order;
+      const desc = runQuery(context.facetIndex, compileQuery('sort:age'), manifest.indexColumns).order;
+      const sortOk = (() => {
+        const measuredPrefix = (order) => order.filter((id) => !ageSentinels.has(id));
+        const agesAsc = measuredPrefix(asc).map((id) => cellOf(id, 'age'));
+        const agesDesc = measuredPrefix(desc).map((id) => cellOf(id, 'age'));
+        const ascSorted = agesAsc.every((v, i) => i === 0 || agesAsc[i - 1] <= v);
+        const descSorted = agesDesc.every((v, i) => i === 0 || agesDesc[i - 1] >= v);
+        const tailAsc = asc.slice(asc.length - ageSentinels.size);
+        const tailDesc = desc.slice(desc.length - ageSentinels.size);
+        return ascSorted && descSorted &&
+          [...tailAsc].every((id) => ageSentinels.has(id)) &&
+          [...tailDesc].every((id) => ageSentinels.has(id));
+      })();
+      // Sort arm (instab column): sentinels last under asc as well, so the
+      // guard is exercised on the column this city actually carries it in.
+      const instabAsc = runQuery(context.facetIndex, compileQuery('sort:instab:asc'), manifest.indexColumns).order;
+      const instabSortOk = (() => {
+        const measuredPrefix = instabAsc.filter((id) => !instabSentinels.has(id));
+        const vals = measuredPrefix.map((id) => cellOf(id, 'instab'));
+        const sorted = vals.every((v, i) => i === 0 || vals[i - 1] <= v);
+        const tail = instabAsc.slice(instabAsc.length - instabSentinels.size);
+        return sorted && [...tail].every((id) => instabSentinels.has(id));
+      })();
+      check('query-unmeasured-sentinel',
+        leaked.length === 0 && measuredOk && instabOk && sortOk && instabSortOk,
+        leaked.length ? `sentinel leaked: ${leaked.slice(0, 3).join('; ')}` :
+          `${ageSentinels.size} age-unmeasured, ${measuredAge.length} age-measured (${young} under 30d); ` +
+          `${instabSentinels.size} instab-unmeasured, ${measuredInstab.length} measured; ` +
+          `age>=0=${nonNeg.count}, instab>=0=${instabNonNeg.count}, sorts keep sentinels last`);
+    }
+
     // The three legend layers that used to be numbers with no form. A layer
     // nothing qualifies for is not built at all -- the city does not create an
     // empty InstancedMesh to prove a layer exists. So the invariant is: the row

@@ -834,7 +834,7 @@ export class Inspector {
     // -- People -----------------------------------------------------------------
     const people = [];
     if (b.firstAuthor !== undefined && b.firstAuthor >= 0) {
-      people.push(fact('Built by', this._name(b.firstAuthor), flags.age || b.ageDays ? `first commit ${beforeHead(b.ageDays)}` : 'author of its first commit'));
+      people.push(fact('Built by', this._name(b.firstAuthor), (flags.age && b.ageDays >= 0) ? `first commit ${beforeHead(b.ageDays)}` : 'author of its first commit'));
     }
     if (b.lastAuthor !== undefined && b.lastAuthor >= 0) {
       const message = b.lastMessage >= 0 ? source.s(b.lastMessage) : '';

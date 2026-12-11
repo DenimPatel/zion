@@ -95,6 +95,28 @@ const DERIVED = {
   deep: { column: 'depth', test: (v) => v >= 5 },
 };
 
+// Columns whose `-1` means "not measured", not a measurement. The emitter
+// publishes `-1` for a signal it never computed -- age on a single-birth-date
+// repo (`flags.age` off), instability on a file with no imports either way,
+// ageImpact when either half is unmeasured -- and every other consumer already
+// treats it that way (`b.instability >= 0`, `b.ageDays >= 0`, cohesion `=== -1`).
+// A numeric comparison must do the same: `-1 < 30` is true, so without this
+// guard an unmeasured file answers "born within 30 days", the exact claim the
+// sentinel exists to stop, and `sort:age:asc` ranks it youngest. A guard on
+// the column, not the word, so every spelling (`age`, and any future alias of
+// these) inherits it. Columns NOT listed keep comparing exactly as before --
+// `trend`'s `-1` is "cooling" and `delta`'s negatives are real shrinkage, so
+// they are measurements.
+// (`ageImpact` has no NUMERIC word today; it is listed so the discipline is
+// complete if one is ever added, and so `sort:` on it -- which reads NUMERIC
+// too -- would inherit the same guard.)
+const UNMEASURED_COLUMNS = new Set(['age', 'instab', 'ageImpact']);
+
+/** True when this cell carries the "not measured" sentinel, not a number. */
+function isUnmeasured(column, cell) {
+  return UNMEASURED_COLUMNS.has(column) && cell === -1;
+}
+
 // Numeric comparisons: `loc>500`, `cx>=15`, `fanin>10`. The key is the query
 // word, the value the index.json column it reads. A word here whose column the
 // index does not carry is DRIFT, not an old city: `assertQueryColumns` below
@@ -370,10 +392,18 @@ function compileTerm(term, context) {
   if (cmpMatch && NUMERIC[cmpMatch[1].toLowerCase()]) {
     const [, field, op, valueText] = cmpMatch;
     const value = Number(valueText);
-    const idx = context.col[NUMERIC[field.toLowerCase()]];
+    const column = NUMERIC[field.toLowerCase()];
+    const idx = context.col[column];
     predicate = (row) => {
       if (idx === undefined) return false;
       const cell = Number(row[idx]) || 0;
+      // The sentinel answers no numeric question -- not even `age=-1` or
+      // `age<0`, which before this guard matched every unmeasured row as
+      // though `-1` were a measured age of minus one day. Negation is the
+      // complement (`compileTerm` wraps this predicate), so `-age<30` still
+      // means "not (measured and under 30)" and keeps unmeasured rows, as a
+      // negation should.
+      if (isUnmeasured(column, cell)) return false;
       switch (op) {
         case '>': return cell > value;
         case '<': return cell < value;
@@ -709,7 +739,18 @@ function orderMatches(matches, order, col, score) {
   const idx = col[order.column];
   if (idx === undefined) return matches;
   const value = (row) => Number(row[idx]) || 0;
-  return matches.slice().sort((a, b) => (dir * (value(b) - value(a))) || byId(a, b));
+  // Unmeasured rows sort last in BOTH directions: they have no measured value
+  // to rank by, so ranking `-1` as a number puts them first under `asc`
+  // (youngest) and indistinguishable from the oldest measured row under
+  // `desc`. Measured rows keep byte-identical order -- the guard only fires
+  // when a sentinel is present, and ties among sentinels still break by id.
+  const unmeasured = (row) => isUnmeasured(order.column, value(row));
+  return matches.slice().sort((a, b) => {
+    const au = unmeasured(a);
+    const bu = unmeasured(b);
+    if (au !== bu) return au ? 1 : -1;
+    return (dir * (value(b) - value(a))) || byId(a, b);
+  });
 }
 
 /**
