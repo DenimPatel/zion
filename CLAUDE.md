@@ -42,7 +42,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (687 tests in 24 modules, stdlib only, no test runner dependency):
+Tests (691 tests in 24 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -389,7 +389,10 @@ and the zombie and revert marks;
   street-name pairing, all arrive computed. The viewer *draws* `manifest.harbour` (`city.js::_addHarbour`) and
   *resolves* `manifest.streetNames` (`labels.js`); it must never re-derive placement from `bounds` or the
   district list, or the plan view and the 3D quay will disagree. `manifest.orientation` is ids and string-table
-  indices only, never paths, so a locked city can render its structure with the names withheld.
+  indices only, never paths, so a locked city can render its structure with the names withheld. The
+  manifest's exact top-level key set is pinned by
+  `tests/test_emit.py::ManifestShapeTests::test_build_manifest_key_set_is_pinned` — an additive key
+  updates that pin in the same commit.
 - The viewer's self-test must be able to fail loudly and completely. **A self-test that stops early with no
   failures is itself a failure**, so re-rendering after every check is not enough on its own: a run that
   reports three green verdicts and stops is indistinguishable from a run that proved three things.
@@ -419,7 +422,9 @@ and the zombie and revert marks;
   `emit.py`'s `FLAG2_*` block starting again at bit 0, with a matching entry in `facets.js::FLAG_BITS2` —
   **never into bit 31**, and never renumbering an existing bit. Python is authoritative: a bit it adds is legal
   in the browser before `facets.js` catches up, and a word with no bit matches nothing. The first 21 columns
-  are frozen and `test_emit` pins them.
+  are frozen and `test_emit` pins them (pinned by
+  `tests/test_emit.py::ManifestShapeTests::test_frozen_index_columns_are_pinned_verbatim`, with the
+  mutation sub-case `test_frozen_columns_pin_rejects_a_swap`).
 - `is:codeviolation` is an **accepted spelling** of `is:codes**, resolved through `facets.js::FLAG_ALIASES`
   before the bit is looked up — not a second bit, and deliberately kept out of `FLAG_BITS` so a mirror test
   counting `1 << N` counts bits rather than aliases. If the two ever disagree, the Python name wins.
