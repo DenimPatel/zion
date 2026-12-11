@@ -1711,7 +1711,7 @@ export class Inspector {
       fact('Logical lines', (district.logicalLoc || 0).toLocaleString(), district.rowsLoc ? `${district.rowsLoc.toLocaleString()} data rows besides (silos)` : undefined),
       fact('Documented', `${district.documented} of ${district.buildings}`, 'files where at least 10% of lines are documentation'),
       fact('Language', source.s(district.primaryLanguage)),
-      fact('Tallest', `${Math.round(district.skyline.maxHeight)} m`),
+      fact('Tallest', `${Math.round(((district.skyline || {}).maxHeight) || 0)} m`),
       fact('Town hall', district.hasReadme ? source.s(district.readmeRel) : 'none', district.hasReadme ? 'the README that explains this folder' : 'no README: nothing explains this folder to a newcomer'),
     ];
     this.metrics.append(section('What you’re looking at', overview));

@@ -704,7 +704,7 @@ function renderGuide() {
     p.textContent = 'Repo notes are encrypted. Press U and enter the passphrase to read them.';
     notes.append(p);
   } else {
-    for (const note of manifest.stats.notes || []) {
+    for (const note of ((manifest.stats || {}).notes || [])) {
       const p = document.createElement('p');
       p.textContent = state.source.s(note);
       notes.append(p);
@@ -1730,7 +1730,14 @@ function mainSequencePlot(manifest, rows, highlight = -1) {
   el('line', { x1: px(0), y1: py(1), x2: px(1), y2: py(0), class: 'ms-ideal' });
   el('text', { x: px(0.5), y: size - 3, 'text-anchor': 'middle', class: 'ms-axis' }, 'instability →');
   el('text', { x: 9, y: px(0.5), 'text-anchor': 'middle', class: 'ms-axis', transform: `rotate(-90 9 ${px(0.5)})` }, 'abstractness →');
-  const most = Math.max(1, ...rows.map(([id]) => (manifest.districts[id] || {}).buildings || 1));
+  // A loop, not a spread sum into Math.max: `rows` is one entry per district,
+  // and this plot is drawn during boot (via the Health tab), so an unbounded
+  // spread would RangeError on a large-enough city before it ever painted (#15).
+  let most = 1;
+  for (const [id] of rows) {
+    const buildings = (((manifest || {}).districts || [])[id] || {}).buildings || 1;
+    if (buildings > most) most = buildings;
+  }
   for (const [id, a, i, , zone] of rows) {
     const d = manifest.districts[id];
     const r = 2 + 4 * Math.sqrt(((d && d.buildings) || 1) / most);
@@ -2393,7 +2400,9 @@ function miniMapNavigate(x, z, how) {
     return;
   }
   const district = context.minimap && context.minimap.districtAt({ x, z });
-  const h = district ? district.skyline.maxHeight : 12;
+  const h = district && district.skyline && Number.isFinite(district.skyline.maxHeight)
+    ? district.skyline.maxHeight
+    : 12;
   if (how !== 'scrub') {
     teleportTo({ kind: 'point', x, z, h });
     return;
@@ -2550,18 +2559,22 @@ document.getElementById('guide-reset').addEventListener('click', resetKeys);
 
 function renderTitle() {
   const manifest = state.source.manifest;
-  const stats = manifest.stats;
+  // `stats`/`meta` ride the boot path (called unconditionally in `boot`), so a
+  // partial manifest must degrade to a blank subtitle rather than throw before
+  // the first frame (#15).
+  const stats = manifest.stats || {};
+  const meta = manifest.meta || {};
   document.getElementById('city-name').textContent = state.source.locked
     ? 'Zion — locked'
     : 'Zion';
-  const hidden = manifest.meta.noiseExcluded
-    ? ` · ${manifest.meta.noiseExcluded} ignored files hidden`
+  const hidden = meta.noiseExcluded
+    ? ` · ${meta.noiseExcluded} ignored files hidden`
     : '';
   document.getElementById('city-subtitle').textContent =
-    `${stats.fileCount.toLocaleString()} buildings · ` +
-    `${stats.districtCount} districts · ` +
-    `${stats.logicalLoc.toLocaleString()} logical lines${stats.rowsLoc ? ` · ${stats.rowsLoc.toLocaleString()} data rows` : ''} · ` +
-    `${Math.round(stats.docCoverage * 100)}% documented` +
+    `${(stats.fileCount || 0).toLocaleString()} buildings · ` +
+    `${stats.districtCount || 0} districts · ` +
+    `${(stats.logicalLoc || 0).toLocaleString()} logical lines${stats.rowsLoc ? ` · ${stats.rowsLoc.toLocaleString()} data rows` : ''} · ` +
+    `${Math.round((stats.docCoverage || 0) * 100)}% documented` +
     hidden;
 }
 
@@ -3463,7 +3476,7 @@ function syncAuthorSelects() {
 function fillAuthorSelect() {
   const selects = authorSelects();
   if (!selects.length) return;
-  const authors = (state.source.manifest.stats && state.source.manifest.stats.authors) || [];
+  const authors = (((state.source.manifest || {}).stats || {}).authors) || [];
   const options = [];
   for (const row of authors.slice(0, 60)) {
     const name = state.source.s(row.name);
@@ -4746,7 +4759,7 @@ function easeFov(dt) {
     fog.near = fog.userData.near + lift;
     fog.far = fog.userData.far + lift;
   }
-  const manifestFov = state.source.manifest && state.source.manifest.camera ? state.source.manifest.camera.fov : 60;
+  const manifestFov = state.source.manifest && state.source.manifest.camera && Number.isFinite(state.source.manifest.camera.fov) ? state.source.manifest.camera.fov : 60;
   const want = state.mode === 'top' ? context.top.fov : manifestFov;
   if (Math.abs(camera.fov - want) < 0.01) return;
   // The field of view eases toward the plan's; with reduced motion it is simply
@@ -4840,7 +4853,13 @@ function teleportTo(target) {
     point = { x: target.x, z: target.z, h: target.h || 12, size: target.size };
   } else {
     const [x, z, w, h] = target.district.rect;
-    point = { x: x + w / 2, z: z + h / 2, h: target.district.skyline.maxHeight, size: Math.max(w, h) };
+    const skyline = (target.district || {}).skyline || {};
+    point = {
+      x: x + w / 2,
+      z: z + h / 2,
+      h: Number.isFinite(skyline.maxHeight) ? skyline.maxHeight : 12,
+      size: Math.max(w, h),
+    };
   }
   context.cityHall.hide();
   document.body.classList.remove('hall-open');
@@ -6604,7 +6623,7 @@ async function runSelfTest() {
       const row = indexRowById().get(from);
       check('query-imports', Boolean(predicate && row && predicate(row)), `imports:${state.source.s(target[col.path])}`);
     }
-    const owner = manifest.stats.authors && manifest.stats.authors[0];
+    const owner = ((manifest.stats || {}).authors || [])[0];
     if (owner && flags.authorship) {
       const name = state.source.s(owner.name).split(' ')[0].toLowerCase();
       check('query-owner', (countFor(`owner:${name}`) || 0) > 0, `owner:${name}`);
@@ -7869,7 +7888,7 @@ async function runSelfTest() {
         context.flight.update(10);
         // Where does the view ray meet the ground the flight aimed at?
         const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-        const aimY = district.skyline.maxHeight * 0.4;
+        const aimY = ((district.skyline || {}).maxHeight || 0) * 0.4;
         const t = (aimY - camera.position.y) / (fwd.y || -1e-6);
         const hitX = camera.position.x + fwd.x * t;
         const hitZ = camera.position.z + fwd.z * t;
@@ -8361,7 +8380,16 @@ async function runSelfTest() {
 // ---------------------------------------------------------------------------
 
 function maxHeightOf(manifest) {
-  return Math.max(1, ...manifest.districts.map((d) => d.skyline.maxHeight));
+  // A loop, not a spread: `Math.max(1, ...districts)` throws RangeError once
+  // the city has enough districts to blow the argument stack, and a district
+  // with no skyline envelope (a partial manifest) must contribute nothing
+  // rather than take the whole boot down with a TypeError (#15).
+  let tallest = 1;
+  for (const district of (manifest && manifest.districts) || []) {
+    const height = district && district.skyline ? district.skyline.maxHeight : undefined;
+    if (Number.isFinite(height) && height > tallest) tallest = height;
+  }
+  return tallest;
 }
 
 /** The reader's notes, keyed by the repository's name once it is readable. */
@@ -8432,6 +8460,10 @@ async function boot() {
   const span = Math.max(bounds[2], bounds[3]);
   // A span-proportional radius would cover an entire 6.7 km city at once, so the
   // working set is bounded in metres and then capped by building count.
+  // `meta.buildingCount` sizes the resident set / whole-city load below, so a
+  // partial manifest without `meta` reads as Infinity-resident / streamed
+  // rather than throwing before the first frame (#15).
+  const buildingCount = (manifest.meta || {}).buildingCount;
   const near = Math.min(2500, Math.max(400, span * 0.2));
   context.streamer = new DistrictStreamer(state.source, {
     span,
@@ -8439,7 +8471,7 @@ async function boot() {
     far: near * 1.9,
     maxResident: state.maxResident
       ? state.maxResident
-      : manifest.meta.buildingCount > 20000
+      : buildingCount > 20000
         ? 20000
         : Infinity,
   });
@@ -8448,7 +8480,7 @@ async function boot() {
   context.overlay = new SelectionOverlay(THREE, scene);
 
   progress('placing buildings');
-  if (manifest.meta.buildingCount <= 600) {
+  if (buildingCount <= 600) {
     // Small enough to hold whole; streaming would only add latency.
     context.resident = await context.streamer.loadAll();
   } else {
@@ -8541,10 +8573,19 @@ async function boot() {
     event.currentTarget.blur();
   });
 
-  context.fly.setFromManifest(manifest.camera);
+  // A partial manifest (no `camera` block, or a non-finite field in it) must
+  // not write `undefined` into the projection and NaN every frame: read the
+  // block through the same guard `easeFov` already uses, and leave any field
+  // the manifest did not supply at the camera's own default (#15). The eye /
+  // target ride along under the same guard -- `setFromManifest` dereferences
+  // both, so it is only called when the block actually carries them.
+  const cameraSpec = manifest.camera || {};
+  if (Array.isArray(cameraSpec.eye) && Array.isArray(cameraSpec.target)) {
+    context.fly.setFromManifest(cameraSpec);
+  }
   context.orbit.frame(bounds);
-  camera.far = manifest.camera.far;
-  camera.fov = manifest.camera.fov;
+  if (Number.isFinite(cameraSpec.far)) camera.far = cameraSpec.far;
+  if (Number.isFinite(cameraSpec.fov)) camera.fov = cameraSpec.fov;
   camera.updateProjectionMatrix();
 
   renderGuide();

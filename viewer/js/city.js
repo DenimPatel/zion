@@ -4594,12 +4594,13 @@ export function createImpostors(THREE, manifest, residentIds) {
 
   missing.forEach((district, index) => {
     const [x, z, w, h] = district.rect;
-    const envelope = district.skyline.envelope || [10, 10];
+    const skyline = district.skyline || {};
+    const envelope = skyline.envelope || [10, 10];
     // One massing block standing in for the district's skyline: wide enough to
     // read as a block, tall enough to read as its tallest building.
     const width = Math.max(8, Math.min(w * 0.7, envelope[0] * 3));
     const depth = Math.max(8, Math.min(h * 0.7, envelope[1] * 3));
-    const height = Math.max(6, district.skyline.maxHeight * 0.85);
+    const height = Math.max(6, (Number.isFinite(skyline.maxHeight) ? skyline.maxHeight : 0) * 0.85);
     matrix.makeScale(width, height, depth);
     // On the district's own plinth, like the buildings it stands in for: an
     // impostor at `y = 0` was up to 0.42 m inside the plate of a nested folder,

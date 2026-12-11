@@ -372,7 +372,7 @@ export async function renderDistrict(source, id) {
     ['language', source.s(district.primaryLanguage)],
     ['test files', String(district.testFiles)],
     ['data files', String(district.dataFiles)],
-    ['tallest', `${Math.round(district.skyline.maxHeight)} m`],
+    ['tallest', `${Math.round(((district.skyline || {}).maxHeight) || 0)} m`],
     ['README', district.hasReadme ? (source.locked ? '(locked)' : source.s(district.readmeRel)) : 'none'],
   ];
   if (flags.authorship) rows.push(['mayor', source.locked ? '(locked)' : source.s(district.mayor) || 'unknown']);

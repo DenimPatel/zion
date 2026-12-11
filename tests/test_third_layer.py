@@ -596,5 +596,174 @@ class Flag2MirrorTests(unittest.TestCase):
             _flag2_from_facets(text)
 
 
+class BootManifestGuardTests(unittest.TestCase):
+    """Every unguarded manifest read on the boot path stays guarded (#15).
+
+    The boot path is `main.js::boot` plus what it calls before the first
+    frame: `maxHeightOf`, `rebuildCity`/`createImpostors`, `renderGuide`
+    (→ Health → `mainSequencePlot`) and `renderTitle`, and the sites the
+    viewer's own self-test reaches immediately after boot (`teleportTo` to a
+    district, tour `stopPlan`, minimap navigate, the district panels in
+    `detail.js`/`inspector.js`). A bare `manifest.camera.far` writes
+    `undefined` into the projection matrix on a partial manifest and NaNs
+    every frame; a bare `d.skyline.maxHeight` throws TypeError the same way;
+    and a spread into `Math.max` over an unbounded district/row list throws
+    RangeError once the city is large enough (#15 was filed for camera +
+    maxHeightOf; the inventory below is the full boot set, so a sibling
+    cannot regress while a filed site stays fixed). Placement is here, not
+    `test_architecture.py`, because this module already owns the
+    emit↔viewer mirror lane (`MirrorTests`, `Flag2MirrorTests`): it reads
+    whole viewer files and pins what the emitter writes against what the
+    viewer dereferences. `test_architecture.py` builds analyzer fixtures;
+    this pins the JS reader's side of the same wire format.
+    """
+
+    _FILES = ("main.js", "city.js", "tour.js", "detail.js", "inspector.js", "cameras.js")
+
+    def _viewer(self, name):
+        with open(os.path.join(ROOT, "viewer", "js", name), encoding="utf-8") as fh:
+            return fh.read()
+
+    @staticmethod
+    def _code(text):
+        # Strip comments so prose naming a bare read is not read as code.
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        text = re.sub(r"(?m)^\s*//.*$", "", text)
+        return re.sub(r"(?<!:)//[^\n]*", "", text)
+
+    def _all_code(self):
+        return {name: self._code(self._viewer(name)) for name in self._FILES}
+
+    def test_no_bare_camera_far_or_fov_assignment_remains(self):
+        main = self._all_code()["main.js"]
+        # The issue's prescribed shape: neither line is a bare assignment.
+        self.assertNotRegex(main, r"camera\.far\s*=\s*manifest\.camera\.far\b")
+        self.assertNotRegex(main, r"camera\.fov\s*=\s*manifest\.camera\.fov\b")
+        # And the guarded form it prescribes is present with a finite check, so
+        # a non-finite (or absent) field leaves the camera's own default alone.
+        self.assertRegex(main, r"const cameraSpec = manifest\.camera \|\| \{\};")
+        self.assertRegex(main, r"Number\.isFinite\(cameraSpec\.far\)")
+        self.assertRegex(main, r"Number\.isFinite\(cameraSpec\.fov\)")
+        # The precedent itself must stay finite-safe: `easeFov` eases toward
+        # the manifest fov every frame, so a non-finite one would NaN the
+        # projection even after boot left the field alone.
+        self.assertRegex(main, r"Number\.isFinite\(state\.source\.manifest\.camera\.fov\)")
+        # `setFromManifest` dereferences eye/target, so boot must not call it
+        # with a possibly-empty spec: the call stays behind the array guard.
+        self.assertRegex(main, r"Array\.isArray\(cameraSpec\.eye\) && Array\.isArray\(cameraSpec\.target\)")
+        self.assertRegex(main, r"context\.fly\.setFromManifest\(cameraSpec\)")
+        self.assertNotRegex(main, r"setFromManifest\(manifest\.camera\)")
+
+    def test_max_height_of_loops_without_spread_or_bare_skyline(self):
+        main = self._all_code()["main.js"]
+        start = main.index("function maxHeightOf(manifest) {")
+        body = main[start : main.index("\n}", start) + 2]
+        self.assertNotIn("...", body, "maxHeightOf must not spread an unbounded district list into Math.max")
+        self.assertNotRegex(body, r"(?<![\w.])d\.skyline\.maxHeight\b")
+        self.assertRegex(body, r"for \(const district of")
+        self.assertRegex(body, r"Number\.isFinite\(height\)")
+        # district.skyline may only be read behind its own guard on this line.
+        self.assertRegex(body, r"district && district\.skyline \? district\.skyline\.maxHeight")
+
+    def test_every_formerly_bare_skyline_site_is_guarded(self):
+        code = self._all_code()
+        # Each entry: (file, the guarded shape that must be present). A bare
+        # `district.skyline.maxHeight` / `target.district.skyline.maxHeight`
+        # with no `skyline ||` / guard on the same statement fails below.
+        guarded_shapes = {
+            "main.js": [
+                r"district && district\.skyline && Number\.isFinite\(district\.skyline\.maxHeight\)",
+                r"const skyline = \(target\.district \|\| \{\}\)\.skyline",
+                r"\(\(district\.skyline \|\| \{\}\)\.maxHeight",
+            ],
+            "tour.js": [
+                r"const skyline = \(district \|\| \{\}\)\.skyline",
+                r"Number\.isFinite\(skyline\.maxHeight\)",
+            ],
+            "city.js": [
+                r"const skyline = district\.skyline \|\| \{\};",
+                r"Number\.isFinite\(skyline\.maxHeight\)",
+            ],
+            "detail.js": [r"\(\(district\.skyline \|\| \{\}\)\.maxHeight\)"],
+            "inspector.js": [r"\(\(district\.skyline \|\| \{\}\)\.maxHeight\)"],
+        }
+        for name, shapes in guarded_shapes.items():
+            for shape in shapes:
+                self.assertRegex(code[name], shape, f"{name} lost its skyline guard: {shape}")
+        # No unguarded statement remains anywhere in the boot set: every
+        # `.skyline.maxHeight` read is either behind `skyline &&` / a filter
+        # guard, or through a `(…skyline || {})` local. The grade-mast filter
+        # (`d.skyline &&`) is the guard for its own loop body below it, so the
+        # window for that one reaches back to the filter line; every other
+        # site must carry its guard on its own statement.
+        allowed = (
+            r"(?:skyline &&|d\.skyline &&|district\.skyline \?|Number\.isFinite\(|\(\(district\.skyline \|\|)"
+        )
+        for name, text in code.items():
+            for match in re.finditer(r"\.skyline\.maxHeight", text):
+                window = text[max(0, match.start() - 90) : match.start()]
+                if re.search(r"district\.score / 100", window):
+                    # The grade-mast loop body: its filter ~620 chars above
+                    # is the guard, so the window reaches back to that line.
+                    self.assertRegex(
+                        text[max(0, match.start() - 700) : match.start()],
+                        r"d\.skyline && d\.skyline\.maxHeight > 0",
+                        f"{name}: grade-mast read lost its filter guard",
+                    )
+                    continue
+                self.assertRegex(
+                    window, allowed,
+                    f"{name}: unguarded .skyline.maxHeight near ...{window[-60:]!r}",
+                )
+
+    def test_boot_spreads_over_unbounded_lists_are_looped(self):
+        code = self._all_code()
+        # mainSequencePlot sizes its dots from one row per district; it is
+        # drawn at boot via renderGuide -> renderHealth.
+        main = code["main.js"]
+        start = main.index("function mainSequencePlot(")
+        body = main[start : main.index("\n  return svg;", start)]
+        self.assertNotRegex(body, r"Math\.max\(1, \.\.\.rows\.map")
+        self.assertRegex(body, r"for \(const \[id\] of rows\)")
+        # renderTitle reads stats/meta unconditionally at boot.
+        start = main.index("function renderTitle() {")
+        body = main[start : main.index("\n}", start) + 2]
+        self.assertRegex(body, r"const stats = manifest\.stats \|\| \{\}")
+        self.assertRegex(body, r"const meta = manifest\.meta \|\| \{\}")
+        self.assertRegex(body, r"meta\.noiseExcluded")
+        self.assertNotRegex(body, r"(?<![\w.])manifest\.meta\.noiseExcluded")
+        # boot() sizes the resident set from meta.buildingCount before any
+        # frame: a partial manifest without meta must not throw there.
+        self.assertRegex(main, r"const buildingCount = \(manifest\.meta \|\| \{\}\)\.buildingCount;")
+        self.assertNotRegex(main, r"manifest\.meta\.buildingCount")
+        # renderGuide (boot) reads stats.notes, and the self-test reads
+        # stats.authors: both must survive a manifest with no stats block.
+        self.assertRegex(main, r"\(\(manifest\.stats \|\| \{\}\)\.notes \|\| \[\]\)")
+        self.assertRegex(main, r"\(\(manifest\.stats \|\| \{\}\)\.authors \|\| \[\]\)\[0\]")
+        self.assertNotRegex(main, r"manifest\.stats\.(notes|authors)\b")
+
+    def test_finished_guards_the_emitter_already_guarantees_stay(self):
+        """Presence-guarded additive keys are not re-derived (#15 scope).
+
+        `manifest.harbour`/`streetNames` are drawn/resolved, never derived:
+        `_addHarbour` returns early without slots and the street plates and
+        labels read `manifest.streetNames || []`. Pin that they stay guarded
+        (and stay draws, not derivations from bounds/district lists).
+        """
+        city = self._code(self._viewer("city.js"))
+        labels = self._code(self._viewer("labels.js"))
+        self.assertRegex(city, r"if \(!harbour \|\| !harbour\.slots")
+        self.assertRegex(city, r"const pairs = manifest\.streetNames \|\| \[\];")
+        self.assertRegex(labels, r"manifest\.streetNames \|\| \[\]")
+        # Bounds are bare-but-safe: the emitter always writes bounds
+        # (`emit.py` manifest literal), so city.js/main.js destructuring them
+        # is proven, not hopeful. Pin the emitter side so the proof has a
+        # load-bearing half.
+        with open(os.path.join(ROOT, "analyzer", "emit.py"), encoding="utf-8") as fh:
+            emit = fh.read()
+        self.assertIn('"bounds": [', emit)
+        self.assertIn('"camera": _camera(', emit)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1051,7 +1051,8 @@ export class Tour {
     const stops = districts.map((district) => {
       const [x, z, w, h] = district.rect;
       const span = Math.max(w, h);
-      const height = Math.max(24, district.skyline.maxHeight);
+      const skyline = (district || {}).skyline || {};
+      const height = Math.max(24, Number.isFinite(skyline.maxHeight) ? skyline.maxHeight : 0);
       return {
         district,
         eye: [x + w / 2 - span * 0.42, height * 1.35 + 18, z + h / 2 + span * 0.5],
