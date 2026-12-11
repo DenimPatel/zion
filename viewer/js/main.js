@@ -3333,12 +3333,26 @@ function setFilterText(query) {
 function setupDetailOverlay() {
   const overlay = document.getElementById('detail-overlay');
   const close = document.getElementById('detail-overlay-close');
-  if (close) close.addEventListener('click', () => { overlay.hidden = true; });
+  // Invoker tracked here in the palette's shape (`invoker`, palette.js open/close):
+  // the element that had focus when the overlay opened is what Esc (and the ×
+  // button) hand focus back to. The × is the first focusable inside, so close()
+  // moves focus INTO the overlay like the inspector does on open. Reused close
+  // path for BOTH the button and `case 'Escape'` (#13), so the two cannot drift.
+  let restore = null;
+  const closeDetailOverlay = () => {
+    overlay.hidden = true;
+    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    restore = null;
+  };
+  context.closeDetailOverlay = closeDetailOverlay;
+  if (close) close.addEventListener('click', closeDetailOverlay);
   if (context.inspector) {
     context.inspector.onOpenDetail = (kind, id) => {
       if (!overlay) return;
       resetDetailPanel();
+      restore = document.activeElement;
       overlay.hidden = false;
+      if (close) close.focus();
       const render = kind === 'building' ? renderBuilding : renderDistrict;
       render(state.source, id).catch((error) => {
         document.getElementById('detail-title').textContent = `Could not load: ${error.message}`;
@@ -4996,6 +5010,100 @@ document.getElementById('lit').addEventListener('input', (event) => {
 // Input
 // ---------------------------------------------------------------------------
 
+/**
+ * One Esc closes ONE layer, topmost first (#13): interior (its own mode) >
+ * detail-overlay > vault > inspector > cityHall+tour. The palette never
+ * reaches here -- palette.js `_key` is document-level while open, stops
+ * propagation and closes itself first (#140) -- so there is no double-binding
+ * and no second keydown site claims it. Likewise narrower Esc sites are
+ * scoped to their own field and stop propagation before this handler: the
+ * filter input (`setupFilterAndLens`, clears the query) and the two
+ * passphrase fields below. The inspector has NO Esc site of its own any
+ * more: its window listener used to fire on the same keydown as this ladder
+ * and closed the layer beneath (stacked detail-over-inspector lost both
+ * panels to one Esc), so closing is owned here alone, and the metrics
+ * stopper in inspector.js exempts Escape so the keydown from the note
+ * field reaches the `typing` gate below, which likewise exempts Escape
+ * (every other typed key still never moves the camera). CityHall/tour
+ * keep their existing combined behaviour as the bottom layer. Factored as
+ * a function because two of the layers live inside text fields where the
+ * global handler below early-returns on `typing`: the vault passphrase and
+ * the detail passphrase are INPUTs, so Esc from inside them would strand
+ * the panel open exactly once a reader had begun to type. Both get a
+ * capture-phase site here (below) that calls this function for their own
+ * layer only -- and stops propagation, or the exempt global handler below
+ * would fire the ladder a second time for the layer beneath. Returns true
+ * when a layer closed.
+ */
+function closeTopEscapeLayer(target, event) {
+  // The default ladder stamps the event it consumed, so no second site can
+  // fire on the same keydown (§13r). The passphrase sites pass their own
+  // layer and stop propagation instead; the stamp is belt-and-braces for
+  // any future site that forgets.
+  if (target === undefined && event) {
+    if (event.__zionEscapeHandled) return false;
+    event.__zionEscapeHandled = true;
+  }
+  if (target === 'interior') {
+    if (state.mode !== 'interior') return false;
+    exitInterior();
+    return true;
+  }
+  if (target === 'detail-overlay') {
+    if (document.getElementById('detail-overlay').hidden) return false;
+    context.closeDetailOverlay();
+    return true;
+  }
+  if (target === 'vault') {
+    if (document.getElementById('vault').hidden) return false;
+    document.getElementById('vault').hidden = true;
+    const restore = context.vaultRestore;
+    context.vaultRestore = null;
+    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    return true;
+  }
+  if (target === 'inspector') {
+    if (document.getElementById('inspector').hidden) return false;
+    context.inspector.hide();
+    return true;
+  }
+  if (state.mode === 'interior') {
+    exitInterior();
+    return true;
+  }
+  if (closeTopEscapeLayer('detail-overlay')) return true;
+  if (closeTopEscapeLayer('vault')) return true;
+  if (closeTopEscapeLayer('inspector')) return true;
+  context.cityHall.hide();
+  document.body.classList.remove('hall-open');
+  context.tour.stopTour();
+  setPrompt('');
+  return true;
+}
+
+// Esc from inside the two passphrase fields: capture-phase, scoped to the
+// field's own panel, running before any stopPropagation below it (the
+// inspector metrics stopper, the guide's, the selects') and before the
+// `typing` early-return in the global handler. The stopPropagation is what
+// keeps ONE Esc to ONE layer: the global handler below exempts Escape from
+// its typing gate, so without it the ladder would fire again here and close
+// the layer beneath (the §13r stacked defect, second instance). The typed
+// value is kept -- hiding the panel does not clear the input, and the city
+// stays locked until `attemptUnlock` succeeds; Esc is the same
+// non-destructive hide the boot path's `hidden=false` reverses, nothing more.
+document.getElementById('vault-passphrase').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    closeTopEscapeLayer('vault');
+  }
+}, true);
+document.getElementById('detail-passphrase').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    closeTopEscapeLayer('detail-overlay');
+  }
+}, true);
+
 window.addEventListener('keydown', async (event) => {
   const target = event.target;
   // Go to anything: Ctrl/Cmd+K from anywhere, or / when not typing.
@@ -5006,7 +5114,15 @@ window.addEventListener('keydown', async (event) => {
     else context.palette.open();
     return;
   }
-  if (typing) return;
+  if (typing) {
+    // Esc is exempt: it is the way OUT of a text field, and the ladder below
+    // closes exactly one layer and nothing else (the switch's own cases all
+    // `break`, and orbit keys return false for Escape). Without this the
+    // note-field Esc documented by `escape-closes-inspector` strands: the
+    // metrics stopper lets it bubble, and it dies here. Every other key keeps
+    // the old rule -- typing never moves the camera.
+    if (event.code !== 'Escape') return;
+  }
 
   // Any deliberate movement hands control back to the player.
   const MOVEMENT_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space']);
@@ -5071,6 +5187,10 @@ window.addEventListener('keydown', async (event) => {
       break;
     case 'KeyU':
       if (context.vault && context.vault.encrypted) {
+        // Invoker for the vault, palette-shaped: whatever had focus when U
+        // summoned it is what Esc hands focus back to (#13). A boot-time vault
+        // (locked city, main.js boot) has no invoker; Esc then falls to body.
+        context.vaultRestore = document.activeElement;
         document.getElementById('vault').hidden = false;
         document.getElementById('vault-passphrase').focus();
       }
@@ -5086,14 +5206,7 @@ window.addEventListener('keydown', async (event) => {
       if (state.mode === 'interior') context.interior.nextFloor(1);
       break;
     case 'Escape':
-      if (state.mode === 'interior') {
-        exitInterior();
-      } else {
-        context.cityHall.hide();
-        document.body.classList.remove('hall-open');
-        context.tour.stopTour();
-        setPrompt('');
-      }
+      closeTopEscapeLayer(event);
       break;
     default:
       break;

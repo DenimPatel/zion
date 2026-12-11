@@ -670,9 +670,20 @@ export class Inspector {
       const folder = event.target.closest('[data-district]');
       if (folder && this.onDistrict) this.onDistrict(Number(folder.dataset.district));
     });
-    this.metrics.addEventListener('keydown', (event) => event.stopPropagation());
-    window.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') this.hide();
+    // The metrics stopper keeps keystrokes inside the notes from reaching the
+    // global shortcuts -- and lets Esc through (#13). Esc from the note field
+    // bubbles to the one Escape ladder in main.js (`closeTopEscapeLayer`),
+    // which owns closing: with the detail overlay stacked over this panel, one
+    // Esc must close the overlay only and leave the inspector open beneath it
+    // (and the reverse for the other stacks). A second, inspector-local Esc
+    // site on the same keydown closed both layers at once -- the window
+    // listener that used to sit here, plus the ladder, both fired -- so this
+    // stopper now exempts Escape and this file has NO window listener of its
+    // own. The ladder reaches the inspector exactly as `hide()` does; its
+    // wrapper (`wireInspectorAccessibility`) restores the opener's focus.
+    this.metrics.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') return;
+      event.stopPropagation();
     });
   }
 

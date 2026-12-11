@@ -1609,6 +1609,154 @@ class PaletteTrapTests(unittest.TestCase):
         )
 
 
+class EscapeClosesPanelsTests(unittest.TestCase):
+    """#13 (IMP-064): Esc must close every open full-cell panel, one layer at
+    a time, restoring focus to the opener.
+
+    The issue prescribes extracting the `case 'Escape':` block and asserting
+    it holds `detail-overlay`, `vault` and `inspector`. The handler factored
+    out to `closeTopEscapeLayer` (one function, three call sites: the global
+    case, the vault-passphrase capture site, the detail-passphrase capture
+    site), so the pin extracts that function's body -- the block the case
+    now delegates to -- and asserts the same three ids in it, plus the
+    focus-restore tokens the acceptance requires. The palette is NOT in the
+    ladder: palette.js `_key` is document-level, stops propagation and
+    closes itself first (#140), and is pinned by `PaletteTrapTests` above.
+    Closing is owned by the ladder alone (#13r): the inspector's old
+    window listener fired on the same keydown and took the layer beneath,
+    so stacked detail-over-inspector lost both panels to one Esc and focus
+    landed on `panels-toggle` instead of the detail invoker. The pin
+    therefore also holds the single-owner shape: no Escape listener in
+    inspector.js, the metrics exemption lets Esc bubble, the global
+    handler exempts Escape from its typing gate, and the passphrase
+    capture sites stop propagation (so the exempt global handler cannot
+    fire the ladder a second time for the layer beneath). The ladder
+    stamps the event it consumed as a final guard.
+
+    The behavioural proof is the Playwright keyboard probe quoted on #13
+    and #13r (open each panel -- and the stacked pair -- Esc closes one
+    layer, focus restored to that layer's invoker); this pin holds the
+    binding shape so a revert to the interior/CityHall/tour-only case, or
+    to a second independent Esc site, fails without a browser. The
+    stranded-Esc sites are pinned too: the inspector metrics stopper must
+    exempt Escape, and both passphrase fields must have a capture-phase
+    site (the global handler early-returns on `typing`, so without them
+    Esc dies inside the very fields it must close).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.inspector = read_text(os.path.join(ROOT, "viewer", "js", "inspector.js"))
+        # Extract the Escape ladder the global case delegates to. At base
+        # (pre-#13) there is no such function; the empty ladder then fails
+        # every assertion below on its own terms rather than on the import.
+        i = self.main.find("function closeTopEscapeLayer")
+        if i == -1:
+            self.ladder = ""
+            return
+        j = self.main.index("{", i)
+        depth = 0
+        k = j
+        # Brace-balanced, string/comment-blind like derive_self_test's scan is
+        # NOT needed here: the function body holds no braces inside strings
+        # before its end. Stop at the matching close.
+        while k < len(self.main):
+            c = self.main[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        self.ladder = self.main[i:k + 1]
+
+    def test_escape_ladder_handles_detail_vault_inspector(self):
+        for token in ("detail-overlay", "vault", "inspector"):
+            self.assertIn(token, self.ladder,
+                          f"closeTopEscapeLayer must handle {token} (#13)")
+        self.assertIn("case 'Escape':", self.main, "the global Escape case is gone (#13)")
+        self.assertIn("closeTopEscapeLayer(event)", self.main,
+                      "case 'Escape' must delegate to the ladder (#13r)")
+        self.assertIn("__zionEscapeHandled", self.ladder,
+                      "the ladder must stamp the event it consumed (#13r)")
+
+    def test_each_layer_restores_focus_to_its_invoker(self):
+        # detail-overlay: closeDetailOverlay restores the tracked invoker, and
+        # opening moves focus in (the × button), palette/inspector-shaped.
+        self.assertIn("context.closeDetailOverlay", self.main,
+                      "detail overlay must expose its close path (#13)")
+        oi = self.main.index("const closeDetailOverlay")
+        self.assertIn("restore.focus", self.main[oi:oi + 900],
+                      "closeDetailOverlay must restore focus (#13)")
+        self.assertIn("restore = document.activeElement", self.main[oi:oi + 2000],
+                      "detail overlay must track its invoker (#13)")
+        # vault: KeyU records the invoker; the ladder restores it on close.
+        self.assertIn("context.vaultRestore = document.activeElement", self.main,
+                      "KeyU must record the vault invoker (#13)")
+        self.assertIn("restore.focus", self.ladder,
+                      "the vault close must restore focus (#13)")
+        # inspector: its hide() wrapper in wireInspectorAccessibility restores.
+        self.assertIn("restore.focus", self.main[self.main.index("function wireInspectorAccessibility"):][:1800],
+                      "inspector hide must restore focus (#13)")
+
+    def test_stacked_escape_closes_one_layer_at_a_time(self):
+        # The §13r defect: inspector.js owned a second, independent window
+        # Esc site that fired on the same keydown as the ladder, so a stacked
+        # detail-over-inspector lost BOTH panels to one Esc and focus went to
+        # `panels-toggle` instead of the detail invoker. The single-owner
+        # shape below is what makes one Esc close the topmost layer only:
+        # detail Esc restores `#inspector-open-detail`, a second Esc closes
+        # the inspector and restores its own invoker.
+        self.assertNotIn("window.addEventListener('keydown'",
+                         self.inspector,
+                         "inspector.js must not own a window Esc listener (#13r)")
+        self.assertNotIn("window.addEventListener(\"keydown\"",
+                         self.inspector,
+                         "inspector.js must not own a window Esc listener (#13r)")
+        # The metrics stopper exempts Escape by letting it BUBBLE to the
+        # ladder -- it must not stop it and must not hide from here either,
+        # or the note field closes the inspector beneath an open overlay.
+        mi = self.inspector.index("this.metrics.addEventListener('keydown'")
+        handler = self.inspector[mi:mi + 900]
+        self.assertIn("event.key === 'Escape'", handler,
+                      "metrics keydown must exempt Escape (#13r)")
+        self.assertNotIn("this.hide()", handler,
+                         "the metrics exemption must bubble to the ladder, not hide here (#13r)")
+        # The global handler exempts Escape from its typing gate, or the
+        # bubbled note-field Esc dies there (the flipped capture-log check).
+        gi = self.main.index("window.addEventListener('keydown'")
+        gate = self.main[gi:gi + 1200]
+        self.assertIn("event.code !== 'Escape'", gate,
+                      "the typing gate must exempt Escape (#13r)")
+        # The passphrase capture sites stop propagation, or the exempt
+        # global handler fires the ladder again for the layer beneath.
+        for field in ("vault-passphrase", "detail-passphrase"):
+            fi = self.main.index(f"getElementById('{field}').addEventListener('keydown'")
+            site = self.main[fi:fi + 500]
+            self.assertIn("stopPropagation", site,
+                          f"{field} Esc site must stop propagation (#13r)")
+
+    def test_no_stranded_escape_sites(self):
+        # The inspector metrics stopper must exempt Escape, or Esc dies inside
+        # the note field (the capture-log non-closure this issue flips).
+        mi = self.inspector.index("this.metrics.addEventListener('keydown'")
+        handler = self.inspector[mi:mi + 900]
+        self.assertIn("event.key === 'Escape'", handler,
+                      "metrics keydown must exempt Escape (#13)")
+        self.assertNotIn("this.hide()", handler,
+                         "the metrics exemption no longer hides locally: the ladder owns it (#13r)")
+        # Both passphrase fields (INPUTs the global handler early-returns on)
+        # must have a capture-phase Escape site that stops propagation.
+        for field in ("vault-passphrase", "detail-passphrase"):
+            fi = self.main.index(f"getElementById('{field}').addEventListener('keydown'")
+            site = self.main[fi:fi + 500]
+            self.assertIn("Escape", site, f"{field} must handle Escape (#13)")
+            self.assertIn("true", site, f"{field} Escape site must be capture-phase (#13)")
+            self.assertIn("stopPropagation", site,
+                          f"{field} Escape site must stop propagation (#13r)")
+
+
 class TouchDragThresholdTests(unittest.TestCase):
     """#22 (IMP-073): a finger drag must look around, not scroll the page, and a
     finger tap must inspect. The pin holds the mechanism the behaviour probe
