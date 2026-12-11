@@ -42,7 +42,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (630 tests in 24 modules, stdlib only, no test runner dependency):
+Tests (634 tests in 24 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -308,9 +308,10 @@ and the zombie and revert marks;
 - A parser's *opinion* about the file must not move a building's height **silently**. `logical_loc` counts
   the lines of a file, not the lines the parser believes are interesting, so recovering from a broken construct
   normally only adds floors and documentation lines and changes `confidence`: `brace.py`'s unterminated `/*`
-  masks to EOF exactly as a terminated one masks its comment — measured, `logical_loc` 9 either way,
+  masks to EOF exactly as a terminated one masks its comment — measured, the comment-only pair reads
+  `logical_loc` 0 either way and the single-line-tail pair reads 3 either way,
   `confidence` `medium` → `low` — and `FLOOR_SPAN_CAP` bounds a floor's `end_line` without touching the line
-  count, which is computed from the file's own lines at `brace.py:509` before the floor walk runs. **The markdown
+  count, which is computed from the file's own lines at `brace.py:625` before the floor walk runs. **The markdown
   fence recovery is the reader that can move a height**, and only for a file whose abandoned tail
   carries a fence-looking line of its own: obeyed, that line is a line of code; recovered, it is structure.
   The height moves down by it, and the file says so — `confidence` drops to `"low"` and `parse_error` names the

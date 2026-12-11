@@ -463,6 +463,108 @@ class BraceScannerTests(unittest.TestCase):
         self.assertEqual(result.comment_lines, 2)
         self.assertEqual(result.logical_loc, 1)
 
+    def test_multiline_block_comment_interior_is_not_code(self):
+        """#128: every line a ``/* … */`` block covers is a comment line.
+
+        Hand table (lines = ``splitlines()``; logical = lines - blank -
+        comment, with a blank *inside* a block counted once as comment):
+
+        ===========================  =====  =======  =======
+        fixture                      lines  logical  comment
+        ===========================  =====  =======  =======
+        ``/*a`` / ``b`` / ``c*/`` / ``function f(){}``
+                                   4        1        3   (filed: 3/1)
+        ``/*a`` / ``b*/`` / code     3        1        2   (filed: 2/1)
+        ``/*a`` / blank / ``c*/`` / code
+                                   4        1        3   (blank not double-counted)
+        ``/*a`` / blank / blank / ``c*/`` / code
+                                   5        1        4
+        ===========================  =====  =======  =======
+
+        The carry mirrors ``markup.py``'s stylesheet ``inside_comment``
+        semantics; the stylesheet shape is pinned by ``StylesheetTests``
+        and re-asserted below so this change cannot move it silently.
+        """
+        cases = [
+            # (source, hand logical, hand comment_lines)
+            ("/*a\nb\nc*/\nfunction f(){}", 1, 3),
+            ("/*a\nb*/\nfunction f(){}", 1, 2),
+            ("/* one */\nfunction f(){}", 1, 1),
+            ("/*a\n\nc*/\nfunction f(){}", 1, 3),
+            ("/*a\n\n\nc*/\nfunction f(){}", 1, 4),
+            ("/*\n\n*/", 0, 3),  # comment-only file: interior blank once
+        ]
+        for source, logical, comment in cases:
+            with self.subTest(source=source):
+                result = parse_brace(source, "javascript")
+                self.assertEqual(result.logical_loc, logical)
+                self.assertEqual(result.comment_lines, comment)
+                self.assertEqual(result.doc_lines, comment)
+        # The filed counterexample, floors included: the function is on
+        # line 4 either way -- only its height accounting moved.
+        result = parse_brace("/*a\nb\nc*/\nfunction f(){}", "javascript")
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 4, 4)])
+        # Stylesheet (shared /* */ shape, separate reader): unchanged.
+        sheet = parse_text("s.css", "/*a\nb\nc*/\n.x { color: red; }\n")
+        self.assertEqual((sheet.logical_loc, sheet.comment_lines), (1, 3))
+        sheet = parse_text("s.css", "/*a\n\nc*/\n.x { color: red; }\n")
+        self.assertEqual((sheet.logical_loc, sheet.comment_lines), (1, 3))
+
+    def test_unterminated_block_masks_to_eof_like_terminated(self):
+        """CLAUDE invariant: an unterminated ``/*`` masks to EOF exactly as a
+        terminated one masks its comment -- same ``logical_loc`` for the
+        single-line-tail case, ``confidence`` demoted to ``"low"``.
+
+        Hand: 3 code lines + 1 comment line = logical 3, comment 1, both
+        ways; only the verdict differs.  And the comment-only pair with no
+        trailing newline: 3 lines, logical 0, comment 3, both ways.
+        """
+        terminated = "function first() {\n  return 1;\n}\n/* closes */\n"
+        unterminated = "function first() {\n  return 1;\n}\n/* never closes\n"
+        a = parse_brace(terminated, "javascript")
+        b = parse_brace(unterminated, "javascript")
+        self.assertEqual((a.logical_loc, a.comment_lines, a.confidence), (3, 1, "medium"))
+        self.assertEqual((b.logical_loc, b.comment_lines, b.confidence), (3, 1, "low"))
+        self.assertFalse(b.balanced)
+        self.assertIn("unterminated block comment", b.parse_error)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in a.floors],
+                         [(f.name, f.line, f.end_line) for f in b.floors])
+
+        a = parse_brace("/*a\nb\nc*/", "javascript")
+        b = parse_brace("/*a\nb\nc", "javascript")
+        self.assertEqual((a.logical_loc, a.comment_lines), (0, 3))
+        self.assertEqual((b.logical_loc, b.comment_lines), (0, 3))
+        self.assertEqual(b.confidence, "low")
+        self.assertFalse(b.balanced)
+
+    def test_block_comment_sharing_lines_with_code_keeps_the_code(self):
+        """A block that opens or closes on a code line does not eat the code.
+
+        Hand: ``x = 1; /*a`` / ``b`` / ``c*/ y = 2;`` -- lines 1 and 3 carry
+        code, line 2 is comment-only: logical 2, comment 1.  And a block
+        closing into code on the same line: ``/*a`` / ``b*/ function f(){}``
+        -- line 1 comment-only, line 2 code: logical 1, comment 1, floor
+        ``f`` on line 2.
+        """
+        result = parse_brace("x = 1; /*a\nb\nc*/ y = 2;", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (2, 1))
+        result = parse_brace("/*a\nb*/ function f(){}", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (1, 1))
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 2, 2)])
+
+    def test_final_line_comment_without_newline_is_counted(self):
+        """The last line has no ``\\n`` to flush it, but it is still a line.
+
+        Hand: ``// hi`` alone -- logical 0, comment 1.  Code then a trailing
+        ``//`` tail with no newline -- logical 1, comment 1.
+        """
+        result = parse_brace("// hi", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (0, 1))
+        result = parse_brace("function f(){}\n// tail", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (1, 1))
+
     def test_braces_inside_a_regex_literal_do_not_move_the_depth(self):
         """`s.replace(/{/g, "")` used to drop every later declaration.
 
