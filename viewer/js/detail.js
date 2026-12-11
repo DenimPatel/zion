@@ -373,7 +373,7 @@ export async function renderDistrict(source, id) {
   if (flags.authorship) rows.push(['mayor', source.locked ? '(locked)' : source.s(district.mayor) || 'unknown']);
   if (flags.churn) rows.push(['heat (recent activity)', `${Math.round((district.heat || 0) * 100)}% of scale`]);
   if (flags.age) rows.push(['new files', `${district.newFiles || 0} of ${district.buildings}`]);
-  if (flags.downtown) rows.push(['central business district', district.isCbd ? 'yes' : 'no']);
+  if (flags.centrality) rows.push(['central business district', district.isCbd ? 'yes' : 'no']);
   if (flags.imports) {
     rows.push(['afferent coupling (Ca)', `${district.ca || 0} file(s) elsewhere import something here`]);
     rows.push(['efferent coupling (Ce)', `${district.ce || 0} file(s) here import something elsewhere`]);

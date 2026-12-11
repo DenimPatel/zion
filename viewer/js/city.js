@@ -1259,7 +1259,7 @@ export function lensColour(THREE, source, lens, building, archetype, territoryAu
   if (lens === 'health') return out.set(HEALTH_COLOURS[healthSignal(building, manifest.flags || {})]);
   const author = authorTint ? source.s(building.author) : '';
   out.copy(tintFor(THREE, ARCHETYPE_COLORS[archetype] || 0x777777, author, author ? 0.45 : 0));
-  const downtownEligible = Boolean(manifest.flags && manifest.flags.downtown);
+  const downtownEligible = Boolean(manifest.flags && manifest.flags.centrality);
   if (downtownEligible && building.downtown) out.lerp(new THREE.Color(0x8fd6ff), 0.4);
   return out;
 }
@@ -1508,7 +1508,7 @@ export class CityMesh {
     const knowledgeEligible = option('knowledge', flag('knowledge'));
     const churnEligible = option('churn', flag('churn'));
     const ageEligible = option('age', flag('age'));
-    const downtownEligible = option('downtown', flag('downtown'));
+    const downtownEligible = option('downtown', flag('centrality'));
     const bugproneEligible = option('bugprone', flag('defects'));
     const codesEligible = option('codes', flag('codes'));
     // The two that were numbers with no form: a zombie's conjunction of age,

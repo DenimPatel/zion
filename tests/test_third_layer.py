@@ -427,6 +427,63 @@ class MirrorTests(unittest.TestCase):
         for entry_id in emit.LEGEND_SPEC_NO_LAYER:
             self.assertNotRegex(keys, rf"\n  {entry_id}: \{{")
 
+    def test_every_manifest_flag_the_viewer_reads_is_emitted(self):
+        """Every `manifest.flags.<key>` the viewer reads must be a key `RepoFlags.to_dict` emits (#129).
+
+        The viewer gates geometry on `manifest.flags` (`city.js` `flag(...)`/`lensColour`,
+        `detail.js` `flags.*`, `inspector.js`, `main.js`). `RepoFlags.to_dict()` is the
+        emitted key set (`emit.py:2051` writes it verbatim as `manifest.flags`). A read of a
+        key the emitter never writes is permanently falsy, so the layer it gates is dead on
+        every city while the legend beside it (driven by `emit.py::_enable_map`, which maps
+        `centrality` onto the `downtown` legend id) still claims it is on -- #129 read
+        `flags.downtown` in `city.js`/`detail.js` while the analyzer emits `centrality`.
+        This pins the same contract from the reader's side: scan the viewer for flag reads
+        and require each one to be emitted. Dynamic reads (`manifest.flags[name]`,
+        `flags[section.flag]`) are live keys only when their argument is a literal key set:
+        the `flag('...')` calls and the `HEALTH_SECTIONS` `flag: '...'` values are collected
+        here, and a non-literal dynamic read with no literal anywhere would leave the set
+        empty and fail the floor below rather than pass vacuous.
+        """
+        from analyzer.metrics import RepoFlags
+
+        emitted = set(RepoFlags().to_dict())
+        self.assertIn("centrality", emitted, "the downtown gating flag itself must be emitted")
+        viewer_dir = os.path.join(ROOT, "viewer", "js")
+        read = set()
+        for dirpath, _dirs, files in os.walk(viewer_dir):
+            for fname in files:
+                if not fname.endswith(".js"):
+                    continue
+                with open(os.path.join(dirpath, fname), encoding="utf-8") as fh:
+                    text = fh.read()
+                # Strip comments so prose naming a flag (`flags.churn` in a comment,
+                # `flags.to_dict()` at city.js:887) is not read as code.
+                text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+                text = re.sub(r"(?m)^\s*//.*$", "", text)
+                text = re.sub(r"(?<!:)//[^\n]*", "", text)
+                for match in re.finditer(r"\bflags\.([A-Za-z_][A-Za-z0-9_]*)", text):
+                    read.add(match.group(1))
+                for match in re.finditer(r"\bflag\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", text):
+                    read.add(match.group(1))
+                for match in re.finditer(r"\bflag:\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", text):
+                    read.add(match.group(1))
+        # `flags` on its own is also the name of the filter-help key list
+        # (main.js `flags.filter(...)`) and of the index `flags` bitmask
+        # column; neither is a manifest read. The filter-help list's only
+        # `.<method>` shape the scan collects is `.filter`, excluded here so
+        # the scan stays a scan of manifest reads.
+        read.discard("filter")
+        self.assertGreaterEqual(
+            len(read), 10,
+            "only %d viewer flag reads found; a floor keeps this from passing on an empty scan" % len(read),
+        )
+        unread = sorted(read - emitted)
+        self.assertEqual(
+            unread, [],
+            "viewer reads manifest flag key(s) %s that RepoFlags.to_dict never emits, "
+            "so the layers they gate can never turn on" % unread,
+        )
+
     def test_no_layer_descriptions_still_complete_the_design_law(self):
         """"X looks like Y because Z" -- including the rows that draw nothing."""
         from analyzer import emit
