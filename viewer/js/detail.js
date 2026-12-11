@@ -142,6 +142,7 @@ export async function renderBuilding(source, id) {
   const cols = columnIndex(source.manifest.indexColumns);
   const row = index.find((r) => r[cols.id] === id);
   if (!row) {
+    title.textContent = 'Not found';
     root.append(el('p', { textContent: `Building ${id} was not found in this city.` }));
     return;
   }
@@ -158,7 +159,10 @@ export async function renderBuilding(source, id) {
     ['district', district ? source.districtLabel(district) : String(districtId)],
     ['language', source.s(building.language)],
     ['archetype', building.archetype],
-    ['logical lines', (building.loc || 0).toLocaleString()],
+    // #131: a silo's `loc` is its row count; the label says which population.
+    building.rows !== null && building.rows !== undefined
+      ? ['data rows', (building.rows || 0).toLocaleString()]
+      : ['logical lines', (building.loc || 0).toLocaleString()],
     ['floors', String(building.floors || 0)],
     ['documented', `${Math.round((building.docRatio || 0) * 100)}%`],
   ];
@@ -232,9 +236,10 @@ export async function renderBuilding(source, id) {
   }
   if (building.braceComplexity) rows.push(['busiest function', `${building.braceComplexity} decision points`]);
   if (flags.delta && source.manifest.delta) {
+    const deltaUnit = building.locUnit === 'rows' ? 'rows' : 'lines';
     rows.push(['since baseline', building.delta
-      ? `${building.delta}${building.locDelta ? ` (${building.locDelta > 0 ? '+' : ''}${building.locDelta} lines)` : ''}`
-      : building.locDelta ? `${building.locDelta > 0 ? '+' : ''}${building.locDelta} lines` : 'unchanged']);
+      ? `${building.delta}${building.locDelta ? ` (${building.locDelta > 0 ? '+' : ''}${building.locDelta} ${deltaUnit})` : ''}`
+      : building.locDelta ? `${building.locDelta > 0 ? '+' : ''}${building.locDelta} ${deltaUnit}` : 'unchanged']);
     if (building.became && building.became.length) rows.push(['newly flagged', building.became.join(', ')]);
   }
   root.append(metricList(rows));
@@ -352,6 +357,7 @@ export async function renderBuilding(source, id) {
 export async function renderDistrict(source, id) {
   const district = source.districts.find((d) => d.id === id);
   if (!district) {
+    title.textContent = 'Not found';
     root.append(el('p', { textContent: `District ${id} was not found in this city.` }));
     return;
   }
@@ -363,17 +369,18 @@ export async function renderDistrict(source, id) {
   const rows = [
     ['buildings', String(district.buildings)],
     ['logical lines', (district.logicalLoc || 0).toLocaleString()],
+    ...(district.rowsLoc ? [['data rows', district.rowsLoc.toLocaleString()]] : []),
     ['documented', `${district.documented} of ${district.buildings}`],
     ['language', source.s(district.primaryLanguage)],
     ['test files', String(district.testFiles)],
     ['data files', String(district.dataFiles)],
-    ['tallest', `${Math.round(district.skyline.maxHeight)} m`],
+    ['tallest', `${Math.round(((district.skyline || {}).maxHeight) || 0)} m`],
     ['README', district.hasReadme ? (source.locked ? '(locked)' : source.s(district.readmeRel)) : 'none'],
   ];
   if (flags.authorship) rows.push(['mayor', source.locked ? '(locked)' : source.s(district.mayor) || 'unknown']);
   if (flags.churn) rows.push(['heat (recent activity)', `${Math.round((district.heat || 0) * 100)}% of scale`]);
   if (flags.age) rows.push(['new files', `${district.newFiles || 0} of ${district.buildings}`]);
-  if (flags.downtown) rows.push(['central business district', district.isCbd ? 'yes' : 'no']);
+  if (flags.centrality) rows.push(['central business district', district.isCbd ? 'yes' : 'no']);
   if (flags.imports) {
     rows.push(['afferent coupling (Ca)', `${district.ca || 0} file(s) elsewhere import something here`]);
     rows.push(['efferent coupling (Ce)', `${district.ce || 0} file(s) here import something elsewhere`]);
@@ -457,7 +464,7 @@ export async function renderDistrict(source, id) {
     const buildingId = row[cols.id];
     const button = el('button', {
       className: 'chip-btn',
-      textContent: `${source.locked ? `building ${buildingId}` : source.s(row[cols.name])} — ${row[cols.loc]} lines`,
+      textContent: `${source.locked ? `building ${buildingId}` : source.s(row[cols.name])} — ${row[cols.loc]} ${row[cols.archetype] === 'silo' ? 'rows' : 'lines'}`,
     });
     button.addEventListener('click', () => {
       resetDetailPanel();
@@ -495,7 +502,7 @@ export async function renderDistrict(source, id) {
       const name = source.s(sub.name);
       const chip = el('button', {
         className: 'chip-btn',
-        textContent: `${name}/ (${sub.files} files, ${sub.loc} lines)`,
+        textContent: `${name}/ (${sub.files} files, ${sub.loc} lines${sub.rows ? `, ${sub.rows} rows` : ''})`,
       });
       chip.addEventListener('click', () => {
         activePrefix = activePrefix === name ? null : name;
@@ -524,12 +531,13 @@ async function unlockFlow(source) {
         const passphrase = new FormData(vaultForm).get('passphrase');
         const vault = new Vault(source.manifest);
         source.vault = vault;
-        await vault.unlock(String(passphrase || ''));
         try {
+          await vault.unlock(String(passphrase || ''));
           await source.unlockStrings();
           vaultForm.hidden = true;
           resolve();
         } catch (error) {
+          vault.lock();
           vaultForm.querySelector('.hint').textContent = `Could not unlock: ${error.message}`;
         }
       },
@@ -548,7 +556,16 @@ async function boot() {
   const buildingId = params.has('b') ? Number(params.get('b')) : null;
   const districtId = params.has('d') ? Number(params.get('d')) : null;
 
-  if (buildingId !== null) {
+  const badBuilding = buildingId !== null && !Number.isInteger(buildingId);
+  const badDistrict = districtId !== null && !Number.isInteger(districtId);
+
+  if (badBuilding) {
+    title.textContent = 'Not found';
+    root.append(el('p', { textContent: 'That link does not name a building in this city' }));
+  } else if (badDistrict) {
+    title.textContent = 'Not found';
+    root.append(el('p', { textContent: 'That link does not name a district in this city' }));
+  } else if (buildingId !== null) {
     await renderBuilding(source, buildingId);
   } else if (districtId !== null) {
     await renderDistrict(source, districtId);

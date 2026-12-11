@@ -427,6 +427,63 @@ class MirrorTests(unittest.TestCase):
         for entry_id in emit.LEGEND_SPEC_NO_LAYER:
             self.assertNotRegex(keys, rf"\n  {entry_id}: \{{")
 
+    def test_every_manifest_flag_the_viewer_reads_is_emitted(self):
+        """Every `manifest.flags.<key>` the viewer reads must be a key `RepoFlags.to_dict` emits (#129).
+
+        The viewer gates geometry on `manifest.flags` (`city.js` `flag(...)`/`lensColour`,
+        `detail.js` `flags.*`, `inspector.js`, `main.js`). `RepoFlags.to_dict()` is the
+        emitted key set (`emit.py:2051` writes it verbatim as `manifest.flags`). A read of a
+        key the emitter never writes is permanently falsy, so the layer it gates is dead on
+        every city while the legend beside it (driven by `emit.py::_enable_map`, which maps
+        `centrality` onto the `downtown` legend id) still claims it is on -- #129 read
+        `flags.downtown` in `city.js`/`detail.js` while the analyzer emits `centrality`.
+        This pins the same contract from the reader's side: scan the viewer for flag reads
+        and require each one to be emitted. Dynamic reads (`manifest.flags[name]`,
+        `flags[section.flag]`) are live keys only when their argument is a literal key set:
+        the `flag('...')` calls and the `HEALTH_SECTIONS` `flag: '...'` values are collected
+        here, and a non-literal dynamic read with no literal anywhere would leave the set
+        empty and fail the floor below rather than pass vacuous.
+        """
+        from analyzer.metrics import RepoFlags
+
+        emitted = set(RepoFlags().to_dict())
+        self.assertIn("centrality", emitted, "the downtown gating flag itself must be emitted")
+        viewer_dir = os.path.join(ROOT, "viewer", "js")
+        read = set()
+        for dirpath, _dirs, files in os.walk(viewer_dir):
+            for fname in files:
+                if not fname.endswith(".js"):
+                    continue
+                with open(os.path.join(dirpath, fname), encoding="utf-8") as fh:
+                    text = fh.read()
+                # Strip comments so prose naming a flag (`flags.churn` in a comment,
+                # `flags.to_dict()` at city.js:887) is not read as code.
+                text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+                text = re.sub(r"(?m)^\s*//.*$", "", text)
+                text = re.sub(r"(?<!:)//[^\n]*", "", text)
+                for match in re.finditer(r"\bflags\.([A-Za-z_][A-Za-z0-9_]*)", text):
+                    read.add(match.group(1))
+                for match in re.finditer(r"\bflag\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\)", text):
+                    read.add(match.group(1))
+                for match in re.finditer(r"\bflag:\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", text):
+                    read.add(match.group(1))
+        # `flags` on its own is also the name of the filter-help key list
+        # (main.js `flags.filter(...)`) and of the index `flags` bitmask
+        # column; neither is a manifest read. The filter-help list's only
+        # `.<method>` shape the scan collects is `.filter`, excluded here so
+        # the scan stays a scan of manifest reads.
+        read.discard("filter")
+        self.assertGreaterEqual(
+            len(read), 10,
+            "only %d viewer flag reads found; a floor keeps this from passing on an empty scan" % len(read),
+        )
+        unread = sorted(read - emitted)
+        self.assertEqual(
+            unread, [],
+            "viewer reads manifest flag key(s) %s that RepoFlags.to_dict never emits, "
+            "so the layers they gate can never turn on" % unread,
+        )
+
     def test_no_layer_descriptions_still_complete_the_design_law(self):
         """"X looks like Y because Z" -- including the rows that draw nothing."""
         from analyzer import emit
@@ -537,6 +594,265 @@ class Flag2MirrorTests(unittest.TestCase):
         text = "export const FLAG_BITS2 = {\n  zombie: 1 << 0,\n  revertheavy: 1 << 1,\n  broken: 1 << 1 | 1 << 2,\n};\n"
         with self.assertRaises(AssertionError):
             _flag2_from_facets(text)
+
+
+class BootManifestGuardTests(unittest.TestCase):
+    """Every unguarded manifest read on the boot path stays guarded (#15).
+
+    The boot path is `main.js::boot` plus what it calls before the first
+    frame: `maxHeightOf`, `rebuildCity`/`createImpostors`, `renderGuide`
+    (→ Health → `mainSequencePlot`) and `renderTitle`, and the sites the
+    viewer's own self-test reaches immediately after boot (`teleportTo` to a
+    district, tour `stopPlan`, minimap navigate, the district panels in
+    `detail.js`/`inspector.js`). A bare `manifest.camera.far` writes
+    `undefined` into the projection matrix on a partial manifest and NaNs
+    every frame; a bare `d.skyline.maxHeight` throws TypeError the same way;
+    and a spread into `Math.max` over an unbounded district/row list throws
+    RangeError once the city is large enough (#15 was filed for camera +
+    maxHeightOf; the inventory below is the full boot set, so a sibling
+    cannot regress while a filed site stays fixed). Placement is here, not
+    `test_architecture.py`, because this module already owns the
+    emit↔viewer mirror lane (`MirrorTests`, `Flag2MirrorTests`): it reads
+    whole viewer files and pins what the emitter writes against what the
+    viewer dereferences. `test_architecture.py` builds analyzer fixtures;
+    this pins the JS reader's side of the same wire format.
+    """
+
+    _FILES = ("main.js", "city.js", "tour.js", "detail.js", "inspector.js", "cameras.js")
+
+    def _viewer(self, name):
+        with open(os.path.join(ROOT, "viewer", "js", name), encoding="utf-8") as fh:
+            return fh.read()
+
+    @staticmethod
+    def _code(text):
+        # Strip comments so prose naming a bare read is not read as code.
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        text = re.sub(r"(?m)^\s*//.*$", "", text)
+        return re.sub(r"(?<!:)//[^\n]*", "", text)
+
+    def _all_code(self):
+        return {name: self._code(self._viewer(name)) for name in self._FILES}
+
+    def test_no_bare_camera_far_or_fov_assignment_remains(self):
+        main = self._all_code()["main.js"]
+        # The issue's prescribed shape: neither line is a bare assignment.
+        self.assertNotRegex(main, r"camera\.far\s*=\s*manifest\.camera\.far\b")
+        self.assertNotRegex(main, r"camera\.fov\s*=\s*manifest\.camera\.fov\b")
+        # And the guarded form it prescribes is present with a finite check, so
+        # a non-finite (or absent) field leaves the camera's own default alone.
+        self.assertRegex(main, r"const cameraSpec = manifest\.camera \|\| \{\};")
+        self.assertRegex(main, r"Number\.isFinite\(cameraSpec\.far\)")
+        self.assertRegex(main, r"Number\.isFinite\(cameraSpec\.fov\)")
+        # The precedent itself must stay finite-safe: `easeFov` eases toward
+        # the manifest fov every frame, so a non-finite one would NaN the
+        # projection even after boot left the field alone.
+        self.assertRegex(main, r"Number\.isFinite\(state\.source\.manifest\.camera\.fov\)")
+        # `setFromManifest` dereferences eye/target, so boot must not call it
+        # with a possibly-empty spec: the call stays behind the array guard.
+        self.assertRegex(main, r"Array\.isArray\(cameraSpec\.eye\) && Array\.isArray\(cameraSpec\.target\)")
+        self.assertRegex(main, r"context\.fly\.setFromManifest\(cameraSpec\)")
+        self.assertNotRegex(main, r"setFromManifest\(manifest\.camera\)")
+
+    def test_max_height_of_loops_without_spread_or_bare_skyline(self):
+        main = self._all_code()["main.js"]
+        start = main.index("function maxHeightOf(manifest) {")
+        body = main[start : main.index("\n}", start) + 2]
+        self.assertNotIn("...", body, "maxHeightOf must not spread an unbounded district list into Math.max")
+        self.assertNotRegex(body, r"(?<![\w.])d\.skyline\.maxHeight\b")
+        self.assertRegex(body, r"for \(const district of")
+        self.assertRegex(body, r"Number\.isFinite\(height\)")
+        # district.skyline may only be read behind its own guard on this line.
+        self.assertRegex(body, r"district && district\.skyline \? district\.skyline\.maxHeight")
+
+    def test_every_formerly_bare_skyline_site_is_guarded(self):
+        code = self._all_code()
+        # Each entry: (file, the guarded shape that must be present). A bare
+        # `district.skyline.maxHeight` / `target.district.skyline.maxHeight`
+        # with no `skyline ||` / guard on the same statement fails below.
+        guarded_shapes = {
+            "main.js": [
+                r"district && district\.skyline && Number\.isFinite\(district\.skyline\.maxHeight\)",
+                r"const skyline = \(target\.district \|\| \{\}\)\.skyline",
+                r"\(\(district\.skyline \|\| \{\}\)\.maxHeight",
+            ],
+            "tour.js": [
+                r"const skyline = \(district \|\| \{\}\)\.skyline",
+                r"Number\.isFinite\(skyline\.maxHeight\)",
+            ],
+            "city.js": [
+                r"const skyline = district\.skyline \|\| \{\};",
+                r"Number\.isFinite\(skyline\.maxHeight\)",
+            ],
+            "detail.js": [r"\(\(district\.skyline \|\| \{\}\)\.maxHeight\)"],
+            "inspector.js": [r"\(\(district\.skyline \|\| \{\}\)\.maxHeight\)"],
+        }
+        for name, shapes in guarded_shapes.items():
+            for shape in shapes:
+                self.assertRegex(code[name], shape, f"{name} lost its skyline guard: {shape}")
+        # No unguarded statement remains anywhere in the boot set: every
+        # `.skyline.maxHeight` read is either behind `skyline &&` / a filter
+        # guard, or through a `(…skyline || {})` local. The grade-mast filter
+        # (`d.skyline &&`) is the guard for its own loop body below it, so the
+        # window for that one reaches back to the filter line; every other
+        # site must carry its guard on its own statement.
+        allowed = (
+            r"(?:skyline &&|d\.skyline &&|district\.skyline \?|Number\.isFinite\(|\(\(district\.skyline \|\|)"
+        )
+        for name, text in code.items():
+            for match in re.finditer(r"\.skyline\.maxHeight", text):
+                window = text[max(0, match.start() - 90) : match.start()]
+                if re.search(r"district\.score / 100", window):
+                    # The grade-mast loop body: its filter ~620 chars above
+                    # is the guard, so the window reaches back to that line.
+                    self.assertRegex(
+                        text[max(0, match.start() - 700) : match.start()],
+                        r"d\.skyline && d\.skyline\.maxHeight > 0",
+                        f"{name}: grade-mast read lost its filter guard",
+                    )
+                    continue
+                self.assertRegex(
+                    window, allowed,
+                    f"{name}: unguarded .skyline.maxHeight near ...{window[-60:]!r}",
+                )
+
+    def test_boot_spreads_over_unbounded_lists_are_looped(self):
+        code = self._all_code()
+        # mainSequencePlot sizes its dots from one row per district; it is
+        # drawn at boot via renderGuide -> renderHealth.
+        main = code["main.js"]
+        start = main.index("function mainSequencePlot(")
+        body = main[start : main.index("\n  return svg;", start)]
+        self.assertNotRegex(body, r"Math\.max\(1, \.\.\.rows\.map")
+        self.assertRegex(body, r"for \(const \[id\] of rows\)")
+        # renderTitle reads stats/meta unconditionally at boot.
+        start = main.index("function renderTitle() {")
+        body = main[start : main.index("\n}", start) + 2]
+        self.assertRegex(body, r"const stats = manifest\.stats \|\| \{\}")
+        self.assertRegex(body, r"const meta = manifest\.meta \|\| \{\}")
+        self.assertRegex(body, r"meta\.noiseExcluded")
+        self.assertNotRegex(body, r"(?<![\w.])manifest\.meta\.noiseExcluded")
+        # boot() sizes the resident set from meta.buildingCount before any
+        # frame: a partial manifest without meta must not throw there.
+        self.assertRegex(main, r"const buildingCount = \(manifest\.meta \|\| \{\}\)\.buildingCount;")
+        self.assertNotRegex(main, r"manifest\.meta\.buildingCount")
+        # renderGuide (boot) reads stats.notes, and the self-test reads
+        # stats.authors: both must survive a manifest with no stats block.
+        self.assertRegex(main, r"\(\(manifest\.stats \|\| \{\}\)\.notes \|\| \[\]\)")
+        self.assertRegex(main, r"\(\(manifest\.stats \|\| \{\}\)\.authors \|\| \[\]\)\[0\]")
+        self.assertNotRegex(main, r"manifest\.stats\.(notes|authors)\b")
+
+    def test_finished_guards_the_emitter_already_guarantees_stay(self):
+        """Presence-guarded additive keys are not re-derived (#15 scope).
+
+        `manifest.harbour`/`streetNames` are drawn/resolved, never derived:
+        `_addHarbour` returns early without slots and the street plates and
+        labels read `manifest.streetNames || []`. Pin that they stay guarded
+        (and stay draws, not derivations from bounds/district lists).
+        """
+        city = self._code(self._viewer("city.js"))
+        labels = self._code(self._viewer("labels.js"))
+        self.assertRegex(city, r"if \(!harbour \|\| !harbour\.slots")
+        self.assertRegex(city, r"const pairs = manifest\.streetNames \|\| \[\];")
+        self.assertRegex(labels, r"manifest\.streetNames \|\| \[\]")
+        # Bounds are bare-but-safe: the emitter always writes bounds
+        # (`emit.py` manifest literal), so city.js/main.js destructuring them
+        # is proven, not hopeful. Pin the emitter side so the proof has a
+        # load-bearing half.
+        with open(os.path.join(ROOT, "analyzer", "emit.py"), encoding="utf-8") as fh:
+            emit = fh.read()
+        self.assertIn('"bounds": [', emit)
+        self.assertIn('"camera": _camera(', emit)
+
+
+class DetailPageGuardTests(unittest.TestCase):
+    """IMP-068 (#17): `detail.html` rejects a non-numeric id and owns its title.
+
+    Placed here, not `test_architecture.py`, for the same reason as
+    `BootGuardTests` above: this pins the JavaScript reader's side of the wire
+    (whole viewer-file source assertions), while `test_architecture.py`
+    builds analyzer fixtures. The issue's prescription asserts the building
+    branch; these extend it to both parameters and both not-found branches,
+    as the acceptance criteria require. `?d=` stays a numeric district id:
+    what the parameter should accept semantically is #119's open decision,
+    and nothing here decides it.
+    """
+
+    def _detail(self):
+        with open(os.path.join(ROOT, "viewer", "js", "detail.js"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def _slice(self, source, marker, end_marker):
+        start = source.index(marker)
+        return source[start : source.index(end_marker, start)]
+
+    def _boot(self):
+        return self._slice(self._detail(), "async function boot()", "// Only auto-run when loaded")
+
+    def _assert_not_found_sets_title(self, marker, end_marker, branch, subject):
+        body = self._slice(self._detail(), marker, end_marker)
+        window = body[body.index(branch) : body.index(branch) + 600]
+        self.assertIn(
+            "title.textContent",
+            window,
+            "the %s not-found branch returns without setting title.textContent, "
+            "so #detail-title survives as 'loading…'" % subject,
+        )
+        self.assertLess(
+            window.index("title.textContent"),
+            window.index("return;"),
+            "the %s not-found branch returns before setting its title" % subject,
+        )
+
+    def test_boot_guards_both_ids_with_isinteger_before_any_render(self):
+        boot = self._boot()
+        squashed = re.sub(r"\s+", " ", boot)
+        first_render = min(
+            boot.index("renderBuilding(source,"),
+            boot.index("renderDistrict(source,"),
+        )
+        for guard in ("Number.isInteger(buildingId)", "Number.isInteger(districtId)"):
+            self.assertIn(guard, squashed, "boot() never applies %s" % guard)
+            self.assertLess(
+                boot.index(guard),
+                first_render,
+                "boot() applies %s only after a render branch is entered" % guard,
+            )
+
+    def test_boot_rejects_a_non_integer_id_with_the_link_message(self):
+        boot = self._boot()
+        self.assertIn(
+            "That link does not name a building in this city",
+            boot,
+            "a rejected ?b= does not render the prescribed refusal",
+        )
+        self.assertIn(
+            "That link does not name a district in this city",
+            boot,
+            "a rejected ?d= does not render the parallel refusal",
+        )
+        self.assertEqual(
+            boot.count("title.textContent = 'Not found'"),
+            2,
+            "each rejected-id branch must set its own title (building and district), "
+            "or #detail-title survives as 'loading…'",
+        )
+
+    def test_render_building_not_found_sets_its_title_before_returning(self):
+        self._assert_not_found_sets_title(
+            "export async function renderBuilding(",
+            "export async function renderDistrict(",
+            "if (!row)",
+            "building",
+        )
+
+    def test_render_district_not_found_sets_its_title_before_returning(self):
+        self._assert_not_found_sets_title(
+            "export async function renderDistrict(",
+            "async function unlockFlow(",
+            "if (!district)",
+            "district",
+        )
 
 
 if __name__ == "__main__":

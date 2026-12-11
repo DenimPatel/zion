@@ -661,7 +661,8 @@ class DeltaSignalLookupTests(TempRepoCase):
             bits_now[record.rel] = history._bits(record)
         expected_became: dict[str, list[str]] = {name: [] for name, _ in history.SIGNALS}
         for record in analysis.files:
-            old_loc, old_bits = summary["files"][record.rel]
+            # #131: a summary row is [loc, bits, unit]; this test reads the bits.
+            old_loc, old_bits = summary["files"][record.rel][:2]
             for name, _test in history.SIGNALS:
                 if name not in positions:
                     continue
@@ -685,7 +686,8 @@ class DeltaSignalLookupTests(TempRepoCase):
         # the first position is the one that decides, as `list.index` decided.
         summary["signals"] = names[:-2] + [dropped[0], dropped[0]]
         summary["files"] = {
-            k: [loc, bits | (1 << len(summary["signals"]) - 1)] for k, (loc, bits) in summary["files"].items()
+            k: [loc, bits | (1 << len(summary["signals"]) - 1), unit]
+            for k, (loc, bits, unit) in summary["files"].items()
         }
 
         delta = history.apply_delta(analysis, summary)
@@ -717,7 +719,10 @@ class BaselineRowTests(TempRepoCase):
         for row in self.READABLE:
             baseline = {"signals": [n for n, _ in history.SIGNALS], "files": {"src/a.py": row}}
             self.assertIsNotNone(grades.at_baseline([record], baseline), repr(row))
-            self.assertEqual(history.baseline_row(row), (int(row[0]), int(row[1])), repr(row))
+            # #131: the unit rides along; a two-element row (and the stray
+            # third element of `(100, 1, 99)`) reads as the lines population
+            # it was written as.
+            self.assertEqual(history.baseline_row(row), (int(row[0]), int(row[1]), "lines"), repr(row))
 
     def test_a_short_baseline_row_is_skipped_with_a_note(self):
         """A file whose baseline row cannot be read is neither "added" (it is
@@ -736,9 +741,9 @@ class BaselineRowTests(TempRepoCase):
 
         self.assertIsNotNone(delta)
         self.assertNotIn(broken, delta["added"])
-        self.assertNotIn(broken, [rel for rel, _ in delta["grown"]])
-        self.assertNotIn(broken, [rel for rel, _ in delta["shrunk"]])
-        self.assertNotIn(broken, [rel for rel, _ in delta["removed"]])
+        self.assertNotIn(broken, [rel for rel, _, _ in delta["grown"]])
+        self.assertNotIn(broken, [rel for rel, _, _ in delta["shrunk"]])
+        self.assertNotIn(broken, [rel for rel, _, _ in delta["removed"]])
         by_rel = {f.rel: f for f in analysis.files}
         self.assertEqual(by_rel[broken].delta, "")
         self.assertEqual(by_rel[broken].became, [])
@@ -748,7 +753,7 @@ class BaselineRowTests(TempRepoCase):
             if rel in (broken, untouched):
                 continue
             if by_rel[rel].delta:
-                self.assertIn(rel, delta["added"] + [r for r, _ in delta["grown"]] + [r for r, _ in delta["shrunk"]])
+                self.assertIn(rel, delta["added"] + [r for r, _, _ in delta["grown"]] + [r for r, _, _ in delta["shrunk"]])
         notes = [n for n in analysis.flags.notes if "are unreadable" in n]
         self.assertEqual(len(notes), 1, analysis.flags.notes)
         self.assertIn("2", notes[0])
@@ -1041,6 +1046,283 @@ class PackageCapTests(TempRepoCase):
             len(analysis.externals["packages"]) + analysis.externals["packagesTruncated"],
             analysis.externals["total"],
         )
+
+
+# ---------------------------------------------------------------------------
+# #131 -- one number, two populations: totals.loc must name its population
+# ---------------------------------------------------------------------------
+#
+# Hand fixture (computed by hand, not read off the analyzer):
+#
+#   code.py   5 logical lines (import + 2 defs with 2 returns)
+#   big.csv   100 data rows (header + 100 rows)
+#   blob.bin  binary: neither lines nor rows
+#
+# v1: lines population = 5, rows population = 100, mixed sum = 105.
+# v2 adds 2 lines to code.py (5 -> 7) and 50 rows to big.csv (100 -> 150):
+#   lines delta = +2, rows delta = +50, mixed delta = +52.
+#
+# The bug: totals.loc published 5 while sum(files loc) was 105, and the
+# "grown" list mixed +50 rows with line growth as if they were one unit.
+
+
+def _mixed_repo(repo: str, code_lines: int = 5, csv_rows: int = 100) -> str:
+    """The #131 hand fixture: one code file, one data file, one binary."""
+    _init(repo)
+    _write(repo, "code.py",
+           "import os\n\ndef f():\n    return 1\n\ndef g():\n    return 2\n")
+    _write(repo, "big.csv", "idx,val\n" + "".join(f"{i},{i}\n" for i in range(csv_rows)))
+    with open(os.path.join(repo, "blob.bin"), "wb") as fh:
+        fh.write(b"\x00\x01\x02\x03\xff" * 20)
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+    return repo
+
+
+class LocPopulationTests(TempRepoCase):
+    def test_totals_loc_names_its_population_and_sums_to_match(self):
+        """``totals.loc`` keeps its legacy meaning (lines only, binaries and
+        data rows excluded) but must say so, and the companion named totals
+        must each sum to their own per-file population by construction."""
+        repo = _mixed_repo(self.scratch())
+        analysis, _layout, _result = self.build_city(repo)
+        by_rel = {f.rel: f for f in analysis.files}
+        # Hand numbers, asserted on the records first so a parser change
+        # cannot silently move the fixture's meaning.
+        self.assertEqual((by_rel["code.py"].logical_loc, by_rel["code.py"].rows), (5, None))
+        self.assertEqual((by_rel["big.csv"].logical_loc, by_rel["big.csv"].rows), (100, 100))
+        self.assertTrue(by_rel["blob.bin"].is_binary)
+
+        summary = history.summarize(analysis)
+        totals = summary["totals"]
+        # Legacy key: same value as before (lines only) -- no silent break.
+        self.assertEqual(totals["loc"], 5)
+        # Named companions, each equal to its own population's sum.
+        self.assertEqual(totals["lines"], 5)
+        self.assertEqual(totals["rows"], 100)
+        self.assertEqual(totals["lines"] + totals["rows"], 105)
+        # The population is stated in the summary itself, not only in prose.
+        self.assertEqual(summary["loc_populations"], ["lines", "rows"])
+        # Per-file rows state their unit: lines population carries "lines",
+        # rows population carries "rows"; a binary carries neither.
+        files = summary["files"]
+        self.assertEqual(files["code.py"], [5, 0, "lines"])
+        self.assertEqual(files["big.csv"], [100, 0, "rows"])
+        self.assertEqual(files["blob.bin"], [0, 0, "lines"])
+        # totals == sum of the MATCHING per-file population, by construction.
+        lines_sum = sum(v[0] for v in files.values() if len(v) < 3 or v[2] != "rows")
+        rows_sum = sum(v[0] for v in files.values() if len(v) >= 3 and v[2] == "rows")
+        self.assertEqual(totals["lines"], lines_sum)
+        self.assertEqual(totals["loc"], lines_sum)
+        self.assertEqual(totals["rows"], rows_sum)
+
+    def test_an_old_two_element_row_reads_as_lines(self):
+        """A pre-#131 summary has no third element: its loc was always the
+        lines-only population, so it must read as lines, never as rows."""
+        self.assertEqual(history.baseline_row([100, 1]), (100, 1, "lines"))
+        self.assertEqual(history.baseline_row([100, 1, "rows"]), (100, 1, "rows"))
+        self.assertEqual(history.baseline_row([100, 1, 99]), (100, 1, "lines"))
+        self.assertIsNone(history.baseline_row([100]))
+
+    def test_apply_delta_growth_is_one_population_per_file(self):
+        """Hand-recomputed delta on the mixed fixture, built twice.
+
+        v1 -> v2: code.py +2 lines (5 -> 7), big.csv +50 rows (100 -> 150).
+        The code file clears neither growth gate (2 < 10), so it is not
+        "grown"; the data file clears both *in rows* (50 >= 10 and 50 >= 10% of
+        100), so it is "grown" -- labelled rows, never as lines. Each file's
+        loc_delta is in its own unit, and the totals deltas are lines +2 /
+        rows +50, never a mixed +52 read as lines.
+        """
+        repo = _mixed_repo(self.scratch())
+        out = os.path.join(self._tmp, "mixed-city")
+        analysis1, _layout1, _result1 = self.build_city(repo, out_dir=out)
+        summary1 = history.summarize(analysis1)
+
+        _write(repo, "code.py",
+               "import os\n\ndef f():\n    return 1\n\ndef g():\n    return 2\n\ndef h():\n    return 3\n")
+        _write(repo, "big.csv", "idx,val\n" + "".join(f"{i},{i}\n" for i in range(150)))
+        git_commit(repo, "grow both", date="2024-02-01T10:00:00+00:00")
+
+        analysis2, _layout2, _result2 = self.build_city(repo, out_dir=out)
+        delta = history.apply_delta(analysis2, summary1)
+        self.assertIsNotNone(delta)
+        by_rel = {f.rel: f for f in analysis2.files}
+        self.assertEqual(by_rel["code.py"].logical_loc, 7)
+        self.assertEqual(by_rel["big.csv"].logical_loc, 150)
+        self.assertEqual(by_rel["code.py"].loc_delta, 2)
+        self.assertEqual(by_rel["big.csv"].loc_delta, 50)
+        self.assertEqual(by_rel["code.py"].loc_unit, "lines")
+        self.assertEqual(by_rel["big.csv"].loc_unit, "rows")
+        # Totals move in their own populations.
+        self.assertEqual((delta["after"]["lines"] - delta["before"]["lines"]), 2)
+        self.assertEqual((delta["after"]["rows"] - delta["before"]["rows"]), 50)
+        self.assertEqual(delta["after"]["loc"] - delta["before"]["loc"], 2)
+        # Growth lists carry the unit with the number: the data file grew in
+        # rows, the code file did not grow at all.
+        grown = {p: (d, u) for p, d, u in delta["grown"]}
+        self.assertEqual(grown["big.csv"], (50, "rows"))
+        self.assertNotIn("code.py", grown)
+        self.assertEqual(by_rel["big.csv"].delta, "grown")
+        self.assertEqual(by_rel["code.py"].delta, "")
+
+    def test_a_rows_file_clears_the_growth_gate_in_rows(self):
+        """A data file that genuinely grows by rows is reported grown, in
+        rows -- and a code file that grows by the same count is reported
+        grown, in lines. The gate is per-population, the label travels."""
+        repo = _mixed_repo(self.scratch(), csv_rows=100)
+        out = os.path.join(self._tmp, "mixed-city2")
+        analysis1, _layout1, _result1 = self.build_city(repo, out_dir=out)
+        summary1 = history.summarize(analysis1)
+
+        # code.py 5 -> 25 lines (+20, 400%); big.csv 100 -> 150 rows (+50, 50%).
+        _write(repo, "code.py",
+               "import os\n\n" + "".join(
+                   f"def f{i}():\n    return {i}\n\n" for i in range(12)))
+        _write(repo, "big.csv", "idx,val\n" + "".join(f"{i},{i}\n" for i in range(150)))
+        git_commit(repo, "grow a lot", date="2024-02-01T10:00:00+00:00")
+
+        analysis2, _layout2, _result2 = self.build_city(repo, out_dir=out)
+        delta = history.apply_delta(analysis2, summary1)
+        grown = {p: (d, u) for p, d, u in delta["grown"]}
+        self.assertEqual(grown["big.csv"], (50, "rows"))
+        code_delta, code_unit = grown["code.py"]
+        self.assertEqual(code_unit, "lines")
+        self.assertGreaterEqual(code_delta, 10)
+
+    def test_up_gates_against_a_baseline_missing_the_total_are_unevaluable(self):
+        """``lines-up``/``rows-up`` against a baseline that never recorded the
+        total must not fire as a rise from 0 (#131 retry).
+
+        A v1 baseline has ``loc`` but no ``lines``/``rows`` keys. Comparing
+        against 0 made every nonzero city "rise" — the gate over-fired. The
+        honest verdict is unevaluable (listed in ``skipped``), exactly as a
+        signal a baseline never recorded is never "gained". With the key
+        present the gate still fires and still stays silent on no rise.
+        """
+        from analyzer.report import evaluate_gates
+
+        now = {"loc": 25, "lines": 25, "rows": 150}
+        v1_before = {"loc": 5}  # v1 totals: legacy key only, no lines/rows
+        report = {
+            "totals": now,
+            "delta": {"before": v1_before},
+            "budgets": None,
+            "overBudgetCount": 0,
+        }
+        for cond in ("lines-up", "rows-up"):
+            with self.subTest(condition=cond):
+                failures, skipped = evaluate_gates(report, [cond])
+                self.assertEqual(failures, [])
+                self.assertTrue(any("baseline has no" in s for s in skipped), skipped)
+        # `loc` itself is present in a v1 baseline, so `loc-up` still judges.
+        failures, skipped = evaluate_gates(report, ["loc-up"])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("loc rose from 5 to 25", failures[0])
+        # And with the key recorded, a real rise still fires in its own unit.
+        report2 = dict(report, delta={"before": {"loc": 5, "lines": 5, "rows": 100}})
+        failures, skipped = evaluate_gates(report2, ["rows-up"])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("rows rose from 100 to 150", failures[0])
+        failures, skipped = evaluate_gates(report2, ["lines-up"])
+        self.assertEqual(len(failures), 1)
+
+
+class FacetLocPopulationTests(TempRepoCase):
+    """The viewer's filter sum must name one population per number (#131).
+
+    `facets.runQuery` used to sum the `loc` column over every match —
+    silos included — and `main.js` printed the total as "lines", so a
+    5-line code file beside a 100-row data file read "105 lines". These
+    tests run the real `viewer/js/facets.js` under node (the repo has no
+    JS test runner; the same `_node_binary` pattern as
+    `test_architecture.py`) and assert on the returned sums, plus the
+    summary wording the filter prints.
+    """
+
+    def _node(self) -> str | None:
+        import glob as _glob
+
+        found = shutil.which("node")
+        if found is None:
+            for pattern in ("~/.nvm/versions/node/*/bin/node",):
+                matches = sorted(_glob.glob(os.path.expanduser(pattern)))
+                if matches:
+                    found = matches[-1]
+                    break
+        return found
+
+    def _probe(self) -> dict:
+        node = self._node()
+        if node is None:
+            self.skipTest("node is not available on this machine")
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        # Copy the real module into a scratch dir marked as ESM: a bare
+        # `.js` import from `-e` resolves as CommonJS on this host. facets.js
+        # imports nothing, so the copy runs exactly as the viewer loads it.
+        work = tempfile.mkdtemp(prefix="zion-facet-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        shutil.copyfile(os.path.join(root, "viewer", "js", "facets.js"),
+                        os.path.join(work, "facets.mjs"))
+        probe = os.path.join(work, "probe.mjs")
+        # The full emitted column order: `parseQuery` refuses a partial index
+        # (ColumnDriftError), so the fixture rows carry every column the
+        # language reads, in manifest order, with the hand values in `loc`.
+        full_cols = (
+            "['id','district','archetype','language','ext','name','flags','loc',"
+            "'age','heat','path','owner','cx','fanin','fanout','delta','impact',"
+            "'fixes','trend','debt','depth','doc','own','gini','bus','commits',"
+            "'churn','revert','instab','cyc','zombie','testfloors','flags2','ageImpact']"
+        )
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import { runQuery, parseQuery } from './facets.mjs';\n"
+                f"const cols = {full_cols};\n"
+                "const pad = (head) => [...head, ...Array(cols.length - head.length).fill(0)];\n"
+                "const rows = [\n"
+                "  pad([0, 0, 'silo', 1, 0, 0, 16, 100]),\n"
+                "  pad([1, 0, 'tower', 2, 2, 1, 0, 5]),\n"
+                "  pad([2, 0, 'monument', 3, 1, 2, 4, 0]),\n"
+                "];\n"
+                "const all = runQuery(rows, null, cols);\n"
+                "const isData = runQuery(rows, parseQuery('is:data', cols), cols);\n"
+                "const extPy = runQuery(rows, parseQuery('ext:py', cols, () => '', (i) => ['.csv', '.bin', '.py'][i] || ''), cols);\n"
+                "console.log(JSON.stringify({all: {loc: all.loc, rows: all.rows, count: all.count}, "
+                "isData: {loc: isData.loc, rows: isData.rows, count: isData.count}, "
+                "extPy: {loc: extPy.loc, rows: extPy.rows, count: extPy.count}}));\n"
+            )
+        proc = subprocess.run(
+            [node, probe], capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_facet_loc_sum_is_lines_only_on_a_mixed_fixture(self):
+        """`runQuery.loc` over the whole mixed index equals the lines-only
+        hand sum (5), and the silo's 100 lands in `rows` — never in `loc`.
+        RED on the attempt-1 viewer (mixed 105), GREEN after the split."""
+        out = self._probe()
+        self.assertEqual(out["all"]["loc"], 5)
+        self.assertEqual(out["all"]["rows"], 100)
+        self.assertEqual(out["all"]["count"], 3)
+        # Each population alone stays in its own number.
+        self.assertEqual(out["isData"], {"loc": 0, "rows": 100, "count": 1})
+        self.assertEqual(out["extPy"], {"loc": 5, "rows": 0, "count": 1})
+
+    def test_filter_summary_wording_names_rows_apart_from_lines(self):
+        """The printed summary must never call rows "lines": with both
+        populations present it names lines and data rows apart, assembled
+        exactly as `main.js` assembles it from the `runQuery` result."""
+        out = self._probe()
+        result = out["all"]
+        # The same assembly `main.js` writes to `#filter-summary`.
+        summary = (
+            f"{result['count']} files · {result['loc']} lines"
+            + (f" · {result['rows']} data rows" if result["rows"] > 0 else "")
+            + " · in 1 district"
+        )
+        self.assertEqual(summary, "3 files · 5 lines · 100 data rows · in 1 district")
+        self.assertNotIn("105 lines", summary)
+        self.assertNotIn("104 lines", summary)
 
 
 if __name__ == "__main__":

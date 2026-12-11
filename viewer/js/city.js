@@ -1259,7 +1259,7 @@ export function lensColour(THREE, source, lens, building, archetype, territoryAu
   if (lens === 'health') return out.set(HEALTH_COLOURS[healthSignal(building, manifest.flags || {})]);
   const author = authorTint ? source.s(building.author) : '';
   out.copy(tintFor(THREE, ARCHETYPE_COLORS[archetype] || 0x777777, author, author ? 0.45 : 0));
-  const downtownEligible = Boolean(manifest.flags && manifest.flags.downtown);
+  const downtownEligible = Boolean(manifest.flags && manifest.flags.centrality);
   if (downtownEligible && building.downtown) out.lerp(new THREE.Color(0x8fd6ff), 0.4);
   return out;
 }
@@ -1508,7 +1508,7 @@ export class CityMesh {
     const knowledgeEligible = option('knowledge', flag('knowledge'));
     const churnEligible = option('churn', flag('churn'));
     const ageEligible = option('age', flag('age'));
-    const downtownEligible = option('downtown', flag('downtown'));
+    const downtownEligible = option('downtown', flag('centrality'));
     const bugproneEligible = option('bugprone', flag('defects'));
     const codesEligible = option('codes', flag('codes'));
     // The two that were numbers with no form: a zombie's conjunction of age,
@@ -4594,12 +4594,13 @@ export function createImpostors(THREE, manifest, residentIds) {
 
   missing.forEach((district, index) => {
     const [x, z, w, h] = district.rect;
-    const envelope = district.skyline.envelope || [10, 10];
+    const skyline = district.skyline || {};
+    const envelope = skyline.envelope || [10, 10];
     // One massing block standing in for the district's skyline: wide enough to
     // read as a block, tall enough to read as its tallest building.
     const width = Math.max(8, Math.min(w * 0.7, envelope[0] * 3));
     const depth = Math.max(8, Math.min(h * 0.7, envelope[1] * 3));
-    const height = Math.max(6, district.skyline.maxHeight * 0.85);
+    const height = Math.max(6, (Number.isFinite(skyline.maxHeight) ? skyline.maxHeight : 0) * 0.85);
     matrix.makeScale(width, height, depth);
     // On the district's own plinth, like the buildings it stands in for: an
     // impostor at `y = 0` was up to 0.42 m inside the plate of a nested folder,

@@ -1,9 +1,12 @@
 """Python parsing via the standard-library ``ast`` module.
 
-Height comes from logical source lines, not bytes.  Logical means: physical
-lines minus blank lines, minus comment lines (found with ``tokenize``, so a ``#``
-inside a string is not miscounted), minus docstring bodies (found with ``ast``,
-so a long help block does not inflate the building).
+Height comes from logical source lines, not bytes.  Logical means: the lines
+that carry code -- a line with a trailing ``#`` comment still carries its code,
+a comment-only line does not, and a docstring body does not (found with
+``ast``, so a long help block does not inflate the building).  A ``#`` inside a
+string is not a comment (found with ``tokenize``).  ``comment_lines`` and
+``doc_lines`` still count every line a comment or docstring touches, so the
+documentation ratio keeps its old meaning.
 
 Floors are one per top-level function or class, with methods hanging off a class
 as nested floors at ``depth=1``.
@@ -52,6 +55,44 @@ def _comments(source: str) -> tuple[set[int], int]:
     return found, debt
 
 
+_TRIVIA_TOKENS = frozenset(
+    {
+        tokenize.COMMENT,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENDMARKER,
+    }
+)
+
+
+def _code_lines(source: str, doc_spans: tuple = ()) -> set[int] | None:
+    """Line numbers carrying a real token, or ``None`` when tokenize refuses.
+
+    A trailing comment (``x = 1  # note``) leaves code tokens on its line, so
+    the line is code; only a line whose tokens are all trivia is not.  A
+    multi-line string touches every line it spans, blanks included, which is
+    what keeps a blank inside an ordinary (non-docstring) string literal
+    counted once, as code.  A docstring's own ``STRING`` token is skipped:
+    its interior lines then carry no mark at all, and its first/last lines
+    count only when a real token shares them (``def f(): \"\"\"d\"\"\"``).
+    """
+    touched: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type in _TRIVIA_TOKENS:
+                continue
+            if tok.type == tokenize.STRING and doc_spans:
+                if any(start <= tok.start and tok.end <= end for start, end in doc_spans):
+                    continue
+            for number in range(tok.start[0], tok.end[0] + 1):
+                touched.add(number)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    return touched
+
+
 def _docstring_lines(tree: ast.AST) -> set[int]:
     """Line numbers covered by module, class and function docstrings."""
     covered: set[int] = set()
@@ -71,6 +112,29 @@ def _docstring_lines(tree: ast.AST) -> set[int]:
             end = getattr(first, "end_lineno", start) or start
             covered.update(range(start, end + 1))
     return covered
+
+
+def _docstring_spans(tree: ast.AST) -> tuple:
+    """``((start_row, start_col), (end_row, end_col))`` per docstring."""
+    spans = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = getattr(node, "body", None)
+        if not body:
+            continue
+        first = body[0]
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            value = first.value
+            start = (value.lineno, value.col_offset)
+            end_lineno = getattr(value, "end_lineno", value.lineno) or value.lineno
+            end = (end_lineno, getattr(value, "end_col_offset", value.col_offset) or 0)
+            spans.append((start, end))
+    return tuple(spans)
 
 
 def _floor_from(node: ast.AST, kind: str, depth: int, docstring: str) -> Floor:
@@ -349,9 +413,37 @@ def parse_python(source: str) -> ParseResult:
     docstrings = _docstring_lines(tree)
     total = len(source.splitlines())
 
-    blank = sum(1 for line in source.splitlines() if not line.strip())
-    logical = total - blank - len(comments - docstrings) - len(docstrings)
-    logical = max(0, logical)
+    # Height is the lines that carry code.  Subtracting comment and docstring
+    # line *sets* from the total loses a line that carries both code and a
+    # trailing comment, and double-subtracts a blank inside a docstring (it is
+    # already a blank line), so count the survivors directly: a line is code
+    # iff tokenize puts a real token on it, with docstring string tokens
+    # excluded, so a docstring-only line carries no mark and a shared line
+    # (``def f(): \"\"\"d\"\"\"``, code after ``;``) keeps counting through its
+    # other tokens.  ``comment_lines``/``doc_lines`` keep their old meaning --
+    # every line a comment or docstring touches -- so the documentation ratio
+    # does not move with this fix.
+    code = _code_lines(source, _docstring_spans(tree))
+    if code is None:
+        # Untokenizable source.  ``parse_python`` only reaches the counting
+        # below with a tree it built -- the original source, or the
+        # line-for-line ``match`` re-read, which tokenizes by construction --
+        # so this is a defensive path, not a measured one.  Count a line as
+        # code when text precedes its first ``#`` (a trailing comment keeps
+        # its line, a comment-only line does not), and drop docstring lines
+        # that carry nothing but the docstring opener.
+        lines = source.splitlines()
+        logical = 0
+        for number, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            if number in comments and not line.partition("#")[0].strip():
+                continue
+            if number in docstrings and line.strip().startswith(('"""', "'''")):
+                continue
+            logical += 1
+    else:
+        logical = len(code)
 
     entrypoints = _entrypoint_names(tree)
     floors: list[Floor] = []

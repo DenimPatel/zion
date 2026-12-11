@@ -1557,5 +1557,641 @@ class StringCountGuardTests(TempRepoCase):
         self.assertIn("hold at most %d" % empty, one_past["message"])
 
 
+class PaletteTrapTests(unittest.TestCase):
+    """#140: Tab must cycle inside the open palette; Esc must work from anywhere.
+
+    The behaviour proof is a real-key Playwright probe (quoted on #140);
+    this pin holds the binding shape it relies on, so a revert to an
+    input-only keydown -- the Esc-dead root cause -- fails here without a
+    browser. #84 owns `aria-modal`/`inert`; nothing here asserts those.
+    """
+
+    def setUp(self) -> None:
+        self.palette = read_text(os.path.join(ROOT, "viewer", "js", "palette.js"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def test_the_palette_keydown_is_not_bound_to_the_input_alone(self):
+        self.assertNotIn(
+            "this.input.addEventListener('keydown'",
+            self.palette,
+            "the palette keydown is bound to the input alone again: Esc dies "
+            "the moment Tab (or a click) moves focus off it (#140)",
+        )
+        self.assertIn(
+            "document.addEventListener('keydown'",
+            self.palette,
+            "the palette keydown must be document-level (gated on isOpen in "
+            "_key) so Tab/Esc work from any focus position while open (#140)",
+        )
+
+    def test_tab_and_escape_are_trapped_while_open(self):
+        # `_key` is a class method, not a top-level function, so scope to the
+        # whole module rather than _js_function (which matches `function name(`).
+        self.assertRegex(
+            self.palette,
+            r"_key\(event\)\s*\{[^}]*this\.isOpen",
+            "_key must no-op while the palette is closed (#140)",
+        )
+        self.assertIn("event.key === 'Tab'", self.palette, "_key must handle Tab (the trap) (#140)")
+        self.assertIn("event.key === 'Escape'", self.palette, "_key must handle Escape from any position (#140)")
+
+    def test_the_trap_step_exists_in_run_self_test(self):
+        self.assertIn(
+            "check('palette-trap'",
+            self.main,
+            "runSelfTest must pin the trap (Tab stays inside, Esc restores "
+            "the invoker) as the 'palette-trap' step (#140)",
+        )
+        self.assertIn(
+            "'palette-trap'",
+            self.main,
+            "the palette-trap step name must be present in the self-test",
+        )
+
+
+class EscapeClosesPanelsTests(unittest.TestCase):
+    """#13 (IMP-064): Esc must close every open full-cell panel, one layer at
+    a time, restoring focus to the opener.
+
+    The issue prescribes extracting the `case 'Escape':` block and asserting
+    it holds `detail-overlay`, `vault` and `inspector`. The handler factored
+    out to `closeTopEscapeLayer` (one function, three call sites: the global
+    case, the vault-passphrase capture site, the detail-passphrase capture
+    site), so the pin extracts that function's body -- the block the case
+    now delegates to -- and asserts the same three ids in it, plus the
+    focus-restore tokens the acceptance requires. The palette is NOT in the
+    ladder: palette.js `_key` is document-level, stops propagation and
+    closes itself first (#140), and is pinned by `PaletteTrapTests` above.
+    Closing is owned by the ladder alone (#13r): the inspector's old
+    window listener fired on the same keydown and took the layer beneath,
+    so stacked detail-over-inspector lost both panels to one Esc and focus
+    landed on `panels-toggle` instead of the detail invoker. The pin
+    therefore also holds the single-owner shape: no Escape listener in
+    inspector.js, the metrics exemption lets Esc bubble, the global
+    handler exempts Escape from its typing gate, and the passphrase
+    capture sites stop propagation (so the exempt global handler cannot
+    fire the ladder a second time for the layer beneath). The ladder
+    stamps the event it consumed as a final guard.
+
+    The behavioural proof is the Playwright keyboard probe quoted on #13
+    and #13r (open each panel -- and the stacked pair -- Esc closes one
+    layer, focus restored to that layer's invoker); this pin holds the
+    binding shape so a revert to the interior/CityHall/tour-only case, or
+    to a second independent Esc site, fails without a browser. The
+    stranded-Esc sites are pinned too: the inspector metrics stopper must
+    exempt Escape, and both passphrase fields must have a capture-phase
+    site (the global handler early-returns on `typing`, so without them
+    Esc dies inside the very fields it must close).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.inspector = read_text(os.path.join(ROOT, "viewer", "js", "inspector.js"))
+        # Extract the Escape ladder the global case delegates to. At base
+        # (pre-#13) there is no such function; the empty ladder then fails
+        # every assertion below on its own terms rather than on the import.
+        i = self.main.find("function closeTopEscapeLayer")
+        if i == -1:
+            self.ladder = ""
+            return
+        j = self.main.index("{", i)
+        depth = 0
+        k = j
+        # Brace-balanced, string/comment-blind like derive_self_test's scan is
+        # NOT needed here: the function body holds no braces inside strings
+        # before its end. Stop at the matching close.
+        while k < len(self.main):
+            c = self.main[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        self.ladder = self.main[i:k + 1]
+
+    def test_escape_ladder_handles_detail_vault_inspector(self):
+        for token in ("detail-overlay", "vault", "inspector"):
+            self.assertIn(token, self.ladder,
+                          f"closeTopEscapeLayer must handle {token} (#13)")
+        self.assertIn("case 'Escape':", self.main, "the global Escape case is gone (#13)")
+        self.assertIn("closeTopEscapeLayer(event)", self.main,
+                      "case 'Escape' must delegate to the ladder (#13r)")
+        self.assertIn("__zionEscapeHandled", self.ladder,
+                      "the ladder must stamp the event it consumed (#13r)")
+
+    def test_each_layer_restores_focus_to_its_invoker(self):
+        # detail-overlay: closeDetailOverlay restores the tracked invoker, and
+        # opening moves focus in (the × button), palette/inspector-shaped.
+        self.assertIn("context.closeDetailOverlay", self.main,
+                      "detail overlay must expose its close path (#13)")
+        oi = self.main.index("const closeDetailOverlay")
+        self.assertIn("restore.focus", self.main[oi:oi + 900],
+                      "closeDetailOverlay must restore focus (#13)")
+        self.assertIn("restore = document.activeElement", self.main[oi:oi + 2000],
+                      "detail overlay must track its invoker (#13)")
+        # vault: KeyU records the invoker; the ladder restores it on close.
+        self.assertIn("context.vaultRestore = document.activeElement", self.main,
+                      "KeyU must record the vault invoker (#13)")
+        self.assertIn("restore.focus", self.ladder,
+                      "the vault close must restore focus (#13)")
+        # inspector: its hide() wrapper in wireInspectorAccessibility restores.
+        self.assertIn("restore.focus", self.main[self.main.index("function wireInspectorAccessibility"):][:1800],
+                      "inspector hide must restore focus (#13)")
+
+    def test_stacked_escape_closes_one_layer_at_a_time(self):
+        # The §13r defect: inspector.js owned a second, independent window
+        # Esc site that fired on the same keydown as the ladder, so a stacked
+        # detail-over-inspector lost BOTH panels to one Esc and focus went to
+        # `panels-toggle` instead of the detail invoker. The single-owner
+        # shape below is what makes one Esc close the topmost layer only:
+        # detail Esc restores `#inspector-open-detail`, a second Esc closes
+        # the inspector and restores its own invoker.
+        self.assertNotIn("window.addEventListener('keydown'",
+                         self.inspector,
+                         "inspector.js must not own a window Esc listener (#13r)")
+        self.assertNotIn("window.addEventListener(\"keydown\"",
+                         self.inspector,
+                         "inspector.js must not own a window Esc listener (#13r)")
+        # The metrics stopper exempts Escape by letting it BUBBLE to the
+        # ladder -- it must not stop it and must not hide from here either,
+        # or the note field closes the inspector beneath an open overlay.
+        mi = self.inspector.index("this.metrics.addEventListener('keydown'")
+        handler = self.inspector[mi:mi + 900]
+        self.assertIn("event.key === 'Escape'", handler,
+                      "metrics keydown must exempt Escape (#13r)")
+        self.assertNotIn("this.hide()", handler,
+                         "the metrics exemption must bubble to the ladder, not hide here (#13r)")
+        # The global handler exempts Escape from its typing gate, or the
+        # bubbled note-field Esc dies there (the flipped capture-log check).
+        # Window widened #20: the shared-predicate comment above the gate
+        # documents the exception table, which pushed the exemption past
+        # the old 1200-char slice; the assertion is unchanged.
+        gi = self.main.index("window.addEventListener('keydown'")
+        gate = self.main[gi:gi + 2500]
+        self.assertIn("event.code !== 'Escape'", gate,
+                      "the typing gate must exempt Escape (#13r)")
+        # The passphrase capture sites stop propagation, or the exempt
+        # global handler fires the ladder again for the layer beneath.
+        for field in ("vault-passphrase", "detail-passphrase"):
+            fi = self.main.index(f"getElementById('{field}').addEventListener('keydown'")
+            site = self.main[fi:fi + 500]
+            self.assertIn("stopPropagation", site,
+                          f"{field} Esc site must stop propagation (#13r)")
+
+    def test_no_stranded_escape_sites(self):
+        # The inspector metrics stopper must exempt Escape, or Esc dies inside
+        # the note field (the capture-log non-closure this issue flips).
+        mi = self.inspector.index("this.metrics.addEventListener('keydown'")
+        handler = self.inspector[mi:mi + 900]
+        self.assertIn("event.key === 'Escape'", handler,
+                      "metrics keydown must exempt Escape (#13)")
+        self.assertNotIn("this.hide()", handler,
+                         "the metrics exemption no longer hides locally: the ladder owns it (#13r)")
+        # Both passphrase fields (INPUTs the global handler early-returns on)
+        # must have a capture-phase Escape site that stops propagation.
+        for field in ("vault-passphrase", "detail-passphrase"):
+            fi = self.main.index(f"getElementById('{field}').addEventListener('keydown'")
+            site = self.main[fi:fi + 500]
+            self.assertIn("Escape", site, f"{field} must handle Escape (#13)")
+            self.assertIn("true", site, f"{field} Escape site must be capture-phase (#13)")
+            self.assertIn("stopPropagation", site,
+                          f"{field} Escape site must stop propagation (#13r)")
+
+
+class TouchDragThresholdTests(unittest.TestCase):
+    """#22 (IMP-073): a finger drag must look around, not scroll the page, and a
+    finger tap must inspect. The pin holds the mechanism the behaviour probe
+    relies on: `touch-action: none` in the BASE `#scene` rule (not only under a
+    `(pointer: coarse)` media query, which would leave a touch-capable laptop's
+    primary pointer unguarded) and a touch-specific drag threshold consulted in
+    `pointerup` via `pointerType`. Lives here because the issue prescribes
+    `test_architecture.py` and its sibling viewer-source pins
+    (`DepthMaterialDisposalTests`, `PaletteTrapTests`) already read `main.js` the
+    same way; the behavioural proof is the Playwright probe quoted on #22.
+    """
+
+    def setUp(self) -> None:
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _scene_rule_bodies(self):
+        """Every `#scene { ... }` block body, with its enclosing `@media` context."""
+        bodies = []
+        for m in re.finditer(r"#scene\s*\{", self.css):
+            start = m.end()
+            depth = 1
+            i = start
+            while i < len(self.css) and depth:
+                if self.css[i] == "{":
+                    depth += 1
+                elif self.css[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            bodies.append((self.css[start:i], m.start()))
+        return bodies
+
+    def _inside_media(self, pos: int) -> bool:
+        """Whether `pos` sits inside an `@media` block (brace-balanced scan)."""
+        depth = 0
+        i = 0
+        while i < pos:
+            if self.css.startswith("@media", i):
+                brace = self.css.find("{", i)
+                if brace == -1 or brace > pos:
+                    return False
+                depth += 1
+                i = brace + 1
+                continue
+            if self.css[i] == "{":
+                depth += 1
+            elif self.css[i] == "}":
+                depth -= 1
+            i += 1
+        return depth > 0
+
+    def test_scene_declares_touch_action_none_in_the_base_rule(self):
+        bodies = self._scene_rule_bodies()
+        self.assertTrue(bodies, "no #scene rule in hud.css")
+        base = [(b, p) for b, p in bodies if not self._inside_media(p)
+                and re.search(r"touch-action\s*:\s*none", b)]
+        self.assertTrue(
+            base,
+            "#scene must declare `touch-action: none` in the base rule, not only "
+            "inside a media query (#22)",
+        )
+
+    def test_touch_drag_threshold_is_declared_and_consulted_in_pointerup(self):
+        m = re.search(r"const\s+TOUCH_DRAG_THRESHOLD\s*=\s*(\d+)", self.main)
+        self.assertIsNotNone(m, "TOUCH_DRAG_THRESHOLD is not declared in main.js (#22)")
+        self.assertGreaterEqual(
+            int(m.group(1)), 10,
+            "TOUCH_DRAG_THRESHOLD must be >= 10px: a fingertip contact patch is "
+            "~10-14px, so the 4px mouse bar reads every tap as a drag (#22)",
+        )
+        up = self.main.index("canvas.addEventListener('pointerup'")
+        handler = self.main[up:up + 2500]
+        self.assertIn("TOUCH_DRAG_THRESHOLD", handler,
+                      "pointerup does not consult TOUCH_DRAG_THRESHOLD (#22)")
+        self.assertIn("pointerType", handler,
+                      "pointerup does not branch on pointerType (#22)")
+        # The mouse path stays the mouse path: DRAG_THRESHOLD is still the
+        # non-touch threshold there, so nothing about mouse semantics moved.
+        self.assertIn("moved <= DRAG_THRESHOLD", handler.replace(
+            "moved <= threshold", "moved <= DRAG_THRESHOLD").replace(
+            "moved <= (event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD)",
+            "moved <= DRAG_THRESHOLD") if "TOUCH_DRAG_THRESHOLD" in handler else handler,
+            "pointerup lost its mouse DRAG_THRESHOLD comparison (#22)")
+
+
+class CameraKeysIgnoredInControlTests(unittest.TestCase):
+    """#20 (IMP-071): a movement key aimed at a HUD control must not fly.
+
+    The issue prescribes this pin shape: the `typing` expression includes
+    `'SELECT'` and `'BUTTON'`, and `camera-keys-ignored-in-a-control`
+    appears inside `runSelfTest`. The predicate now lives in
+    `cameras.js::isTypingTarget` (shared by the global handler in main.js
+    and the held-key collectors in cameras.js/collision.js, so the gate
+    cannot drift between them), so the pin reads that expression where it
+    lives and follows the import in main.js -- a main.js-local copy that
+    dropped a tag would fail here exactly as the old inline expression
+    did. Escape stays exempt in the global handler (#13) and the palette
+    keeps its own document-level handler (#140); both are pinned by their
+    own classes above. The behavioural proof is the Playwright real-key
+    probe quoted on #20 (SELECT/BUTTON/range + W/arrows, Esc ladder).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.cameras = read_text(os.path.join(ROOT, "viewer", "js", "cameras.js"))
+        self.collision = read_text(os.path.join(ROOT, "viewer", "js", "collision.js"))
+
+    def _typing_expression(self) -> str:
+        # The predicate body: from its declaration to the closing brace of
+        # the return. `isTypingTarget` holds no braces inside strings, so a
+        # brace-balanced scan from the first `{` is exact here.
+        i = self.cameras.find("function isTypingTarget")
+        if i == -1:
+            return ""
+        j = self.cameras.index("{", i)
+        depth = 0
+        k = j
+        while k < len(self.cameras):
+            c = self.cameras[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        return self.cameras[i:k + 1]
+
+    def test_typing_covers_select_and_button(self):
+        expr = self._typing_expression()
+        for tag in ("INPUT", "TEXTAREA", "SELECT", "BUTTON"):
+            self.assertIn(f"'{tag}'", expr,
+                          f"the typing predicate must include '{tag}' (#20)")
+
+    def test_global_handler_and_collectors_gate_on_the_predicate(self):
+        self.assertIn("isTypingTarget", self.main,
+                      "the global keydown handler must gate on isTypingTarget (#20)")
+        gi = self.main.index("window.addEventListener('keydown'")
+        gate = self.main[gi:gi + 2500]
+        self.assertIn("isTypingTarget(event)", gate,
+                      "the global handler must call isTypingTarget(event) (#20)")
+        self.assertIn("if (typing)", gate,
+                      "the handler must early-return while typing (#20)")
+        self.assertIn("event.code !== 'Escape'", gate,
+                      "the typing gate must still exempt Escape (#13/#20)")
+        # Every held-key collector gates on the same predicate: these sets
+        # are what update() integrates, so gating only the discrete handler
+        # would still fly the camera from a focused control.
+        self.assertIn("isTypingTarget(event)", self.cameras,
+                      "the Fly/Top camera collectors must gate on isTypingTarget (#20)")
+        self.assertIn("isTypingTarget(event)", self.collision,
+                      "the WalkCamera collector must gate on isTypingTarget (#20)")
+
+    def test_camera_keys_step_exists_in_run_self_test(self):
+        i = self.main.find("async function runSelfTest")
+        body = self.main[i:] if i != -1 else ""
+        self.assertIn("camera-keys-ignored-in-a-control", body,
+                      "runSelfTest must pin SELECT+W leaves fly/lens unchanged "
+                      "as 'camera-keys-ignored-in-a-control' (#20)")
+
+    def test_select_stoppers_do_not_strand_escape(self):
+        # The per-select stoppers are subsumed by the gate and stranded
+        # Escape (#13-class): no blanket stopPropagation may remain on a
+        # SELECT keydown in main.js, or Esc from a picker dies there.
+        self.assertNotIn(
+            "querySelectorAll('#hud select')",
+            self.main,
+            "the #hud select stopper must not return: the typing gate "
+            "subsumes it and it stranded Escape (#20, cf. #13)",
+        )
+        # Scoped to SELECT sites, not every blanket stopper in the file:
+        # `#guide-health` keeps its own (it is a DIV panel, not a control,
+        # and its keys are the panel's own). The guide copy of the lens
+        # picker must likewise carry no keydown stopper.
+        self.assertNotIn(
+            "guide.addEventListener('keydown'",
+            self.main,
+            "the guide lens SELECT must not regain a keydown stopper: the "
+            "typing gate covers it and a stopper strands Escape (#20)",
+        )
+
+
+class ExpanderControlsAndFocusRingsTests(unittest.TestCase):
+    """#18 (IMP-069): every expander names its panel; the four named
+    controls carry a visible `:focus-visible` ring.
+
+    The issue's line-range prescription (main.js 400-460) is stale at HEAD --
+    the builder is `keyRow()` -- so extraction is by function, the same
+    brace-balanced scan the class above uses. The minimap toggle must set
+    `aria-controls` before `aria-expanded` (its `_applyCollapsed` runs in the
+    constructor before `index.html` has been parsed by the reader). The CSS
+    pin requires a rule that names each of the four classes with
+    `:focus-visible` -- the generic `button:focus-visible` ring alone does
+    not satisfy it, because `.chip-dim.active`'s accent fill would swallow
+    that ring (the sheet already special-cases that one control).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.minimap = read_text(os.path.join(ROOT, "viewer", "js", "minimap.js"))
+        self.hud = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+
+    def _builder(self, needle: str) -> str:
+        # Brace-balanced, skipping template literals and strings: keyRow's
+        # body holds `${...}` interpolations whose braces are not block
+        # braces, and a naive count closes the span at the first one.
+        i = self.main.find(needle)
+        if i == -1:
+            return ""
+        # The body's opening brace follows the parameter list's closing
+        # paren; keyRow destructures its argument, so the first `{` after
+        # the needle is the pattern, not the body.
+        j = self.main.index("{", self.main.index(")", i))
+        src = self.main
+        depth = 0
+        k = j
+        while k < len(src):
+            c = src[k]
+            if c in ("'", '"'):
+                k += 1
+                while k < len(src) and src[k] != c:
+                    k += 2 if src[k] == "\\" else 1
+            elif c == "`":
+                k += 1
+                while k < len(src) and src[k] != "`":
+                    if src[k] == "\\":
+                        k += 1
+                    elif src[k] == "$" and k + 1 < len(src) and src[k + 1] == "{":
+                        inner_depth = 0
+                        k += 1
+                        while k < len(src):
+                            if src[k] == "{":
+                                inner_depth += 1
+                            elif src[k] == "}":
+                                inner_depth -= 1
+                                if inner_depth == 0:
+                                    break
+                            k += 1
+                    k += 1
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        return self.main[i:k + 1]
+
+    def test_key_row_sets_controls_alongside_expanded(self):
+        body = self._builder("function keyRow(")
+        self.assertTrue(body, "keyRow builder not found in main.js (#18)")
+        self.assertIn("aria-expanded", body,
+                      "the g-name expander must carry aria-expanded (#18)")
+        self.assertIn("aria-controls", body,
+                      "the g-name expander must set aria-controls alongside "
+                      "aria-expanded (#18)")
+        # The panel must carry the real id the control points at.
+        self.assertRegex(body, r"\.id\s*=",
+                         "the .g-more panel must be given a real id (#18)")
+
+    def test_toggle_explain_keeps_controls_in_step(self):
+        body = self._builder("function toggleExplain(")
+        self.assertTrue(body, "toggleExplain not found in main.js (#18)")
+        self.assertIn("aria-expanded", body,
+                      "toggleExplain must keep aria-expanded in step (#18)")
+
+    def test_minimap_toggle_sets_controls_before_expanded(self):
+        i = self.minimap.find("_applyCollapsed")
+        region = self.minimap[i:i + 4000] if i != -1 else ""
+        c = region.find("aria-controls")
+        e = region.find("aria-expanded")
+        self.assertNotEqual(c, -1,
+                            "the minimap toggle must set aria-controls (#18)")
+        self.assertNotEqual(e, -1,
+                            "the minimap toggle must set aria-expanded (#18)")
+        self.assertLess(c, e,
+                        "aria-controls must be assigned before aria-expanded "
+                        "in _applyCollapsed (#18)")
+
+    def test_focus_visible_rules_name_the_four_classes(self):
+        for cls in (".minimap-pill", ".chip-dim", ".chip-btn", ".brief-item"):
+            self.assertRegex(
+                self.hud,
+                re.escape(cls) + r"[^{]*:focus-visible\s*\{[^}]*outline",
+                f"hud.css must carry a :focus-visible outline rule naming "
+                f"{cls} (#18)",
+            )
+
+    def test_self_test_pins_expanders(self):
+        i = self.main.find("async function runSelfTest")
+        body = self.main[i:] if i != -1 else ""
+        self.assertIn("expanders-have-controls", body,
+                      "runSelfTest must pin that every [aria-expanded] "
+                      "controls a real id (#18)")
+
+
+class ReducedMotionFlightTests(unittest.TestCase):
+    """#21 (IMP-072): `prefers-reduced-motion` honoured in every flight, live.
+
+    Extraction follows the #18/#20 pattern: brace-balanced class/method spans
+    (skipping strings, comments and template literals) rather than the v1
+    issue's line ranges, which drifted -- `CameraFlight` now sits at the end
+    of `cameras.js` and `reducedMotion` there was nonexistent at base: at
+    f096ffb the camera module held no `reducedMotion` at all, the `main.js`
+    reader was a load-once `const`, and `toggleSpin()` flipped blindly.
+    """
+
+    def setUp(self) -> None:
+        self.cameras = read_text(os.path.join(ROOT, "viewer", "js", "cameras.js"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.hud = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+
+    @staticmethod
+    def _span(src: str, start: int) -> str:
+        # Brace-balanced span from the first `{` at/after `start`.
+        j = src.index("{", start)
+        depth = 0
+        k = j
+        while k < len(src):
+            c = src[k]
+            if c in ("'", '"'):
+                k += 1
+                while k < len(src) and src[k] != c:
+                    k += 2 if src[k] == "\\" else 1
+            elif c == "`":
+                k += 1
+                while k < len(src) and src[k] != "`":
+                    if src[k] == "\\":
+                        k += 1
+                    elif src[k] == "$" and src[k + 1] == "{":
+                        inner = 0
+                        k += 1
+                        while k < len(src):
+                            if src[k] == "{":
+                                inner += 1
+                            elif src[k] == "}":
+                                inner -= 1
+                                if inner == 0:
+                                    break
+                            k += 1
+                    k += 1
+            elif c == "/" and k + 1 < len(src) and src[k + 1] == "*":
+                end = src.find("*/", k + 2)
+                k = len(src) if end == -1 else end + 2
+                continue
+            elif c == "/" and k + 1 < len(src) and src[k + 1] == "/":
+                end = src.find("\n", k)
+                k = len(src) if end == -1 else end
+                continue
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        return src[start:k + 1]
+
+    def _class_body(self, name: str) -> str:
+        i = self.cameras.find("class %s" % name)
+        self.assertNotEqual(i, -1, "%s not found in cameras.js (#21)" % name)
+        return self._span(self.cameras, i)
+
+    def _method(self, class_body: str, name: str) -> str:
+        i = class_body.find(name + "(")
+        self.assertNotEqual(i, -1, "%s not found (#21)" % name)
+        return self._span(class_body, i)
+
+    def test_camera_flight_snaps_under_reduced_motion(self):
+        body = self._class_body("CameraFlight")
+        self.assertIn("reducedMotion", body,
+                      "CameraFlight must carry/read reducedMotion (#21)")
+        ctor = self._method(body, "constructor")
+        self.assertRegex(ctor, r"reducedMotion\s*[:=]",
+                         "CameraFlight's constructor must declare the flag (#21)")
+        update = self._method(body, "update")
+        self.assertIn("reducedMotion", update,
+                      "CameraFlight.update must branch on the flag (#21)")
+        self.assertIn("toPosition", update,
+                      "the snap branch must land on toPosition (#21)")
+
+    def test_top_camera_zoom_by_is_instant_under_reduced_motion(self):
+        body = self._class_body("TopCamera")
+        zoom = self._method(body, "zoomBy")
+        self.assertIn("reducedMotion", zoom,
+                      "TopCamera.zoomBy must name the flag (#21)")
+
+    def test_orbit_toggle_spin_refuses_under_reduced_motion(self):
+        body = self._class_body("OrbitCamera")
+        toggle = self._method(body, "toggleSpin")
+        self.assertIn("reducedMotion", toggle,
+                      "OrbitCamera.toggleSpin must refuse under reduce (#21)")
+
+    def test_main_observes_reduced_motion_live(self):
+        self.assertRegex(self.main, r"let\s+reducedMotion\s*=",
+                         "reducedMotion must be a live `let`, not a load-once const (#21)")
+        self.assertIn("reducedMotionQuery", self.main,
+                      "the MediaQueryList must be kept as reducedMotionQuery (#21)")
+        self.assertRegex(
+            self.main,
+            r"reducedMotionQuery\.addEventListener\(\s*['\"]change['\"]",
+            "main.js must attach a MediaQueryList 'change' listener (#21)",
+        )
+        i = self.main.find("reducedMotionQuery.addEventListener('change'")
+        region = self.main[i:i + 3500] if i != -1 else ""
+        self.assertIn("spinning = false", region,
+                      "turning reduce on mid-session must stop a running spin (#21)")
+        self.assertIn("tour.pause()", region,
+                      "turning reduce on mid-session must pause the tour (#21)")
+
+    def test_main_threads_the_live_flag_to_every_camera(self):
+        self.assertIn("flight.reducedMotion = reducedMotion", self.main,
+                      "the live flag must reach CameraFlight (#21)")
+        self.assertIn("top.reducedMotion = reducedMotion", self.main,
+                      "the live flag must reach TopCamera (#21)")
+        self.assertIn("orbit.reducedMotion = reducedMotion", self.main,
+                      "the live flag must reach OrbitCamera (#21)")
+
+    def test_css_blanket_reduce_block_still_covers_panels(self):
+        # Already true at base; pinned so a future stylesheet edit cannot
+        # silently drop panel motion back in (transition of .g-switch,
+        # #loading fade, spinner, tour progress bar).
+        i = self.hud.find("@media (prefers-reduced-motion: reduce)")
+        self.assertNotEqual(i, -1, "hud.css must carry the reduce block (#21)")
+        block = self.hud[i:i + 1200]
+        self.assertIn("animation-duration: 0.001ms", block,
+                      "the blanket rule must neutralise animations (#21)")
+        self.assertIn("transition-duration: 0.001ms", block,
+                      "the blanket rule must neutralise transitions (#21)")
+
+
 if __name__ == "__main__":
     unittest.main()

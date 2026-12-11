@@ -35,12 +35,12 @@ import {
 } from './city.js';
 import { SkyRig } from './sky.js';
 import { hash32, stableHue } from './facade.js';
-import { FlyCamera, OrbitCamera, TopCamera, CameraFlight } from './cameras.js';
+import { FlyCamera, OrbitCamera, TopCamera, CameraFlight, isTypingTarget } from './cameras.js';
 import { CollisionGrid, WalkCamera } from './collision.js';
 import { Interior, ROOM_LIMITS, cutReport } from './interior.js';
 import { CityHall, Tour } from './tour.js';
 import { DistrictStreamer } from './stream.js';
-import { Vault, vaultDisclosure } from './vault.js';
+import { Vault, vaultDisclosure, validateVaultParams } from './vault.js';
 import { Inspector } from './inspector.js';
 import { FLAG_BITS, FLAG_BITS2, FLAG_ALIASES, HELP as QUERY_HELP, buildFacets, columnIndex, edgeMaps, parseQuery, runQuery, queryColumnUses, similarity, SIMILAR_MARKS, SIMILAR_MIN } from './facets.js';
 import { SelectionOverlay, PlanFlows, LINK_COLOURS, IMPACT_COLOURS, IMPACT_HOPS, blastRadius, linkSummary } from './selection.js';
@@ -58,14 +58,52 @@ const promptEl = document.getElementById('prompt');
 
 const params = new URLSearchParams(location.search);
 
-// `prefers-reduced-motion` is read once, at load, and is a hard switch rather
-// than a setting: the camera stops easing to where it was already going, the
-// rooftop beacons stop blinking, and the tour stops advancing itself. None of
-// that removes content -- a reader who asked for less motion still gets the
-// whole city, the same lines and the same numbers.
-const reducedMotion =
-  typeof window.matchMedia === 'function' &&
-  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+// `prefers-reduced-motion` is a live preference, not a load-once switch
+// (#21): the camera stops easing to where it was already going, the rooftop
+// beacons stop blinking, and the tour stops advancing itself. None of that
+// removes content -- a reader who asked for less motion still gets the whole
+// city, the same lines and the same numbers. The MediaQueryList is kept and
+// observed so flipping the OS setting mid-session re-evaluates without a
+// reload; `reducedMotion` is the single flag every camera reads through
+// `syncReducedMotion()`.
+const reducedMotionQuery =
+  typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+let reducedMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+
+/**
+ * Push the live flag into every camera that owns automatic motion (#21).
+ * Manual flight/walk input is deliberately NOT threaded: WASD/drag/wheel are
+ * user-controlled input, not decorative motion, and damping them would take
+ * control away from the reader who asked for less *automatic* movement.
+ */
+function syncReducedMotion() {
+  if (context.flight) context.flight.reducedMotion = reducedMotion;
+  if (context.top) context.top.reducedMotion = reducedMotion;
+  if (context.orbit) context.orbit.reducedMotion = reducedMotion;
+}
+
+if (reducedMotionQuery) {
+  reducedMotionQuery.addEventListener('change', (event) => {
+    reducedMotion = Boolean(event.matches);
+    syncReducedMotion();
+    if (!reducedMotion) return;
+    // Mid-session turn-on (#21): a running lap stops where it is, a running
+    // tour pauses on its current stop (captions stay readable, N steps it),
+    // and an in-flight eased flight is left for CameraFlight.update to cut
+    // to its target on the next frame -- which also fires adoptFlightArrival
+    // via the render loop, so no caller sequencing changes.
+    if (context.orbit && context.orbit.spinning) {
+      context.orbit.spinning = false;
+      if (state.mode === 'orbit') setOrbitPrompt();
+    }
+    if (context.tour && context.tour.running && !context.tour.paused) {
+      context.tour.pause();
+      setTourPrompt();
+    }
+  });
+}
 
 // Legend layers that start switched off: scaffolding covers thousands of
 // buildings in an active repo and hides the massing, so it is opt-in.
@@ -111,7 +149,12 @@ const renderer = new THREE.WebGLRenderer({
   // performance, so it is only enabled for capture runs.
   preserveDrawingBuffer: params.has('capture'),
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+// The same clamp `resize()` uses -- the minimap's `Math.min(dpr || 1, 2)`,
+// with its `|| 1` guard against a zero/absent ratio -- so the renderer and
+// the minimap never disagree about how many backing-store pixels a CSS
+// pixel is. (The minimap re-reads on every `_measure()`; this is the
+// renderer's startup twin, and `resize()` keeps it honest afterwards.)
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.shadowMap.enabled = state.shadows;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -148,12 +191,49 @@ let lodRebuiltAt = 0;
 function resize() {
   const width = window.innerWidth;
   const height = window.innerHeight;
+  // Re-read the ratio on every resize: a browser zoom, an OS scale change or
+  // a move to a second display changes `window.devicePixelRatio` without
+  // necessarily changing the CSS size, and the ratio set once at startup
+  // would leave the drawing buffer stale (blurry) for the rest of the
+  // session. The clamp is the minimap's (`Math.min(dpr || 1, 2)`), including
+  // its `|| 1` guard for a zero/absent ratio. `setPixelRatio` only resizes
+  // the buffer via `setSize(_width, _height, false)` with three.js's stored
+  // size, which is still the previous CSS size here, so the explicit
+  // `setSize(width, height, false)` below is what lands the new size -- and
+  // when the ratio has not changed `setPixelRatio` is not called at all.
+  const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
   renderer.setSize(width, height, false);
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
   if (context.interior) context.interior.resize(width / height);
 }
 window.addEventListener('resize', resize);
+// A pure ratio change (zoom, display move) fires no `resize` when the CSS
+// viewport is unchanged, so watch the resolution itself. The query is an
+// exact `(resolution: <current>dppx)` -- the acceptance's form -- and the
+// handler re-arms it for the new ratio before resizing, because an exact
+// query only matches at that one ratio: without re-arming, a second step
+// (1 -> 2 -> 1.25 by zooming) would go unwatched. The listeners are
+// page-lifetime: registered once (and re-armed, never duplicated), never
+// removed, which is the same lifetime as the `resize` listener above.
+// `addEventListener` (not the deprecated `addListener`) is the
+// MediaQueryList API. The handler is named so the re-arm replaces the old
+// query's listener rather than stacking a second one beside it.
+let ratioQuery = null;
+function watchResolution() {
+  if (typeof window.matchMedia !== 'function') return;
+  const next = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+  if (next === ratioQuery) return;
+  if (ratioQuery) ratioQuery.removeEventListener('change', onResolution);
+  ratioQuery = next;
+  ratioQuery.addEventListener('change', onResolution);
+}
+function onResolution() {
+  watchResolution();
+  resize();
+}
+watchResolution();
 resize();
 
 // ---------------------------------------------------------------------------
@@ -434,10 +514,17 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
   chip.className = 'chip';
   chip.style.background = hexColour(colour);
 
+  // The explanation panel's id is derived from the row's stable key
+  // (`legend:<id>` / `form:<name>`), never from a counter or a random: the
+  // same row rebuilt carries the same id, so a saved view or a reader's
+  // place cannot drift from one render to the next. The name button is the
+  // expander for exactly this panel, so it names it with aria-controls.
+  const moreId = `guide-more-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
   const name = document.createElement('button');
   name.type = 'button';
   name.className = 'g-name';
   name.textContent = label;
+  name.setAttribute('aria-controls', moreId);
   name.setAttribute('aria-expanded', 'false');
 
   const count = document.createElement('span');
@@ -458,6 +545,7 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
 
   const more = document.createElement('div');
   more.className = 'g-more';
+  more.id = moreId;
   more.hidden = true;
   const text = document.createElement('p');
   text.textContent = description || prettyEncoding(short);
@@ -704,7 +792,7 @@ function renderGuide() {
     p.textContent = 'Repo notes are encrypted. Press U and enter the passphrase to read them.';
     notes.append(p);
   } else {
-    for (const note of manifest.stats.notes || []) {
+    for (const note of ((manifest.stats || {}).notes || [])) {
       const p = document.createElement('p');
       p.textContent = state.source.s(note);
       notes.append(p);
@@ -1234,11 +1322,14 @@ function healthItem(id, column = null, unit = '') {
   button.dataset.building = String(id);
   const path = row ? state.source.s(row[col.path !== undefined ? col.path : col.name]) : '';
   const loc = row ? row[col.loc] : 0;
+  // `#131`: with no section column the meta is the file's size, so its unit is
+  // the row's own population — a silo's number is rows, never "ln".
+  const isSilo = Boolean(row && col.archetype !== undefined && row[col.archetype] === 'silo');
   const meta = document.createElement('span');
   meta.className = 'meta';
   meta.textContent = column && row && col[column] !== undefined
     ? `${Number(row[col[column]] || 0).toLocaleString()} ${unit}`
-    : `${Number(loc || 0).toLocaleString()} ln`;
+    : `${Number(loc || 0).toLocaleString()} ${isSilo ? 'rows' : 'ln'}`;
   button.append(meta, document.createTextNode(path || `building ${id}`));
   return button;
 }
@@ -1487,12 +1578,15 @@ function scopedTotals() {
     codes: FLAG_BITS.codes, defects: FLAG_BITS.defect, rising: FLAG_BITS.rising, hubs: FLAG_BITS.hub,
     clones: FLAG_BITS.clone, hiddenCoupling: FLAG_BITS.hiddencoupling,
   };
-  const out = { files: 0, loc: 0, markers: 0, fixes: 0, reach: 0 };
+  const out = { files: 0, loc: 0, rows: 0, markers: 0, fixes: 0, reach: 0 };
   for (const name of Object.keys(bits)) out[name] = 0;
   for (const row of context.facetIndex) {
     if (!scope.has(row[col.id])) continue;
     out.files += 1;
-    out.loc += col.loc !== undefined ? Number(row[col.loc]) || 0 : 0;
+    // Lines population only (#131): a silo's row count is in `rows`, never
+    // summed into `loc`. The archetype column names the silo row.
+    if (row[col.archetype] === 'silo') out.rows += Number(row[col.loc]) || 0;
+    else out.loc += col.loc !== undefined ? Number(row[col.loc]) || 0 : 0;
     out.markers += col.debt !== undefined ? Number(row[col.debt]) || 0 : 0;
     out.fixes += col.fixes !== undefined ? Number(row[col.fixes]) || 0 : 0;
     if (col.impact !== undefined && (Number(row[col.impact]) || 0) > 0) out.reach += 1;
@@ -1508,7 +1602,7 @@ const SCOPED_ROWS = [
   ['untested', 'Untested risk'], ['bugprone', 'Bug-prone'], ['defects', 'Defect-prone'],
   ['rising', 'Rising hotspots'], ['hubs', 'Hubs'], ['codes', 'Code breaches'], ['drift', 'CODEOWNERS drift'],
   ['reach', 'Reachable by an import'], ['markers', 'Debt markers'], ['fixes', 'Fix commits'],
-  ['loc', 'Logical lines'], ['files', 'Files'],
+  ['loc', 'Logical lines'], ['rows', 'Data rows'], ['files', 'Files'],
 ];
 
 function scopedTable(counts) {
@@ -1518,7 +1612,7 @@ function scopedTable(counts) {
     const value = counts[key];
     if (!value) continue;
     const tr = document.createElement('tr');
-    tr.className = key === 'files' || key === 'loc' ? 'info' : 'same';
+    tr.className = key === 'files' || key === 'loc' || key === 'rows' ? 'info' : 'same';
     tr.innerHTML = `<td>${escapeHtml(name)}</td><td class="num">${Number(value).toLocaleString()}</td>`;
     table.append(tr);
   }
@@ -1546,7 +1640,7 @@ function renderDeltaCard(manifest) {
     ['untested', 'Untested risk'], ['oversized', 'Oversized'], ['knowledge', 'Knowledge risk'],
     ['orphans', 'Possible dead code'], ['bugprone', 'Bug-prone'], ['defects', 'Defect-prone'], ['rising', 'Rising hotspots'],
     ['hubs', 'Hubs'], ['clones', 'Clone pairs'], ['hiddenCoupling', 'Hidden coupling'], ['codes', 'Code breaches'],
-    ['debt', 'Debt markers'], ['zonePain', 'Folders in the zone of pain'], ['files', 'Files'], ['loc', 'Logical lines'],
+    ['debt', 'Debt markers'], ['zonePain', 'Folders in the zone of pain'], ['files', 'Files'], ['loc', 'Logical lines'], ['rows', 'Data rows'],
   ];
   const table = document.createElement('table');
   table.className = 'delta-table';
@@ -1558,8 +1652,8 @@ function renderDeltaCard(manifest) {
     const after = (delta.after || {})[key] || 0;
     const change = after - before;
     const tr = document.createElement('tr');
-    // Worse is red for every signal row; for files and lines a change is only information.
-    const neutral = key === 'files' || key === 'loc';
+    // Worse is red for every signal row; for files, lines and rows a change is only information.
+    const neutral = key === 'files' || key === 'loc' || key === 'rows';
     tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
     tr.innerHTML = `<td>${name}</td><td class="num">${before.toLocaleString()}</td><td class="num">&rarr; ${after.toLocaleString()}</td>` +
       `<td class="num">${change > 0 ? '+' : ''}${change.toLocaleString()}</td>`;
@@ -1582,11 +1676,13 @@ function renderDeltaCard(manifest) {
       list.append(li);
     }
   }
-  for (const [id, lines] of (delta.grown || []).slice(0, 5)) {
+  for (const [id, lines, unit] of (delta.grown || []).slice(0, 5)) {
     if (scoped && !state.filterMatches.has(id)) continue;
     const li = document.createElement('li');
     const item = healthItem(id);
-    item.querySelector('.meta').textContent = `+${lines} ln`;
+    // #131: the unit rides with the number; an old city has no third
+    // element and its growth was lines by construction.
+    item.querySelector('.meta').textContent = unit === 'rows' ? `+${lines} rows` : `+${lines} ln`;
     li.append(item);
     list.append(li);
   }
@@ -1722,7 +1818,14 @@ function mainSequencePlot(manifest, rows, highlight = -1) {
   el('line', { x1: px(0), y1: py(1), x2: px(1), y2: py(0), class: 'ms-ideal' });
   el('text', { x: px(0.5), y: size - 3, 'text-anchor': 'middle', class: 'ms-axis' }, 'instability →');
   el('text', { x: 9, y: px(0.5), 'text-anchor': 'middle', class: 'ms-axis', transform: `rotate(-90 9 ${px(0.5)})` }, 'abstractness →');
-  const most = Math.max(1, ...rows.map(([id]) => (manifest.districts[id] || {}).buildings || 1));
+  // A loop, not a spread sum into Math.max: `rows` is one entry per district,
+  // and this plot is drawn during boot (via the Health tab), so an unbounded
+  // spread would RangeError on a large-enough city before it ever painted (#15).
+  let most = 1;
+  for (const [id] of rows) {
+    const buildings = (((manifest || {}).districts || [])[id] || {}).buildings || 1;
+    if (buildings > most) most = buildings;
+  }
   for (const [id, a, i, , zone] of rows) {
     const d = manifest.districts[id];
     const r = 2 + 4 * Math.sqrt(((d && d.buildings) || 1) / most);
@@ -1975,7 +2078,7 @@ function renderCensusCard(manifest) {
   const rows = [
     ['hotspots', 'Hotspots'], ['cycles', 'Cycles'], ['violations', 'Layering'], ['untested', 'Untested risk'],
     ['bugprone', 'Bug-prone'], ['debt', 'Debt markers'], ['codes', 'Code breaches'], ['zonePain', 'Zone of pain'],
-    ['files', 'Files'], ['loc', 'Logical lines'],
+    ['files', 'Files'], ['loc', 'Logical lines'], ['rows', 'Data rows'],
   ];
   const table = document.createElement('table');
   table.className = 'delta-table census-table';
@@ -1985,7 +2088,7 @@ function renderCensusCard(manifest) {
     const last = values[values.length - 1];
     const change = last - values[0];
     const tr = document.createElement('tr');
-    const neutral = key === 'files' || key === 'loc';
+    const neutral = key === 'files' || key === 'loc' || key === 'rows';
     tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
     const name = document.createElement('td');
     name.textContent = label;
@@ -2318,7 +2421,7 @@ function setupPalette() {
         const col = columnIndex(manifest.indexColumns);
         for (const row of context.facetIndex) {
           const path = state.source.s(row[col.path]);
-          if (path) items.push({ kind: 'building', id: row[col.id], text: path, hint: `${(row[col.loc] || 0).toLocaleString()} lines` });
+          if (path) items.push({ kind: 'building', id: row[col.id], text: path, hint: `${(row[col.loc] || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'lines'}` });
         }
       }
       return items;
@@ -2385,7 +2488,9 @@ function miniMapNavigate(x, z, how) {
     return;
   }
   const district = context.minimap && context.minimap.districtAt({ x, z });
-  const h = district ? district.skyline.maxHeight : 12;
+  const h = district && district.skyline && Number.isFinite(district.skyline.maxHeight)
+    ? district.skyline.maxHeight
+    : 12;
   if (how !== 'scrub') {
     teleportTo({ kind: 'point', x, z, h });
     return;
@@ -2542,18 +2647,22 @@ document.getElementById('guide-reset').addEventListener('click', resetKeys);
 
 function renderTitle() {
   const manifest = state.source.manifest;
-  const stats = manifest.stats;
+  // `stats`/`meta` ride the boot path (called unconditionally in `boot`), so a
+  // partial manifest must degrade to a blank subtitle rather than throw before
+  // the first frame (#15).
+  const stats = manifest.stats || {};
+  const meta = manifest.meta || {};
   document.getElementById('city-name').textContent = state.source.locked
     ? 'Zion — locked'
     : 'Zion';
-  const hidden = manifest.meta.noiseExcluded
-    ? ` · ${manifest.meta.noiseExcluded} ignored files hidden`
+  const hidden = meta.noiseExcluded
+    ? ` · ${meta.noiseExcluded} ignored files hidden`
     : '';
   document.getElementById('city-subtitle').textContent =
-    `${stats.fileCount.toLocaleString()} buildings · ` +
-    `${stats.districtCount} districts · ` +
-    `${stats.logicalLoc.toLocaleString()} logical lines · ` +
-    `${Math.round(stats.docCoverage * 100)}% documented` +
+    `${(stats.fileCount || 0).toLocaleString()} buildings · ` +
+    `${stats.districtCount || 0} districts · ` +
+    `${(stats.logicalLoc || 0).toLocaleString()} logical lines${stats.rowsLoc ? ` · ${stats.rowsLoc.toLocaleString()} data rows` : ''} · ` +
+    `${Math.round((stats.docCoverage || 0) * 100)}% documented` +
     hidden;
 }
 
@@ -2813,7 +2922,7 @@ class FilterResults {
       const district = state.source.manifest.districts[row[col.district]];
       li.append(
         textSpan('r-path', path || `building ${row[col.id]}`),
-        textSpan('r-meta', `${(Number(row[col.loc]) || 0).toLocaleString()} ln`),
+        textSpan('r-meta', `${(Number(row[col.loc]) || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'ln'}`),
         textSpan('r-where', `${row[col.archetype] || ''}`),
         textSpan('r-meta', district ? state.source.districtLabel(district) : ''),
       );
@@ -3003,9 +3112,13 @@ function applyActiveFilter(deferSummary) {
     });
     state.filterMatches = result.ids;
     context.city.applyFilter(result.ids);
+    // `#131`: the two populations are named apart — a silo's rows are never
+    // printed as lines. `rows` is 0 on a city with no data files, so the
+    // clause simply does not appear there.
     const numbers =
-      `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines ` +
-      `· in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
+      `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines` +
+      ((result.rows || 0) > 0 ? ` · ${result.rows.toLocaleString()} data rows` : '') +
+      ` · in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
       (focus ? ' · inside the selected folder' : '');
     // What the query could not do, in the same voice as the numbers and without
     // an error style: `sort:bogus`, or `sort:score` with no `similar:` in the
@@ -3266,12 +3379,26 @@ function setFilterText(query) {
 function setupDetailOverlay() {
   const overlay = document.getElementById('detail-overlay');
   const close = document.getElementById('detail-overlay-close');
-  if (close) close.addEventListener('click', () => { overlay.hidden = true; });
+  // Invoker tracked here in the palette's shape (`invoker`, palette.js open/close):
+  // the element that had focus when the overlay opened is what Esc (and the ×
+  // button) hand focus back to. The × is the first focusable inside, so close()
+  // moves focus INTO the overlay like the inspector does on open. Reused close
+  // path for BOTH the button and `case 'Escape'` (#13), so the two cannot drift.
+  let restore = null;
+  const closeDetailOverlay = () => {
+    overlay.hidden = true;
+    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    restore = null;
+  };
+  context.closeDetailOverlay = closeDetailOverlay;
+  if (close) close.addEventListener('click', closeDetailOverlay);
   if (context.inspector) {
     context.inspector.onOpenDetail = (kind, id) => {
       if (!overlay) return;
       resetDetailPanel();
+      restore = document.activeElement;
       overlay.hidden = false;
+      if (close) close.focus();
       const render = kind === 'building' ? renderBuilding : renderDistrict;
       render(state.source, id).catch((error) => {
         document.getElementById('detail-title').textContent = `Could not load: ${error.message}`;
@@ -3406,12 +3533,17 @@ function setupFilterAndLens() {
       rememberLens(event.target.value);
     });
   }
-  // A <select> is a text field to a keyboard: typing a letter on one used to
-  // fire the global shortcut of the same name, so the picker's own arrow keys
-  // also moved the camera. Every select in the HUD stops here.
-  for (const select of document.querySelectorAll('#hud select')) {
-    select.addEventListener('keydown', (event) => event.stopPropagation());
-  }
+  // A <select> is a text field to a keyboard: typing a letter on one must
+  // never fire a camera shortcut of the same name. That is now the shared
+  // `typing` gate (`isTypingTarget` in cameras.js, #20) -- it covers SELECT
+  // alongside INPUT/TEXTAREA/BUTTON, gates `/` and every movement key in
+  // the global handler, and gates the held-key collectors. The per-select
+  // `keydown` stopper that used to sit here is gone on purpose: it stopped
+  // Escape too, stranding the #13 ladder whenever focus was in a picker
+  // (Esc from a SELECT closed nothing). The gate exempts Escape instead,
+  // so one Esc still closes exactly one panel layer (#13), and the
+  // picker's own arrow keys keep their native meaning (they change the
+  // selection; they no longer also fly the camera).
   // The territory pickers: the manifest's own author table, so a locked city
   // offers no names until it is unlocked.
   for (const select of authorSelects()) {
@@ -3451,7 +3583,7 @@ function syncAuthorSelects() {
 function fillAuthorSelect() {
   const selects = authorSelects();
   if (!selects.length) return;
-  const authors = (state.source.manifest.stats && state.source.manifest.stats.authors) || [];
+  const authors = (((state.source.manifest || {}).stats || {}).authors) || [];
   const options = [];
   for (const row of authors.slice(0, 60)) {
     const name = state.source.s(row.name);
@@ -3513,10 +3645,10 @@ function setupGuideColour() {
     applyLens(event.target.value);
     rememberLens(event.target.value);
   });
-  guide.addEventListener('keydown', (event) => event.stopPropagation());
-  // Arrow keys on the author picker must not reach the global handler either.
-  const author = document.getElementById('guide-lens-author');
-  if (author) author.addEventListener('keydown', (event) => event.stopPropagation());
+  // No keydown stopper on the guide copy either (#20): the shared `typing`
+  // gate covers SELECT, exempts Escape for the ladder (#13), and leaves the
+  // native arrow behaviour alone. (The author picker below is likewise
+  // ungated-for; `syncAuthorSelects` only mirrors its value.)
 }
 
 /** Switch the colour lens, keeping the select, the key and the city in step. */
@@ -4400,6 +4532,14 @@ function refreshHover(force = false) {
 // ---------------------------------------------------------------------------
 
 const DRAG_THRESHOLD = 4; // pixels; below this a drag is a click
+// A fingertip's contact patch is ~10-14px wide, so the 4px mouse bar reads
+// every tap as a drag that has already started to look around (#22). Touch
+// gets its own bar: a 5px finger tap still inspects, a 40px drag does not.
+// `moved` is Manhattan-accumulated from `pointerdown` (see `pointermove`), so
+// both bars are read against the same travelled distance. Pen follows the
+// mouse bar: its contact is a stylus tip, not a fingertip, so mouse semantics
+// are the honest ones there.
+const TOUCH_DRAG_THRESHOLD = 10; // pixels; below this a touch drag is a tap
 const pointerState = {
   dragging: false,
   moved: 0,
@@ -4458,7 +4598,8 @@ canvas.addEventListener('pointermove', (event) => {
   pointerState.x = event.clientX;
   pointerState.y = event.clientY;
   pointerState.moved += Math.abs(dx) + Math.abs(dy);
-  if (pointerState.moved > DRAG_THRESHOLD) lookDelta(dx, dy);
+  const dragThreshold = event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD;
+  if (pointerState.moved > dragThreshold) lookDelta(dx, dy);
 });
 
 canvas.addEventListener('pointerup', (event) => {
@@ -4471,8 +4612,10 @@ canvas.addEventListener('pointerup', (event) => {
     /* nothing to release */
   }
   // A press that did not move is a click. It acts on the highlighted target, so
-  // what you saw lit up is exactly what responds.
-  if (wasDragging && moved <= DRAG_THRESHOLD && event.button === 0 && state.mode !== 'interior') {
+  // what you saw lit up is exactly what responds. Touch is judged against its
+  // own (larger) bar; every other pointer type keeps the mouse bar (#22).
+  const threshold = event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD;
+  if (wasDragging && moved <= threshold && event.button === 0 && state.mode !== 'interior') {
     const target = hover.target || raycastAtFromEvent(event);
     if (target && target.kind === 'city_hall') {
       context.cityHall.show();
@@ -4533,7 +4676,9 @@ function orbitAround(target) {
       (b.height || 6) * 0.45
     );
   }
-  context.orbit.spinning = true;
+  // Refuse the automatic lap under reduce (#21): focus still centres, but
+  // no camera moves unless the reader drives it.
+  context.orbit.spinning = !reducedMotion;
   setOrbitPrompt();
 }
 
@@ -4702,7 +4847,9 @@ function setMode(mode) {
     // city from all sides" is the whole reason to be here, so it should not
     // need a second keystroke.
     context.orbit.adopt(context.fly);
-    context.orbit.spinning = true;
+    // The lap is automatic motion: under reduce, entering orbit centres
+    // without circling (#21). Space still refuses via toggleSpin.
+    context.orbit.spinning = !reducedMotion;
     document.exitPointerLock?.();
   } else if (previous === 'orbit') {
     // ...and leaving hands the exact vantage back, so O is a genuine toggle
@@ -4734,7 +4881,7 @@ function easeFov(dt) {
     fog.near = fog.userData.near + lift;
     fog.far = fog.userData.far + lift;
   }
-  const manifestFov = state.source.manifest && state.source.manifest.camera ? state.source.manifest.camera.fov : 60;
+  const manifestFov = state.source.manifest && state.source.manifest.camera && Number.isFinite(state.source.manifest.camera.fov) ? state.source.manifest.camera.fov : 60;
   const want = state.mode === 'top' ? context.top.fov : manifestFov;
   if (Math.abs(camera.fov - want) < 0.01) return;
   // The field of view eases toward the plan's; with reduced motion it is simply
@@ -4828,7 +4975,13 @@ function teleportTo(target) {
     point = { x: target.x, z: target.z, h: target.h || 12, size: target.size };
   } else {
     const [x, z, w, h] = target.district.rect;
-    point = { x: x + w / 2, z: z + h / 2, h: target.district.skyline.maxHeight, size: Math.max(w, h) };
+    const skyline = (target.district || {}).skyline || {};
+    point = {
+      x: x + w / 2,
+      z: z + h / 2,
+      h: Number.isFinite(skyline.maxHeight) ? skyline.maxHeight : 12,
+      size: Math.max(w, h),
+    };
   }
   context.cityHall.hide();
   document.body.classList.remove('hall-open');
@@ -4912,17 +5065,131 @@ document.getElementById('lit').addEventListener('input', (event) => {
 // Input
 // ---------------------------------------------------------------------------
 
+/**
+ * One Esc closes ONE layer, topmost first (#13): interior (its own mode) >
+ * detail-overlay > vault > inspector > cityHall+tour. The palette never
+ * reaches here -- palette.js `_key` is document-level while open, stops
+ * propagation and closes itself first (#140) -- so there is no double-binding
+ * and no second keydown site claims it. Likewise narrower Esc sites are
+ * scoped to their own field and stop propagation before this handler: the
+ * filter input (`setupFilterAndLens`, clears the query) and the two
+ * passphrase fields below. The inspector has NO Esc site of its own any
+ * more: its window listener used to fire on the same keydown as this ladder
+ * and closed the layer beneath (stacked detail-over-inspector lost both
+ * panels to one Esc), so closing is owned here alone, and the metrics
+ * stopper in inspector.js exempts Escape so the keydown from the note
+ * field reaches the `typing` gate below, which likewise exempts Escape
+ * (every other typed key still never moves the camera). CityHall/tour
+ * keep their existing combined behaviour as the bottom layer. Factored as
+ * a function because two of the layers live inside text fields where the
+ * global handler below early-returns on `typing`: the vault passphrase and
+ * the detail passphrase are INPUTs, so Esc from inside them would strand
+ * the panel open exactly once a reader had begun to type. Both get a
+ * capture-phase site here (below) that calls this function for their own
+ * layer only -- and stops propagation, or the exempt global handler below
+ * would fire the ladder a second time for the layer beneath. Returns true
+ * when a layer closed.
+ */
+function closeTopEscapeLayer(target, event) {
+  // The default ladder stamps the event it consumed, so no second site can
+  // fire on the same keydown (§13r). The passphrase sites pass their own
+  // layer and stop propagation instead; the stamp is belt-and-braces for
+  // any future site that forgets.
+  if (target === undefined && event) {
+    if (event.__zionEscapeHandled) return false;
+    event.__zionEscapeHandled = true;
+  }
+  if (target === 'interior') {
+    if (state.mode !== 'interior') return false;
+    exitInterior();
+    return true;
+  }
+  if (target === 'detail-overlay') {
+    if (document.getElementById('detail-overlay').hidden) return false;
+    context.closeDetailOverlay();
+    return true;
+  }
+  if (target === 'vault') {
+    if (document.getElementById('vault').hidden) return false;
+    document.getElementById('vault').hidden = true;
+    const restore = context.vaultRestore;
+    context.vaultRestore = null;
+    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    return true;
+  }
+  if (target === 'inspector') {
+    if (document.getElementById('inspector').hidden) return false;
+    context.inspector.hide();
+    return true;
+  }
+  if (state.mode === 'interior') {
+    exitInterior();
+    return true;
+  }
+  if (closeTopEscapeLayer('detail-overlay')) return true;
+  if (closeTopEscapeLayer('vault')) return true;
+  if (closeTopEscapeLayer('inspector')) return true;
+  context.cityHall.hide();
+  document.body.classList.remove('hall-open');
+  context.tour.stopTour();
+  setPrompt('');
+  return true;
+}
+
+// Esc from inside the two passphrase fields: capture-phase, scoped to the
+// field's own panel, running before any stopPropagation below it (the
+// inspector metrics stopper, the guide's, the selects') and before the
+// `typing` early-return in the global handler. The stopPropagation is what
+// keeps ONE Esc to ONE layer: the global handler below exempts Escape from
+// its typing gate, so without it the ladder would fire again here and close
+// the layer beneath (the §13r stacked defect, second instance). The typed
+// value is kept -- hiding the panel does not clear the input, and the city
+// stays locked until `attemptUnlock` succeeds; Esc is the same
+// non-destructive hide the boot path's `hidden=false` reverses, nothing more.
+document.getElementById('vault-passphrase').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    closeTopEscapeLayer('vault');
+  }
+}, true);
+document.getElementById('detail-passphrase').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    closeTopEscapeLayer('detail-overlay');
+  }
+}, true);
+
 window.addEventListener('keydown', async (event) => {
   const target = event.target;
   // Go to anything: Ctrl/Cmd+K from anywhere, or / when not typing.
-  const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+  // `typing` is the shared predicate from cameras.js (#20): INPUT, TEXTAREA,
+  // SELECT, BUTTON or a contentEditable surface -- a keystroke aimed at any
+  // HUD control is that control's, never the camera's. The held-key
+  // collectors in cameras.js/collision.js gate on the same predicate; this
+  // site owns `/`, the tour stop, the orbit keys and the mode switch below.
+  // Exceptions that keep working from inside a control, deliberately:
+  //   - Ctrl/Cmd+K (checked first, above the gate): the palette toggle
+  //     answers from anywhere, exactly as before.
+  //   - Escape (exempted below, #13): the ladder closes one panel layer.
+  // The palette's own keys while it is open never reach here: palette.js
+  // `_key` is document-level, stops propagation and closes itself first
+  // (#140) -- and its input is an INPUT, so the gate would hold anyway.
+  const typing = isTypingTarget(event);
   if (context.palette && ((event.ctrlKey || event.metaKey) && event.code === 'KeyK' || (!typing && event.key === '/'))) {
     event.preventDefault();
     if (context.palette.isOpen) context.palette.close();
     else context.palette.open();
     return;
   }
-  if (typing) return;
+  if (typing) {
+    // Esc is exempt: it is the way OUT of a text field, and the ladder below
+    // closes exactly one layer and nothing else (the switch's own cases all
+    // `break`, and orbit keys return false for Escape). Without this the
+    // note-field Esc documented by `escape-closes-inspector` strands: the
+    // metrics stopper lets it bubble, and it dies here. Every other key keeps
+    // the old rule -- typing never moves the camera.
+    if (event.code !== 'Escape') return;
+  }
 
   // Any deliberate movement hands control back to the player.
   const MOVEMENT_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space']);
@@ -4987,6 +5254,10 @@ window.addEventListener('keydown', async (event) => {
       break;
     case 'KeyU':
       if (context.vault && context.vault.encrypted) {
+        // Invoker for the vault, palette-shaped: whatever had focus when U
+        // summoned it is what Esc hands focus back to (#13). A boot-time vault
+        // (locked city, main.js boot) has no invoker; Esc then falls to body.
+        context.vaultRestore = document.activeElement;
         document.getElementById('vault').hidden = false;
         document.getElementById('vault-passphrase').focus();
       }
@@ -5002,14 +5273,7 @@ window.addEventListener('keydown', async (event) => {
       if (state.mode === 'interior') context.interior.nextFloor(1);
       break;
     case 'Escape':
-      if (state.mode === 'interior') {
-        exitInterior();
-      } else {
-        context.cityHall.hide();
-        document.body.classList.remove('hall-open');
-        context.tour.stopTour();
-        setPrompt('');
-      }
+      closeTopEscapeLayer(event);
       break;
     default:
       break;
@@ -5558,6 +5822,28 @@ async function runSelfTest() {
           wrong.value === false ? 'rejected, and the city is still locked' : 'the vault accepted a wrong passphrase');
       }
     }
+    // #135: a tampered manifest must be refused *before* PBKDF2, not after
+    // ~18 minutes of it. `validateVaultParams` is synchronous, so this needs
+    // no `bounded()` and no real derivation: it proves the named refusal on
+    // the live manifest's own block with absurd values substituted, and the
+    // no-deriveKey half is proven under node by
+    // `tests/test_crypto.py::VaultParamGuardTests` (WebCrypto calls cannot
+    // be stubbed from inside this page without stubbing the product).
+    const paramsRefused = (overrides) => {
+      try {
+        validateVaultParams({ ...state.source.manifest.crypto, ...overrides });
+        return false;
+      } catch (error) {
+        return /truncated or corrupt/.test(error.message);
+      }
+    };
+    check('vault-params-bounded',
+      paramsRefused({ iterations: 2147483647 }) &&
+      paramsRefused({ iterations: 0 }) &&
+      paramsRefused({ iterations: 310000.5 }) &&
+      paramsRefused({ keyBits: 512 }) &&
+      paramsRefused({ saltBytes: 65536 }),
+      'absurd iterations/keyBits/saltBytes refused by name before deriveKey');
   }
 
   // The unlock panel has to tell the reader what the lock does and does not
@@ -5606,18 +5892,81 @@ async function runSelfTest() {
   check('drag-does-not-inspect', context.inspector.panel.hidden);
 
   // A click on a building's projected position must open the inspector.
-  const target = context.resident.find((b) => {
+  // The premise this check used to carry -- "the first resident building past
+  // the plaza is unobstructed from 40 m south of its centre" -- is false at
+  // vLLM scale (#123): the first resident row is a 3 m park, and the building
+  // in front of it wins the ray, so the check reported the viewer's correct
+  // occlusion as a broken click. The replacement keeps the assertion at
+  // equal strength and fixes only the target selection: try candidates
+  // tallest-first, keep the first one the pick actually returns, and fail
+  // loudly (with the tried count) if none of the top candidates is pickable.
+  // A genuinely broken raycast still fails every candidate; a merely
+  // occluded first row no longer masquerades as one.
+  //
+  // Settle + identity (#123 retry): the candidate list is read from
+  // `context.resident`, but the ray returns a building from `city.records`.
+  // Those are the same objects only until something re-reads the chunks --
+  // `refreshLabelsAfterUnlock` re-runs `buildingsFor`, which spreads fresh
+  // objects into `streamer.resident` without rebuilding the city, so on an
+  // encrypted city opened with `&rawkey=` every probe is a twin of its
+  // candidate: right building (`id`/`path` agree), wrong object. A frame
+  // yield cannot heal that (nothing rebuilds while the self-test runs -- the
+  // render loop starts after it), and `probe !== candidate` then fails all
+  // twelve tries however pickable they are. So each try settles through a
+  // bounded frame wait AND a bounded resident refresh, which rebuilds the
+  // city from the resident set when the camera has travelled, and the
+  // comparisons below are by building `id` -- the identity the viewer itself
+  // uses (`buildingById`, `sameTarget`'s building arm) -- so a twin still
+  // counts as the same building and a different building still fails.
+  const pickAfterFrames = (n) =>
+    new Promise((resolve) => {
+      let left = n;
+      const step = () => (--left > 0 ? requestAnimationFrame(step) : resolve(false));
+      requestAnimationFrame(step);
+    });
+  const sameBuilding = (a, b) => Boolean(a && b && a.id !== undefined && a.id === b.id);
+  // Two orderings, interleaved: tallest-first (the #123 premise fix -- a tall
+  // building is likelier to clear its neighbours) and resident order (the
+  // pre-#123 order, whose first far-from-hall building is the one the old
+  // single-target check clicked). Neither ordering alone survives every
+  // scale: at perf-50k scale every one of the 12 tallest resident buildings
+  // is occluded at its centre by the taller neighbour immediately south of
+  // it, so tallest-first exhausts without a pick, while the resident-order
+  // building the old check used picks cleanly there; on the live vLLM city
+  // the resident-order building is the occluded one and a tall candidate
+  // picks. Interleaving both pools keeps the candidate-identity assertion at
+  // full strength -- the ray must still return the candidate itself -- and
+  // the tried count in the failure detail says how deep the loop went.
+  const farFromPlaza = context.resident.filter((b) => {
     if (!context.hall) return true;
     const c = context.hall.userData.centre;
     const bx = (b.x || 0) + (b.width || 4) / 2;
     const bz = (b.y || 0) + (b.depth || 4) / 2;
     return Math.hypot(bx - c.x, bz - c.z) > 70;
   });
-  if (target) {
+  const tallestFirst = [...farFromPlaza]
+    .sort((a, b2) => (b2.height || 0) - (a.height || 0))
+    .slice(0, 12);
+  const residentOrder = farFromPlaza.slice(0, 12);
+  const pickCandidates = [];
+  const seenPickIds = new Set();
+  for (let i = 0; i < Math.max(tallestFirst.length, residentOrder.length); i++) {
+    for (const b of [tallestFirst[i], residentOrder[i]]) {
+      if (!b || seenPickIds.has(b.id)) continue;
+      seenPickIds.add(b.id);
+      pickCandidates.push(b);
+    }
+  }
+  let pickTried = 0;
+  let picked = null;
+  let pickSettleOk = true;
+  let pickSettleStep = '';
+  for (const candidate of pickCandidates) {
+    pickTried += 1;
     const world = new THREE.Vector3(
-      (target.x || 0) + (target.width || 4) / 2,
-      (target.height || 4) * 0.5,
-      (target.y || 0) + (target.depth || 4) / 2
+      (candidate.x || 0) + (candidate.width || 4) / 2,
+      (candidate.height || 4) * 0.5,
+      (candidate.y || 0) + (candidate.depth || 4) / 2
     );
     // Look straight at it so the projection lands on screen.
     context.fly.position.set(world.x, world.y + 6, world.z + 40);
@@ -5628,6 +5977,7 @@ async function runSelfTest() {
     const projected = world.clone().project(camera);
     const sx = ((projected.x + 1) / 2) * window.innerWidth;
     const sy = ((-projected.y + 1) / 2) * window.innerHeight;
+    if (!(sx >= 0 && sx <= window.innerWidth && sy >= 0 && sy <= window.innerHeight)) continue;
 
     context.inspector.hide();
     // Follow real usage: the cursor is over the building (hover fires), then the
@@ -5635,33 +5985,59 @@ async function runSelfTest() {
     // meaningful claim rather than an accident.
     dispatch('pointermove', sx, sy);
     refreshHover(true);
-    const hoveredBefore = hover.target && hover.target.kind === 'building'
+    // Bounded settle between candidates: yield frames so the hover pass the
+    // render loop would run has run, and refresh the resident city so the
+    // meshes under the ray are the resident buildings being tried. A timeout
+    // here is disclosed in the loop's failure detail, never swallowed -- if
+    // no candidate picks, the verdict names the settle that never landed
+    // alongside the tried count.
+    const settle = await settled('pick-settle', Promise.all([
+      pickAfterFrames(2),
+      refreshResident(true),
+    ]));
+    refreshHover(true);
+    const probe = hover.target && hover.target.kind === 'building'
       ? hover.target.building
       : null;
+    if (!sameBuilding(probe, candidate)) continue;
     dispatch('pointerdown', sx, sy);
     dispatch('pointerup', sx, sy);
-    const selected =
+    const chosen =
       context.inspector.selected && context.inspector.selected.building
         ? context.inspector.selected.building
         : null;
+    picked = { candidate, chosen, hoveredBefore: probe, settleOk: settle.ok, settleStep: settle.step };
+    pickSettleOk = settle.ok;
+    pickSettleStep = settle.step;
+    break;
+  }
+  if (picked) {
+    const { chosen: selected, hoveredBefore } = picked;
     check(
       'click-inspects-building',
       !context.inspector.panel.hidden && Boolean(selected),
-      selected ? `selected ${state.source.label(selected)}` : 'nothing selected'
+      selected ? `selected ${state.source.label(selected)} (candidate ${pickTried} of ${pickCandidates.length} tallest/resident interleaved)` : 'nothing selected'
     );
     // Hover and click must agree: whatever was lit up is what responded.
+    // Compared by building id for the twin reason above: `selected` comes
+    // from the click handler off `hover.target`, so on a healed city the
+    // objects are identical anyway, and on an unhealed one the ids are what
+    // decides whether the same building was lit and acted on.
     check(
       'hover-matches-click',
-      Boolean(selected) && hoveredBefore === selected,
+      Boolean(selected) && sameBuilding(hoveredBefore, selected),
       selected
         ? `hovered ${state.source.label(hoveredBefore || selected)} -> clicked ${
-            hoveredBefore === selected ? 'same building' : 'a different building'
+            sameBuilding(hoveredBefore, selected) ? 'same building' : 'a different building'
           }`
         : 'nothing selected'
     );
     context.inspector.hide();
   } else {
-    check('click-inspects-building', false, 'no resident buildings');
+    check('click-inspects-building', false,
+      `no pickable building among the ${pickCandidates.length} tallest/resident candidates (tried ${pickTried}; last settle ${pickSettleOk ? 'landed' : `did not land: ${pickSettleStep}`})`);
+    check('hover-matches-click', false,
+      `nothing pickable among the ${pickCandidates.length} interleaved candidates`);
   }
 
   // 0b-bis. Every hover target kind must survive the outline pass. A region
@@ -5706,7 +6082,63 @@ async function runSelfTest() {
     const bz = (b.y || 0) + (b.depth || 4) / 2;
     return Math.hypot(bx - hallCentre.x, bz - hallCentre.z) > 70;
   };
-  const hoverTargetBuilding = context.resident.find((b) => b.height > 2 && farFromHall(b));
+  // Same interleaved pools as the click loop: tallest-first and resident
+  // order, alternating, for the reason given there.
+  const hoverFar = context.resident.filter((b) => b.height > 2 && farFromHall(b));
+  const hoverTallest = [...hoverFar]
+    .sort((a, b2) => (b2.height || 0) - (a.height || 0))
+    .slice(0, 12);
+  const hoverResident = hoverFar.slice(0, 12);
+  const hoverCandidates = [];
+  const seenHoverIds = new Set();
+  for (let i = 0; i < Math.max(hoverTallest.length, hoverResident.length); i++) {
+    for (const b of [hoverTallest[i], hoverResident[i]]) {
+      if (!b || seenHoverIds.has(b.id)) continue;
+      seenHoverIds.add(b.id);
+      hoverCandidates.push(b);
+    }
+  }
+  let hoverPicked = null;
+  let hoverTried = 0;
+  let hoverSettleOk = true;
+  for (const candidate of hoverCandidates) {
+    hoverTried += 1;
+    const world = new THREE.Vector3(
+      (candidate.x || 0) + (candidate.width || 4) / 2,
+      (candidate.height || 4) * 0.5,
+      (candidate.y || 0) + (candidate.depth || 4) / 2
+    );
+    context.fly.position.set(world.x, world.y + 5, world.z + 45);
+    context.fly.yaw = 0;
+    context.fly.pitch = 0;
+    context.fly.apply();
+    camera.updateMatrixWorld(true);
+
+    const projected = world.clone().project(camera);
+    const hx = ((projected.x + 1) / 2) * window.innerWidth;
+    const hy = ((-projected.y + 1) / 2) * window.innerHeight;
+    if (!(hx >= 0 && hx <= window.innerWidth && hy >= 0 && hy <= window.innerHeight)) continue;
+
+    dispatch('pointermove', hx, hy);
+    refreshHover(true);
+    // Same bounded settle as the click loop above: frames plus a resident
+    // refresh, so the hover probe is read from the city the candidates were
+    // drawn from, and a settle that never lands moves on to the next
+    // candidate rather than hanging the run. Then settle once more before
+    // the verdict reads, so the outline/tooltip/cursor checks below observe
+    // the state the probe actually settled into.
+    const hoverSettle = await settled('hover-settle', Promise.all([
+      pickAfterFrames(2),
+      refreshResident(true),
+    ]));
+    refreshHover(true);
+    if (hover.target && hover.target.kind === 'building' && sameBuilding(hover.target.building, candidate)) {
+      hoverPicked = candidate;
+      hoverSettleOk = hoverSettle.ok;
+      break;
+    }
+  }
+  const hoverTargetBuilding = hoverPicked;
   if (hoverTargetBuilding) {
     const world = new THREE.Vector3(
       (hoverTargetBuilding.x || 0) + (hoverTargetBuilding.width || 4) / 2,
@@ -5725,11 +6157,16 @@ async function runSelfTest() {
 
     dispatch('pointermove', hx, hy);
     refreshHover(true);
+    await settled('hover-verdict-settle', Promise.all([
+      pickAfterFrames(2),
+      refreshResident(true),
+    ]));
+    refreshHover(true);
     check(
       'hover-detects-building',
       Boolean(hover.target) && hover.target.kind === 'building',
       hover.target && hover.target.kind === 'building'
-        ? `hovering ${state.source.label(hover.target.building)}`
+        ? `hovering ${state.source.label(hover.target.building)} (candidate ${hoverTried} of ${hoverCandidates.length} tallest/resident interleaved)`
         : `kind=${hover.target ? hover.target.kind : 'none'}`
     );
     check(
@@ -5759,7 +6196,8 @@ async function runSelfTest() {
       hover.target ? 'still hovering' : 'cleared'
     );
   } else {
-    check('hover-detects-building', false, 'no buildings to hover');
+    check('hover-detects-building', false,
+      `no pickable building among the ${hoverCandidates.length} interleaved candidates (tried ${hoverTried})`);
   }
 
   // 0d. District plates are folders, so they are hoverable and clickable too.
@@ -6440,7 +6878,7 @@ async function runSelfTest() {
       const row = indexRowById().get(from);
       check('query-imports', Boolean(predicate && row && predicate(row)), `imports:${state.source.s(target[col.path])}`);
     }
-    const owner = manifest.stats.authors && manifest.stats.authors[0];
+    const owner = ((manifest.stats || {}).authors || [])[0];
     if (owner && flags.authorship) {
       const name = state.source.s(owner.name).split(' ')[0].toLowerCase();
       check('query-owner', (countFor(`owner:${name}`) || 0) > 0, `owner:${name}`);
@@ -7007,25 +7445,166 @@ async function runSelfTest() {
       `${biggest.count} matches either way; biggest first is #${natural.order.indexOf(biggest.order[0]) + 1}, ` +
         `smallest first is #${natural.order.indexOf(smallest.order[0]) + 1}`);
 
+    // The `-1` sentinel means "not measured" (`age` when `flags.age` is off,
+    // `instab` when a file has no imports either way), never a measured -1.
+    // A numeric predicate must answer nothing for such a row -- `-1 < 30`
+    // made every unmeasured file "born within 30 days" -- and a sort must
+    // rank it last in BOTH directions rather than first/youngest under asc.
+    // Each probe is judged against ITS OWN column (a file with a measured
+    // young age and an unmeasured instability matches `age<30` legitimately;
+    // only an `instab` probe may fault it). Measured rows compared here are
+    // read from this city's own index, so the check has teeth on any city
+    // that carries a sentinel beside a measurement, and passes vacuously
+    // (by the measured-arm half) where every row is measured. Negation is
+    // the complement, so `-age<30` keeps unmeasured rows: it means
+    // "not (measured and under 30)".
+    {
+      const cols = columnIndex(manifest.indexColumns);
+      const byId = new Map((context.facetIndex || []).map((row) => [row[cols.id], row]));
+      const cellOf = (id, column) => (byId.has(id) ? Number(byId.get(id)[cols[column]]) || 0 : 0);
+      // Per-column sentinel sets: a row is unmeasured FOR A COLUMN when that
+      // column's cell is the sentinel. The union would fault a legitimately
+      // measured young age on a file whose instability is unmeasured.
+      const sentinelOf = (column) => new Set((context.facetIndex || [])
+        .filter((row) => (Number(row[cols[column]]) || 0) === -1)
+        .map((row) => row[cols.id]));
+      const ageSentinels = sentinelOf('age');
+      const instabSentinels = sentinelOf('instab');
+      const measuredAge = (context.facetIndex || [])
+        .map((row) => Number(row[cols.age]) || 0).filter((v) => v >= 0);
+      const measuredInstab = (context.facetIndex || [])
+        .map((row) => Number(row[cols.instab]) || 0).filter((v) => v >= 0);
+      const probes = [
+        ['age<30', ageSentinels], ['age<=30', ageSentinels], ['age>=0', ageSentinels],
+        ['age>0', ageSentinels], ['age=0', ageSentinels], ['age=-1', ageSentinels],
+        ['age<0', ageSentinels], ['instab<0.5', instabSentinels], ['instab>=0', instabSentinels],
+      ];
+      const leaked = [];
+      for (const [q, sentinels] of probes) {
+        const out = runQuery(context.facetIndex, compileQuery(q), manifest.indexColumns);
+        for (const id of out.ids) {
+          if (sentinels.has(id)) leaked.push(`${q} matched #${id} (${q.startsWith('instab') ? 'instab' : 'age'} -1)`);
+        }
+      }
+      // Measured arm: the predicate still answers for a value it can see.
+      // `age>=0` must keep every measured-age row and no age-sentinel one;
+      // `instab>=0` likewise for instability.
+      const young = measuredAge.filter((v) => v < 30).length;
+      const nonNeg = runQuery(context.facetIndex, compileQuery('age>=0'), manifest.indexColumns);
+      const measuredOk = nonNeg.count === measuredAge.length &&
+        [...nonNeg.ids].every((id) => cellOf(id, 'age') >= 0);
+      const instabNonNeg = runQuery(context.facetIndex, compileQuery('instab>=0'), manifest.indexColumns);
+      const instabOk = instabNonNeg.count === measuredInstab.length &&
+        [...instabNonNeg.ids].every((id) => cellOf(id, 'instab') >= 0);
+      // Sort arm (age column): age-sentinels last in both directions over the
+      // age-measured prefix, which must itself be ordered.
+      const asc = runQuery(context.facetIndex, compileQuery('sort:age:asc'), manifest.indexColumns).order;
+      const desc = runQuery(context.facetIndex, compileQuery('sort:age'), manifest.indexColumns).order;
+      const sortOk = (() => {
+        const measuredPrefix = (order) => order.filter((id) => !ageSentinels.has(id));
+        const agesAsc = measuredPrefix(asc).map((id) => cellOf(id, 'age'));
+        const agesDesc = measuredPrefix(desc).map((id) => cellOf(id, 'age'));
+        const ascSorted = agesAsc.every((v, i) => i === 0 || agesAsc[i - 1] <= v);
+        const descSorted = agesDesc.every((v, i) => i === 0 || agesDesc[i - 1] >= v);
+        const tailAsc = asc.slice(asc.length - ageSentinels.size);
+        const tailDesc = desc.slice(desc.length - ageSentinels.size);
+        return ascSorted && descSorted &&
+          [...tailAsc].every((id) => ageSentinels.has(id)) &&
+          [...tailDesc].every((id) => ageSentinels.has(id));
+      })();
+      // Sort arm (instab column): sentinels last under asc as well, so the
+      // guard is exercised on the column this city actually carries it in.
+      const instabAsc = runQuery(context.facetIndex, compileQuery('sort:instab:asc'), manifest.indexColumns).order;
+      const instabSortOk = (() => {
+        const measuredPrefix = instabAsc.filter((id) => !instabSentinels.has(id));
+        const vals = measuredPrefix.map((id) => cellOf(id, 'instab'));
+        const sorted = vals.every((v, i) => i === 0 || vals[i - 1] <= v);
+        const tail = instabAsc.slice(instabAsc.length - instabSentinels.size);
+        return sorted && [...tail].every((id) => instabSentinels.has(id));
+      })();
+      check('query-unmeasured-sentinel',
+        leaked.length === 0 && measuredOk && instabOk && sortOk && instabSortOk,
+        leaked.length ? `sentinel leaked: ${leaked.slice(0, 3).join('; ')}` :
+          `${ageSentinels.size} age-unmeasured, ${measuredAge.length} age-measured (${young} under 30d); ` +
+          `${instabSentinels.size} instab-unmeasured, ${measuredInstab.length} measured; ` +
+          `age>=0=${nonNeg.count}, instab>=0=${instabNonNeg.count}, sorts keep sentinels last`);
+    }
+
     // The three legend layers that used to be numbers with no form. A layer
     // nothing qualifies for is not built at all -- the city does not create an
     // empty InstancedMesh to prove a layer exists. So the invariant is: the row
     // and the key and the manifest agree, and either the cluster is there or
     // nothing in the repository asks for it.
+    //
+    // Tier scope (#123): `zombie-marks` is the NEAR-tier cluster and
+    // `zombie-marks-far` its far counterpart (`city.js` splits candidates by
+    // tier). At vLLM scale all 134 zombies sit outside the near tier at the
+    // opening camera, so the near cluster correctly does not exist while the
+    // far one carries every mark -- asking only for the near name reported
+    // drawn geometry as missing. The check now requires each tier's cluster
+    // exactly when that tier holds a qualifier, in both directions, which is
+    // the same rule `new-props-drawn` applies to every near cluster.
+    const tierQualifiers = (qualifies) => {
+      let nearN = 0;
+      let farN = 0;
+      for (const [uuid, members] of context.city.records) {
+        const mesh = context.city.meshes.get(uuid);
+        if (!mesh) continue;
+        const n = members.filter(qualifies).length;
+        if (/-far$/.test(mesh.name)) farN += n;
+        else if (!/-mid$/.test(mesh.name)) nearN += n;
+      }
+      return { nearN, farN };
+    };
     for (const id of ['zombie', 'reverts', 'cohesion']) {
       const row = document.querySelector(`#guide-list .key-row[data-key="legend:${id}"]`);
       const spec = LEGEND_KEYS[id];
-      const cluster = spec && spec.kind === 'mesh' ? context.city.group.getObjectByName(spec.target) : null;
       const flagOn = Boolean(manifest.legend.find((entry) => entry.id === id && entry.enabled));
-      const qualifying = spec && spec.query ? (countFor(spec.query) || 0) : null;
-      const nobodyAsks = qualifying === 0;
-      check(`legend-${id}`,
-        Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (!flagOn || Boolean(cluster) || nobodyAsks),
-        cluster
-          ? `target "${spec.target}" drawn`
-          : nobodyAsks
-            ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
-            : `target "${spec.target}" MISSING although ${spec.query} → ${qualifying}`);
+      const nobodyAsks = !spec || !spec.query || (countFor(spec.query) || 0) === 0;
+      let legendVerdict;
+      if (id === 'zombie' || id === 'reverts') {
+        const qualifies = id === 'zombie' ? (x) => x.zombie : (x) => (x.revertRatio || 0) > 0.2;
+        const { nearN, farN } = tierQualifiers(qualifies);
+        const nearCluster = context.city.group.getObjectByName(spec.target);
+        const farCluster = context.city.group.getObjectByName(`${spec.target}-far`);
+        const drawnCount = (node) => (!node ? 0 : node.isInstancedMesh ? node.count : 1);
+        const problems = [];
+        if (flagOn && nearN > 0 && (!nearCluster || drawnCount(nearCluster) < 1)) {
+          problems.push(`${spec.target} missing although ${nearN} qualifying on the near tier`);
+        }
+        if (flagOn && nearN === 0 && nearCluster && drawnCount(nearCluster) > 0) {
+          problems.push(`${spec.target} built with nothing to show (0 qualifying on the near tier)`);
+        }
+        if (flagOn && farN > 0 && (!farCluster || drawnCount(farCluster) < 1)) {
+          problems.push(`${spec.target}-far missing although ${farN} qualifying on the far tier`);
+        }
+        if (flagOn && farN === 0 && farCluster && drawnCount(farCluster) > 0) {
+          problems.push(`${spec.target}-far built with nothing to show (0 qualifying on the far tier)`);
+        }
+        if (!flagOn && (nearCluster || farCluster)) {
+          problems.push(`${spec.target} drawn although the legend entry is off for this repository`);
+        }
+        legendVerdict = {
+          ok: Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (nobodyAsks || problems.length === 0),
+          detail: problems.length
+            ? problems.join('; ')
+            : nobodyAsks
+              ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
+              : `near "${spec.target}" ${nearN} qualifying, drawn ${Boolean(nearCluster)}; far "${spec.target}-far" ${farN} qualifying, drawn ${Boolean(farCluster)}`,
+        };
+      } else {
+        const cluster = spec && spec.kind === 'mesh' ? context.city.group.getObjectByName(spec.target) : null;
+        const qualifying = spec && spec.query ? (countFor(spec.query) || 0) : null;
+        legendVerdict = {
+          ok: Boolean(row) && Boolean(spec) && spec.kind === 'mesh' && (!flagOn || Boolean(cluster) || nobodyAsks),
+          detail: cluster
+            ? `target "${spec.target}" drawn`
+            : nobodyAsks
+              ? `target "${spec.target}" not built, and nothing in this repository qualifies (${spec.query} → 0)`
+              : `target "${spec.target}" MISSING although ${spec.query} → ${qualifying}`,
+        };
+      }
+      check(`legend-${id}`, legendVerdict.ok, legendVerdict.detail);
     }
 
     // A switch has to control the geometry its own name says. The grade row was
@@ -7444,6 +8023,63 @@ async function runSelfTest() {
       check('palette-go-to', true, 'locked or no index');
     }
 
+    // Tab must stay inside the open palette, and Esc must close it (restoring
+    // focus to the invoker) from every focus position inside it -- #140. The
+    // palette's keydown site is document-level while open, so even a focus
+    // position the palette did not put there is trapped; the real-key proof
+    // is the Playwright probe quoted on #140, and this step pins the handler
+    // contract synchronously (no await, so no new bound is owed).
+    if (context.palette) {
+      const palRoot = document.getElementById('palette');
+      const trapBtn = document.getElementById('panels-toggle');
+      const trapInput = document.querySelector('#palette input');
+      trapBtn.focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true }));
+      const trapOpened = context.palette.isOpen;
+      const tabEv = (shift) => new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: !!shift, bubbles: true, cancelable: true });
+      const tabsStayed = [];
+      for (let i = 0; i < 5; i++) {
+        trapInput.dispatchEvent(tabEv(false));
+        tabsStayed.push(context.palette.isOpen && palRoot.contains(document.activeElement));
+      }
+      for (let i = 0; i < 5; i++) {
+        trapInput.dispatchEvent(tabEv(true));
+        tabsStayed.push(context.palette.isOpen && palRoot.contains(document.activeElement));
+      }
+      // Esc from a focus position outside the palette's own controls: the
+      // document-level site must still close it and hand focus back.
+      document.getElementById('view-link').focus();
+      trapInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const escRestored = !context.palette.isOpen && document.activeElement === trapBtn;
+      if (context.palette.isOpen) context.palette.close();
+      check('palette-trap', trapOpened && tabsStayed.every(Boolean) && escRestored,
+        `open=${trapOpened} tabsInside=${tabsStayed.filter(Boolean).length}/10 escRestores=${escRestored}`);
+    } else {
+      check('palette-trap', true, 'no palette');
+    }
+
+    // A movement key aimed at a HUD control must not fly the camera (#20):
+    // with #lens-select focused, W changes neither the fly position nor the
+    // lens -- and a held W must not even enter the fly camera's key set,
+    // which is what `update()` integrates every frame. The event is
+    // dispatched on the select itself (bubbling, as a real keydown does),
+    // so `event.target` is the SELECT exactly as the global handler and
+    // the collectors receive it from a keyboard. Synchronous, like
+    // palette-trap above: no await, so no new bound is owed. At base the
+    // select's own stopper masked the discrete handler on this surface, so
+    // the held-key set is what fails there -- the camera still flew.
+    {
+      const lensCtl = document.getElementById('lens-select');
+      const flyBefore = context.fly.position.clone();
+      const lensBefore = lensCtl.value;
+      lensCtl.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', bubbles: true, cancelable: true }));
+      const discreteStill = context.fly.position.distanceTo(flyBefore) < 1e-9 && lensCtl.value === lensBefore;
+      const heldCollected = context.fly.keys.has('KeyW');
+      lensCtl.dispatchEvent(new KeyboardEvent('keyup', { key: 'w', code: 'KeyW', bubbles: true }));
+      check('camera-keys-ignored-in-a-control', discreteStill && !heldCollected,
+        `flyMoved=${context.fly.position.distanceTo(flyBefore).toFixed(3)}m lens ${lensBefore}->${lensCtl.value} heldKeyCollected=${heldCollected}`);
+    }
+
     // The CSV export has a row per file and a signal column that agrees with the index.
     if (!state.source.locked && context.facetIndex) {
       const text = csvText();
@@ -7564,7 +8200,7 @@ async function runSelfTest() {
         context.flight.update(10);
         // Where does the view ray meet the ground the flight aimed at?
         const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-        const aimY = district.skyline.maxHeight * 0.4;
+        const aimY = ((district.skyline || {}).maxHeight || 0) * 0.4;
         const t = (aimY - camera.position.y) / (fwd.y || -1e-6);
         const hitX = camera.position.x + fwd.x * t;
         const hitZ = camera.position.z + fwd.z * t;
@@ -7707,6 +8343,23 @@ async function runSelfTest() {
       unnamed.length
         ? `${unnamed.length} of ${controls.length} controls unnamed: ${unnamed.map((n) => n.id || n.name || n.tagName).slice(0, 5).join(', ')}`
         : `${controls.length} controls, all named`);
+
+    // An expander that does not name its panel leaves a screen-reader user
+    // told that something opened, and never told what. Every element that
+    // carries aria-expanded must carry aria-controls, and that id must
+    // resolve to a real element. This reads the live DOM (the guide has
+    // rendered every legend row by now), so a builder that drops the
+    // attribute -- or a panel that loses its id -- goes red here rather
+    // than shipping as a tolerated list.
+    const expanders = [...document.querySelectorAll('[aria-expanded]')];
+    const expandedNoControls = expanders.filter((n) => {
+      const target = n.getAttribute('aria-controls');
+      return !target || !document.getElementById(target);
+    });
+    check('expanders-have-controls', expandedNoControls.length === 0,
+      expandedNoControls.length
+        ? `${expandedNoControls.length} of ${expanders.length} expander(s) without a resolvable aria-controls: ${expandedNoControls.map((n) => n.className || n.id || n.tagName).slice(0, 5).join(', ')}`
+        : `${expanders.length} expander(s), every one naming its panel`);
 
     // The focus ring, on every reachable control in the HUD. This walks focus,
     // so it restores two things or it corrupts everything after it: the element
@@ -8056,7 +8709,16 @@ async function runSelfTest() {
 // ---------------------------------------------------------------------------
 
 function maxHeightOf(manifest) {
-  return Math.max(1, ...manifest.districts.map((d) => d.skyline.maxHeight));
+  // A loop, not a spread: `Math.max(1, ...districts)` throws RangeError once
+  // the city has enough districts to blow the argument stack, and a district
+  // with no skyline envelope (a partial manifest) must contribute nothing
+  // rather than take the whole boot down with a TypeError (#15).
+  let tallest = 1;
+  for (const district of (manifest && manifest.districts) || []) {
+    const height = district && district.skyline ? district.skyline.maxHeight : undefined;
+    if (Number.isFinite(height) && height > tallest) tallest = height;
+  }
+  return tallest;
 }
 
 /** The reader's notes, keyed by the repository's name once it is readable. */
@@ -8127,6 +8789,10 @@ async function boot() {
   const span = Math.max(bounds[2], bounds[3]);
   // A span-proportional radius would cover an entire 6.7 km city at once, so the
   // working set is bounded in metres and then capped by building count.
+  // `meta.buildingCount` sizes the resident set / whole-city load below, so a
+  // partial manifest without `meta` reads as Infinity-resident / streamed
+  // rather than throwing before the first frame (#15).
+  const buildingCount = (manifest.meta || {}).buildingCount;
   const near = Math.min(2500, Math.max(400, span * 0.2));
   context.streamer = new DistrictStreamer(state.source, {
     span,
@@ -8134,7 +8800,7 @@ async function boot() {
     far: near * 1.9,
     maxResident: state.maxResident
       ? state.maxResident
-      : manifest.meta.buildingCount > 20000
+      : buildingCount > 20000
         ? 20000
         : Infinity,
   });
@@ -8143,7 +8809,7 @@ async function boot() {
   context.overlay = new SelectionOverlay(THREE, scene);
 
   progress('placing buildings');
-  if (manifest.meta.buildingCount <= 600) {
+  if (buildingCount <= 600) {
     // Small enough to hold whole; streaming would only add latency.
     context.resident = await context.streamer.loadAll();
   } else {
@@ -8169,6 +8835,8 @@ async function boot() {
   context.orbit = new OrbitCamera(THREE, camera, bounds);
   context.top = new TopCamera(THREE, camera, bounds, maxHeightOf(manifest));
   context.flight = new CameraFlight(camera);
+  // Thread the load-time preference in; the MQL listener keeps it live (#21).
+  syncReducedMotion();
   context.walk = new WalkCamera(THREE, camera, context.grid, bounds);
   context.interior = new Interior(THREE, state.source, renderer);
   context.inspector = new Inspector(state.source);
@@ -8236,10 +8904,19 @@ async function boot() {
     event.currentTarget.blur();
   });
 
-  context.fly.setFromManifest(manifest.camera);
+  // A partial manifest (no `camera` block, or a non-finite field in it) must
+  // not write `undefined` into the projection and NaN every frame: read the
+  // block through the same guard `easeFov` already uses, and leave any field
+  // the manifest did not supply at the camera's own default (#15). The eye /
+  // target ride along under the same guard -- `setFromManifest` dereferences
+  // both, so it is only called when the block actually carries them.
+  const cameraSpec = manifest.camera || {};
+  if (Array.isArray(cameraSpec.eye) && Array.isArray(cameraSpec.target)) {
+    context.fly.setFromManifest(cameraSpec);
+  }
   context.orbit.frame(bounds);
-  camera.far = manifest.camera.far;
-  camera.fov = manifest.camera.fov;
+  if (Number.isFinite(cameraSpec.far)) camera.far = cameraSpec.far;
+  if (Number.isFinite(cameraSpec.fov)) camera.fov = cameraSpec.fov;
   camera.updateProjectionMatrix();
 
   renderGuide();

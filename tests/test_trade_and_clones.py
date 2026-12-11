@@ -152,6 +152,52 @@ class PyprojectReaderTests(unittest.TestCase):
         for text in ("", "\x00", "[project]", "[[dependency-groups]]\ndependencies = ['pytest']\n"):
             self.assertIsInstance(deps._pyproject(text), set)
 
+    def test_a_malformed_pyproject_still_declares_what_it_can(self):
+        # Hand-computed sets (rule 11). The missing comma is what a real
+        # parser rejects; the regex reader still extracts both names.
+        # Trailing comma is valid TOML and succeeds on both paths (control).
+        parser = _toml_parser()
+        if parser is None:  # pragma: no cover - 3.9 with no tomli installed
+            self.skipTest("no real TOML parser on this interpreter")
+        malformed = (
+            '[project]\nname = "impl-12"\ndependencies = [\n'
+            '  "requests"\n  "flask"\n]\n'
+        )
+        with self.assertRaises(Exception):
+            parser.loads(malformed)
+        self.assertEqual(deps._pyproject(malformed), {"requests", "flask"})
+        self.assertEqual(deps._pyproject_regex(malformed)["names"], {"requests", "flask"})
+        # One-line missing comma, single-quoted literals, extras+markers.
+        self.assertEqual(deps._pyproject('[project]\ndependencies = ["requests" "flask"]\n'), {"requests", "flask"})
+        self.assertEqual(deps._pyproject("[project]\ndependencies = ['requests' 'flask']\n"), {"requests", "flask"})
+        self.assertEqual(
+            deps._pyproject(
+                '[project]\ndependencies = [\n'
+                '  "requests[socks]>=2; python_version < \\"3.12\\""\n  "flask"\n]\n'
+            ),
+            {"requests", "flask"},
+        )
+        # Malformed in another table still salvages project deps.
+        self.assertEqual(
+            deps._pyproject(
+                '[build-system]\nrequires = ["setuptools>=61" "wheel"]\n\n'
+                '[project]\ndependencies = ["requests"]\n'
+            ),
+            {"requests"},
+        )
+        # Truncated array: salvages nothing, never raises.
+        self.assertEqual(deps._pyproject('[project]\ndependencies = [\n  "requests",\n'), set())
+        # Empty file is valid TOML: empty via the success path, not the fallback.
+        self.assertEqual(parser.loads(""), {})
+        self.assertEqual(deps._pyproject(""), set())
+        self.assertEqual(deps._pyproject('[project]\nname = "x"\n'), set())
+        # Trailing-comma control (valid TOML) and well-formed identity.
+        trailing = '[project]\nname = "impl-12"\ndependencies = [\n  "requests",\n  "flask",\n]\n'
+        self.assertEqual(deps._pyproject(trailing), {"requests", "flask"})
+        self.assertEqual(deps._pyproject(trailing), deps._pyproject_regex(trailing)["names"])
+        self.assertEqual(deps._pyproject(WELL_FORMED), WELL_FORMED_NAMES)
+        self.assertEqual(deps._pyproject(WELL_FORMED), deps._pyproject_regex(WELL_FORMED)["names"])
+
 
 class StdlibTests(unittest.TestCase):
     def test_late_standard_library_names_are_never_trade(self):

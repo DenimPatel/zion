@@ -42,7 +42,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (624 tests in 24 modules, stdlib only, no test runner dependency):
+Tests (692 tests in 24 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -77,7 +77,7 @@ Note the invocation: `tests/support.py` puts the repository root on `sys.path`, 
 `tests/test_*.py` module does `from support import …`, so **discovery** is the working form. `-k` filters by
 substring and is the way to run one test.
 
-Headless viewer self-test (153 results on a plain city, 161 with `&rawkey=` on an encrypted one; dumps
+Headless viewer self-test (157 results on a plain city, 166 with `&rawkey=` on an encrypted one; dumps
 `ZION_SELFTEST {…}` JSON — read `total` and `complete`, not just `ok`):
 
 **The gate is a real Playwright-driven browser, never `--dump-dom` alone.**
@@ -87,8 +87,8 @@ reports `complete:false` with `stoppedAt` naming the step it died on — on this
 a plain city stops at 73/73 (`stoppedAt:query-owner`, zero reds) — and a truncated
 run is **never a green** and never a product defect by itself. Completion is proven
 only by a wall-clock driver reading `complete:true` + `ok:true` +
-`total` == the derived figure from `python3 zion.py selftest` (153 on a plain
-city, 161 with `&rawkey=` on an encrypted one); never judge `ok` alone, since `ok` is false on every
+`total` == the derived figure from `python3 zion.py selftest` (157 on a plain
+city, 166 with `&rawkey=` on an encrypted one); never judge `ok` alone, since `ok` is false on every
 truncated run even with no reds. The one-command form is `python3 tools/check.py
 --legs headless` (builds prepended automatically); the underlying harness is
 `tools/verify_city.mjs`, which serves the city over HTTP, drives it through 15
@@ -121,12 +121,12 @@ any verdict from it.
 
 Those numbers are **derived, not asserted**. `python3 zion.py selftest` reads `viewer/js/main.js::runSelfTest`
 and reports them; `python3 zion.py selftest --check` holds every self-test figure in this file and in
-`README.md` to the derived value and exits 1 on a mismatch. The derivation: **157 distinct `check()` names**
-across 200 call sites; **ten** are `vault-*`, of which eight live inside `if (encrypted)` and are
-encrypted-only, and the other two run on every city; that leaves 149 literal steps a plain city reaches; four
+`README.md` to the derived value and exits 1 on a mismatch. The derivation: **162 distinct `check()` names**
+across 207 call sites; **eleven** are `vault-*`, of which nine live inside `if (encrypted)` and are
+encrypted-only, and the other two run on every city; that leaves 153 literal steps a plain city reaches; four
 more are emitted without a literal call site — `dom-probe` pushed directly, and `legend-zombie`,
-`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 149 + 4 =
-**153**, and a locked city opened with `&rawkey=` runs 153 + 8 = **161**.
+`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 153 + 4 =
+**157**, and a locked city opened with `&rawkey=` runs 157 + 9 = **166**.
 
 `derive_self_test` finds the end of `runSelfTest` by scanning braces while skipping strings, comments,
 template literals and their `${…}` interpolations, and by treating a `/` after a character that cannot end
@@ -244,7 +244,11 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
 - `history.py` — `summary.json` per build (paths HMAC-keyed under `--encrypt`), the delta against the last build in
   the same output dir (or the one before it when the head did not move), and `analyze_revision` for `--compare REV`
   (`git archive` into a temp dir; never touches the analyzed working tree). `census.json` keeps the totals of the last 30
-  builds (one per commit, counts only) for the Health tab's census sparklines. It also owns `StageClock`, the timing
+  builds (one per commit, counts only) for the Health tab's census sparklines. Size totals name their population (#131):
+  `totals.loc` keeps its legacy lines-only meaning (data rows and binaries excluded), `totals.lines`/`totals.rows` are
+  the named companions, and each per-file summary row's third element (`"lines"`/`"rows"`, version 2) says which
+  population its number belongs to — a v1 two-element row reads as lines. Growth is per-population: a rows file's
+  delta is rows, a file that changed population has no size delta at all. It also owns `StageClock`, the timing
   table behind `manifest.stages`, and the **fault list**: a `summary.json` or `census.json` that is present and
   *unreadable* records a fault, which `drain_faults` prints to stderr and turns into a `flags.notes` line. A fault is
   not the same as an absent file — the delta is what the previous build said, so a corrupt one used to make every
@@ -308,9 +312,10 @@ and the zombie and revert marks;
 - A parser's *opinion* about the file must not move a building's height **silently**. `logical_loc` counts
   the lines of a file, not the lines the parser believes are interesting, so recovering from a broken construct
   normally only adds floors and documentation lines and changes `confidence`: `brace.py`'s unterminated `/*`
-  masks to EOF exactly as a terminated one masks its comment — measured, `logical_loc` 9 either way,
+  masks to EOF exactly as a terminated one masks its comment — measured, the comment-only pair reads
+  `logical_loc` 0 either way and the single-line-tail pair reads 3 either way,
   `confidence` `medium` → `low` — and `FLOOR_SPAN_CAP` bounds a floor's `end_line` without touching the line
-  count, which is computed from the file's own lines at `brace.py:509` before the floor walk runs. **The markdown
+  count, which is computed from the file's own lines at `brace.py:625` before the floor walk runs. **The markdown
   fence recovery is the reader that can move a height**, and only for a file whose abandoned tail
   carries a fence-looking line of its own: obeyed, that line is a line of code; recovered, it is structure.
   The height moves down by it, and the file says so — `confidence` drops to `"low"` and `parse_error` names the
@@ -384,7 +389,10 @@ and the zombie and revert marks;
   street-name pairing, all arrive computed. The viewer *draws* `manifest.harbour` (`city.js::_addHarbour`) and
   *resolves* `manifest.streetNames` (`labels.js`); it must never re-derive placement from `bounds` or the
   district list, or the plan view and the 3D quay will disagree. `manifest.orientation` is ids and string-table
-  indices only, never paths, so a locked city can render its structure with the names withheld.
+  indices only, never paths, so a locked city can render its structure with the names withheld. The
+  manifest's exact top-level key set is pinned by
+  `tests/test_emit.py::ManifestShapeTests::test_build_manifest_key_set_is_pinned` — an additive key
+  updates that pin in the same commit.
 - The viewer's self-test must be able to fail loudly and completely. **A self-test that stops early with no
   failures is itself a failure**, so re-rendering after every check is not enough on its own: a run that
   reports three green verdicts and stops is indistinguishable from a run that proved three things.
@@ -414,7 +422,9 @@ and the zombie and revert marks;
   `emit.py`'s `FLAG2_*` block starting again at bit 0, with a matching entry in `facets.js::FLAG_BITS2` —
   **never into bit 31**, and never renumbering an existing bit. Python is authoritative: a bit it adds is legal
   in the browser before `facets.js` catches up, and a word with no bit matches nothing. The first 21 columns
-  are frozen and `test_emit` pins them.
+  are frozen and `test_emit` pins them (pinned by
+  `tests/test_emit.py::ManifestShapeTests::test_frozen_index_columns_are_pinned_verbatim`, with the
+  mutation sub-case `test_frozen_columns_pin_rejects_a_swap`).
 - `is:codeviolation` is an **accepted spelling** of `is:codes**, resolved through `facets.js::FLAG_ALIASES`
   before the bit is looked up — not a second bit, and deliberately kept out of `FLAG_BITS` so a mirror test
   counting `1 << N` counts bits rather than aliases. If the two ever disagree, the Python name wins.

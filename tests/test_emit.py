@@ -132,6 +132,56 @@ FROZEN_COLUMNS = [
     "owner", "cx", "fanin", "fanout", "delta",
     "impact", "fixes", "trend", "debt", "depth",
 ]
+# The manifest's top-level key set, pinned verbatim from `build_manifest`'s
+# dict literal in `analyzer/emit.py` (in literal order there).
+# Additive keys are a deliberate contract change: a new key updates this pin
+# in the same commit. 35 keys today, shared by plain and encrypted builds --
+# `crypto` is present in both (None plaintext, the `prepare()` block
+# encrypted) because the literal inserts `crypto_meta` verbatim; encryption
+# changes values, never the key set.
+PINNED_MANIFEST_KEYS = (
+    "format", "version", "meta", "crypto", "stages", "flags", "legend",
+    "bounds", "streets", "streetNames", "roads", "regions", "review",
+    "dependencies", "mainSequence", "externals", "harbour", "clones",
+    "orientation", "codesDeclared", "census", "delta", "caps", "codeowners",
+    "cityHall", "camera", "districts", "stats", "grade", "bridges", "imports",
+    "index", "indexColumns", "extTable", "stringTable",
+)
+
+
+def _manifest_key_drift(actual_keys) -> str:
+    """``""`` when `actual_keys` is exactly the pinned set, else a message
+    naming the missing and unexpected keys. Factored so the mutation
+    sub-case in `ManifestShapeTests` can prove the pin rejects a
+    removed/renamed key, not merely that the equality holds today."""
+    actual = set(actual_keys)
+    pinned = set(PINNED_MANIFEST_KEYS)
+    if actual == pinned:
+        return ""
+    parts = []
+    if pinned - actual:
+        parts.append("missing %s" % ", ".join(sorted(pinned - actual)))
+    if actual - pinned:
+        parts.append("unexpected %s" % ", ".join(sorted(actual - pinned)))
+    return (
+        "manifest key-set drifted from PINNED_MANIFEST_KEYS (%d keys): %s. "
+        "An additive key is a deliberate contract change: update the pin in "
+        "the same commit as the key." % (len(pinned), "; ".join(parts))
+    )
+
+
+def _frozen_columns_drift(actual_columns) -> str:
+    """``""`` when the first 21 columns are the frozen list verbatim, else
+    the drift. Factored for the same mutation proof as
+    `_manifest_key_drift`."""
+    actual = list(actual_columns[:21])
+    if actual == FROZEN_COLUMNS:
+        return ""
+    return (
+        "INDEX_COLUMNS[:21] drifted from the frozen list: got %r, want %r. "
+        "The first 21 columns are frozen; append new columns instead."
+        % (actual, FROZEN_COLUMNS)
+    )
 
 
 class DistrictIdTests(TempRepoCase):
@@ -253,6 +303,89 @@ class ManifestShapeTests(TempRepoCase):
 
     def _pair(self, repo: str):
         return self.build_city(repo, district_depth=1)
+
+    def test_build_manifest_key_set_is_pinned(self):
+        """The exact-set pin (#134): `build_manifest`'s literal defines 35
+        top-level keys today. Assert membership both ways -- a dropped or
+        renamed key is `missing`, an additive key is `unexpected` -- over
+        the standalone call, the written manifest, and the encrypted
+        variant (the literal inserts `crypto` unconditionally, so plain
+        and encrypted share one key set; only its value differs)."""
+        from analyzer import emit as emit_mod
+
+        analysis, layout, result = self._pair(_carry_repo(self.scratch()))
+        standalone = emit_mod.build_manifest(
+            analysis, layout, emit_mod.StringTable(), emit_mod.EmitOptions(), None,
+            result.manifest["caps"],
+        )
+        self.assertEqual(_manifest_key_drift(standalone), "")
+        self.assertEqual(_manifest_key_drift(result.manifest), "")
+        self.assertEqual(_manifest_key_drift(load_manifest(result.out_dir)), "")
+        self.assertEqual(len(PINNED_MANIFEST_KEYS), 35)
+        self.assertIsNone(standalone["crypto"])
+
+        # Encrypted variant: same key set, `crypto` carries the prepare()
+        # block instead of None. Built through the real pipeline so the
+        # encryptor's meta is the one an encrypted build would write.
+        _a2, _l2, encrypted = self.build_city(
+            _carry_repo(self.scratch("repo-encrypted")), district_depth=1,
+            out_dir=os.path.join(self._tmp, "locked-keyset"),
+            encrypt=True, passphrase="correct horse battery staple",
+        )
+        locked = load_manifest(encrypted.out_dir)
+        self.assertEqual(set(locked), set(PINNED_MANIFEST_KEYS))
+        self.assertEqual(_manifest_key_drift(locked), "")
+        self.assertIsNotNone(locked["crypto"])
+        self.assertEqual(set(locked["crypto"]), {
+            "cipher", "kdf", "iterations", "salt", "keyBits", "saltBytes",
+            "ivBytes", "tagBytes", "frame", "aad", "scope", "backend",
+        })
+
+    def test_manifest_pin_rejects_a_removed_or_renamed_key(self):
+        """Mutation proof, in-test: the pin must reject a scratch copy with
+        one key deleted, renamed, or added -- by construction the equality
+        is trivial, so this proves the *factored check* names the drift
+        rather than passing silently. It does not prove the literal in
+        `analyzer/emit.py` was re-derived; the throwaway-copy mutation
+        run recorded on #134 covers that half (renaming a literal key
+        there fails this test in the suite)."""
+        good = dict.fromkeys(PINNED_MANIFEST_KEYS)
+        self.assertEqual(_manifest_key_drift(good), "")
+        deleted = dict(good)
+        del deleted["stringTable"]
+        self.assertIn("missing stringTable", _manifest_key_drift(deleted))
+        renamed = dict(good)
+        renamed["accounts"] = renamed.pop("bounds")
+        drift = _manifest_key_drift(renamed)
+        self.assertIn("missing bounds", drift)
+        self.assertIn("unexpected accounts", drift)
+        added = dict(good, surprise=None)
+        self.assertIn("unexpected surprise", _manifest_key_drift(added))
+
+    def test_frozen_index_columns_are_pinned_verbatim(self):
+        """The frozen-first-21 pin (#134): `emit.INDEX_COLUMNS[:21]` equals
+        the frozen list verbatim, in order -- a swap of two frozen columns
+        fails. The total length is deliberately *not* pinned at 34:
+        append-only additions grow it, and pinning the total would fight
+        the contract it protects. `CARRIED_COLUMNS`' existing test pins
+        the appended tail separately."""
+        from analyzer import emit as emit_mod
+
+        self.assertEqual(len(FROZEN_COLUMNS), 21)
+        self.assertEqual(list(emit_mod.INDEX_COLUMNS[:21]), FROZEN_COLUMNS)
+        self.assertEqual(_frozen_columns_drift(emit_mod.INDEX_COLUMNS), "")
+        self.assertGreaterEqual(len(emit_mod.INDEX_COLUMNS), 21)
+
+    def test_frozen_columns_pin_rejects_a_swap(self):
+        """Mutation proof for the column pin: swapping two frozen columns
+        in a scratch copy is rejected and named. (The suite's
+        existing `test_the_previous_columns_keep_their_names_and_places`
+        and `test_golden`'s copy pin the same prefix against a live
+        reorder; this sub-case proves the factored check bites.)"""
+        swapped = list(FROZEN_COLUMNS)
+        swapped[0], swapped[1] = swapped[1], swapped[0]
+        self.assertNotEqual(_frozen_columns_drift(swapped), "")
+        self.assertEqual(_frozen_columns_drift(FROZEN_COLUMNS), "")
 
     def test_build_manifest_returns_the_key_set_emit_city_writes(self):
         from analyzer import emit as emit_mod
@@ -1139,6 +1272,88 @@ class SingleFileLiteralTests(TempRepoCase):
             "stylesheet link is not closed -- or something else opened one"
             % (html.count("</style>"), source.count("</style>")),
         )
+
+
+
+class DegenerateAgeTests(TempRepoCase):
+    """`flags.age` off means age was never measured: the published number must
+    say so (`-1`, era "unknown"), not read as "born today" (#130).
+
+    Hand-computed fixture: every file born 2023-01-01T10:00Z, then only edits
+    on 2024-01-01T10:00Z. One birth day => `flags.age` False, so every file is
+    unmeasured even though `historyDays` is 365 and `recencyDays` of the file
+    never edited is 365.0. A second file born 2023-12-20 measures normally:
+    age 12.0 days (2024-01-01 - 2023-12-20), era "new", isNew True; files born
+    2023-01-01 measure 365.0 days.
+    """
+
+    def _single_birth_repo(self):
+        repo = self.scratch("single-birth")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@x"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        _write(repo, "alpha/main.py", "def main():\n    return 1\n")
+        _write(repo, "beta/unused.py", "def unused():\n    return 2\n")
+        _write(repo, "README.md", "# Fixture\n")
+        git_commit(repo, "initial", date="2023-01-01T10:00:00+00:00")
+        _write(repo, "alpha/main.py", "def main():\n    return 3\n")
+        _write(repo, "README.md", "# Fixture\nedited\n")
+        git_commit(repo, "edit", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def _two_birth_repo(self):
+        repo = self.scratch("two-birth")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@x"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        _write(repo, "alpha/main.py", "def main():\n    return 1\n")
+        _write(repo, "beta/unused.py", "def unused():\n    return 2\n")
+        _write(repo, "README.md", "# Fixture\n")
+        git_commit(repo, "initial", date="2023-01-01T10:00:00+00:00")
+        _write(repo, "alpha/fresh.py", "def fresh():\n    return 9\n")
+        git_commit(repo, "add fresh", date="2023-12-20T10:00:00+00:00")
+        _write(repo, "alpha/main.py", "def main():\n    return 3\n")
+        git_commit(repo, "edit", date="2024-01-01T10:00:00+00:00")
+        return repo
+
+    def _buildings(self, result):
+        manifest = load_manifest(result.out_dir)
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        by_path = {}
+        for district in manifest["districts"]:
+            for building in read_json(os.path.join(result.out_dir, district["chunk"]))["buildings"]:
+                by_path[strings[building["path"]]] = building
+        return manifest, strings, by_path
+
+    def test_unmeasured_age_publishes_the_sentinel_not_born_today(self):
+        _analysis, _layout, result = self.build_city(self._single_birth_repo())
+        manifest, strings, by_path = self._buildings(result)
+        self.assertFalse(manifest["flags"]["age"])
+        self.assertEqual(manifest["meta"]["historyDays"], 365.0)
+        for rel, building in by_path.items():
+            self.assertEqual(building["ageDays"], -1.0, rel)
+            self.assertEqual(building["era"], "unknown", rel)
+            self.assertFalse(building["isNew"], rel)
+        # The index "age" column must agree with the building record: one
+        # published number, so `age<30` cannot say "born today" either.
+        cols = {n: i for i, n in enumerate(manifest["indexColumns"])}
+        for row in read_json(os.path.join(result.out_dir, "index.json")):
+            self.assertEqual(row[cols["age"]], -1.0)
+        # Recency is measured in the same city and must stay measured.
+        self.assertEqual(by_path["beta/unused.py"]["recencyDays"], 365.0)
+
+    def test_measured_age_is_unchanged(self):
+        _analysis, _layout, result = self.build_city(self._two_birth_repo())
+        manifest, _strings, by_path = self._buildings(result)
+        self.assertTrue(manifest["flags"]["age"])
+        self.assertEqual(by_path["alpha/fresh.py"]["ageDays"], 12.0)
+        self.assertEqual(by_path["alpha/fresh.py"]["era"], "new")
+        self.assertTrue(by_path["alpha/fresh.py"]["isNew"])
+        self.assertEqual(by_path["alpha/main.py"]["ageDays"], 365.0)
+        self.assertNotEqual(by_path["alpha/main.py"]["era"], "new")
+
 
 
 class IndexColumnTests(TempRepoCase):

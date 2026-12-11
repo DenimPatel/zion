@@ -381,7 +381,9 @@ class DeeperSignalTests(TempRepoCase):
         # A summary written before the defect/rising/hub/clone signals existed.
         old_names = summary["signals"][:8]
         summary["signals"] = old_names
-        summary["files"] = {k: [loc, bits & 0xFF] for k, (loc, bits) in summary["files"].items()}
+        summary["files"] = {
+            k: [loc, bits & 0xFF, unit] for k, (loc, bits, unit) in summary["files"].items()
+        }
         delta = history.apply_delta(analysis, summary)
         self.assertFalse(delta["became"].get("defect"))
         self.assertTrue(any(f.is_defect for f in analysis.files))

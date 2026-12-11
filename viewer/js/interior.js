@@ -447,7 +447,7 @@ export class Interior {
       '',
       `form        ${building.archetype}`,
       `language    ${source.s(building.language)}`,
-      `height      ${building.loc.toLocaleString()} logical lines`,
+      `height      ${building.rows !== null && building.rows !== undefined ? `${building.rows.toLocaleString()} data rows` : `${building.loc.toLocaleString()} logical lines`}`,
       `floors      ${building.floors}`,
       `documented  ${Math.round((building.docRatio || 0) * 100)}%`,
       `bytes       ${building.bytes.toLocaleString()}`,

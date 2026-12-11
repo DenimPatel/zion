@@ -39,7 +39,7 @@ html, body {
   font-size: 13px;
 }
 
-#scene { display: block; width: 100vw; height: 100vh; }
+#scene { display: block; width: 100vw; height: 100vh; touch-action: none; }
 
 /* Off screen, not out of the tree. A `display: none` or `visibility: hidden`
    would remove the text from the accessibility tree, which is the one thing this
@@ -1512,6 +1512,19 @@ summary:focus-visible,
    colour as the background it is drawn on and vanishes. A light ring does not. */
 .chip-dim.active:focus-visible,
 .g-highlight.active:focus-visible { outline-color: var(--ink); }
+
+/* The four controls #18 names. Three of them are `<button>`s the generic
+   ring above already paints, but a rule that names them is what stops the
+   ring being narrowed away later, and `.chip-dim` needs its active ring to
+   stay light on its accent fill (the rule just above). `.brief-item` is a
+   full-width row button whose hover cue is only a border shift elsewhere,
+   so its ring carries the width the reader's eye lands on. Same accent,
+   same 2px -- no new palette. */
+.minimap-pill:focus-visible,
+.chip-dim:focus-visible,
+.chip-btn:focus-visible,
+.brief-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chip-dim.active:focus-visible { outline-color: var(--ink); }
 
 /* `#scene` is not focusable -- the camera is driven by keys, not by a focus
    ring -- but it takes a name and a description, and this is the class that

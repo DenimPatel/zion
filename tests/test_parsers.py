@@ -114,6 +114,125 @@ class PythonParserTests(unittest.TestCase):
         result = parse_text("s.py", source)
         self.assertEqual(result.comment_lines, 1)
 
+    def test_trailing_comment_lines_still_count_their_code(self):
+        """#127 F1: a comment token on a code line must not delete the code."""
+        # Hand: 1 code line + trailing comment -> 1. Before: 0.
+        result = parse_text("t.py", "x=1  # hi\n")
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual(result.comment_lines, 1)
+        # Hand: five code lines, each with a trailing comment -> 5. Before: 0.
+        source = "".join(f"x{i}={i}  # note\n" for i in range(5))
+        self.assertEqual(parse_text("t.py", source).logical_loc, 5)
+        # Hand: code+trailing (1) + comment-only (0) + plain code (1) + blank
+        # (0) -> 2. Before: 1 (the trailing line was subtracted too).
+        result = parse_text("t.py", "x=1  # hi\n# only\ny=2\n\n")
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.comment_lines, 2)
+        # Hand: def (1) + return with trailing comment (1) -> 2. Before: 1.
+        result = parse_text("t.py", "def f():\n    return 1  # hi\n")
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual([f.name for f in result.floors], ["f"])
+
+    def test_comment_only_lines_do_not_count(self):
+        """#127 F1 converse: a line holding only a comment is not code."""
+        # Hand: comment-only (0) + code (1) -> 1, unchanged by the fix.
+        result = parse_text("t.py", "# just a comment\nx=1\n")
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual(result.comment_lines, 1)
+        # Hand: two code lines and one comment-only line -> 2 (the existing
+        # #-in-string fixture: the `#` inside the string is not a comment).
+        result = parse_text("s.py", 'x = "# not a comment"\n# real comment\ny = 1\n')
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.comment_lines, 1)
+
+    def test_docstring_blank_is_subtracted_once(self):
+        """#127 F2: a blank inside a docstring is one blank, not two."""
+        # Hand: def (1) + return (1) = 2; the 3 docstring lines (one of them
+        # blank) are documentation. Before: 1 (blank counted, then the whole
+        # docstring span subtracted again).
+        source = 'def f():\n    """line1\n\n    line3"""\n    return 1\n'
+        result = parse_text("t.py", source)
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.doc_lines, 3)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 1, 5)])
+        # Hand: module docstring (0) + x=1 (1) -> 1. Before: 0.
+        result = parse_text("t.py", '"""mod\n\nmore"""\nx=1\n')
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual(result.doc_lines, 3)
+        # Hand: class (1) + pass (1) -> 2. Before: 1.
+        result = parse_text("t.py", 'class C:\n    """docs\n\n    more"""\n    pass\n')
+        self.assertEqual(result.logical_loc, 2)
+        # The committed tiny fixture: code lines are 4, 10, 13, 16, 18, 20, 21
+        # -> 7. Before: 6 (line 6, the blank inside `documented`'s docstring,
+        # was subtracted twice). Documentation lines are unchanged at 8.
+        path = os.path.join(TINY_TEMPLATE, "alpha", "main.py")
+        with open(path, encoding="utf-8") as fh:
+            result = parse_text("main.py", fh.read())
+        self.assertEqual(result.logical_loc, 7)
+        self.assertEqual(result.comment_lines, 1)
+        self.assertEqual(result.doc_lines, 8)
+        self.assertEqual([f.name for f in result.floors],
+                         ["documented", "Alpha", "described", "bare"])
+
+    def test_a_shared_def_and_docstring_line_still_counts(self):
+        """#127 F2 shared line: the def line is code even when the docstring
+        lives on it."""
+        # Hand: the single line carries `def f():` plus the docstring -> 1.
+        # Before: 0 (the whole line was subtracted as docstring).
+        result = parse_text("t.py", 'def f(): """doc"""\n')
+        self.assertEqual(result.logical_loc, 1)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 1, 1)])
+        # Hand: class line + pass -> 2 is false here; the class line alone -> 1.
+        result = parse_text("t.py", 'class C: """d"""\n')
+        self.assertEqual(result.logical_loc, 1)
+        result = parse_text("t.py", 'async def f(): """d"""\n')
+        self.assertEqual(result.logical_loc, 1)
+        # Hand: docstring then `; pass` on one line -> the line counts once.
+        result = parse_text("t.py", 'def f(): """doc"""; pass\n')
+        self.assertEqual(result.logical_loc, 1)
+        # Hand: a docstring-only line with a trailing comment is still only
+        # documentation (def + return -> 2); the comment does not make the
+        # docstring line code.
+        result = parse_text("t.py", 'def f():\n    """docs"""  # hi\n    return 1\n')
+        self.assertEqual(result.logical_loc, 2)
+        self.assertEqual(result.doc_lines, 1)
+        # Hand: a multi-line docstring opening on the def line counts that
+        # line (def) and not its continuation line -> 1.
+        result = parse_text("t.py", 'def f(): """a\n    b"""\n')
+        self.assertEqual(result.logical_loc, 1)
+
+    def test_plain_multiline_string_lines_count_as_code(self):
+        """#127 scope pin: only docstrings are documentation; an ordinary
+        multi-line string is code on every line it spans, blank included."""
+        # Hand: assignment spans lines 1-3 (line 2 is blank but inside the
+        # string value) plus y=1 -> 4. Before: 3 (the in-string blank was
+        # subtracted as a blank line).
+        result = parse_text("t.py", 'x = """a\n\nb"""\ny=1\n')
+        self.assertEqual(result.logical_loc, 4)
+        self.assertEqual(result.doc_lines, 0)
+        # Hand: a bare string that is not a docstring (not first in its body)
+        # is code -> 3 lines, all code.
+        result = parse_text("t.py", 'x=1\n"""not a docstring"""\ny=2\n')
+        self.assertEqual(result.logical_loc, 3)
+        self.assertEqual(result.doc_lines, 0)
+
+    def test_complexity_nodes_match_the_documented_promise(self):
+        """#127 criterion 3: the promise names With/Match too, and the count
+        is one node each (a BoolOp chain and a Try are single nodes)."""
+        with_src = "def f():\n    with open('x') as fh:\n        return fh.read()\n"
+        result = parse_text("t.py", with_src)
+        self.assertEqual(result.floors[0].complexity, 1)
+        try_src = (
+            "def f():\n    try:\n        x()\n    except A:\n        pass\n"
+            "    except B:\n        pass\n"
+        )
+        result = parse_text("t.py", try_src)
+        self.assertEqual(result.floors[0].complexity, 1)
+        result = parse_text("t.py", "def f():\n    return a and b and c\n")
+        self.assertEqual(result.floors[0].complexity, 1)
+
     # -- Z-254 ------------------------------------------------------------
     def test_a_match_statement_is_reported_not_silently_flattened(self):
         """A 3.10 `match` is a SyntaxError on 3.9, native on 3.10+.
@@ -343,6 +462,108 @@ class BraceScannerTests(unittest.TestCase):
         result = parse_text("x.js", source)
         self.assertEqual(result.comment_lines, 2)
         self.assertEqual(result.logical_loc, 1)
+
+    def test_multiline_block_comment_interior_is_not_code(self):
+        """#128: every line a ``/* … */`` block covers is a comment line.
+
+        Hand table (lines = ``splitlines()``; logical = lines - blank -
+        comment, with a blank *inside* a block counted once as comment):
+
+        ===========================  =====  =======  =======
+        fixture                      lines  logical  comment
+        ===========================  =====  =======  =======
+        ``/*a`` / ``b`` / ``c*/`` / ``function f(){}``
+                                   4        1        3   (filed: 3/1)
+        ``/*a`` / ``b*/`` / code     3        1        2   (filed: 2/1)
+        ``/*a`` / blank / ``c*/`` / code
+                                   4        1        3   (blank not double-counted)
+        ``/*a`` / blank / blank / ``c*/`` / code
+                                   5        1        4
+        ===========================  =====  =======  =======
+
+        The carry mirrors ``markup.py``'s stylesheet ``inside_comment``
+        semantics; the stylesheet shape is pinned by ``StylesheetTests``
+        and re-asserted below so this change cannot move it silently.
+        """
+        cases = [
+            # (source, hand logical, hand comment_lines)
+            ("/*a\nb\nc*/\nfunction f(){}", 1, 3),
+            ("/*a\nb*/\nfunction f(){}", 1, 2),
+            ("/* one */\nfunction f(){}", 1, 1),
+            ("/*a\n\nc*/\nfunction f(){}", 1, 3),
+            ("/*a\n\n\nc*/\nfunction f(){}", 1, 4),
+            ("/*\n\n*/", 0, 3),  # comment-only file: interior blank once
+        ]
+        for source, logical, comment in cases:
+            with self.subTest(source=source):
+                result = parse_brace(source, "javascript")
+                self.assertEqual(result.logical_loc, logical)
+                self.assertEqual(result.comment_lines, comment)
+                self.assertEqual(result.doc_lines, comment)
+        # The filed counterexample, floors included: the function is on
+        # line 4 either way -- only its height accounting moved.
+        result = parse_brace("/*a\nb\nc*/\nfunction f(){}", "javascript")
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 4, 4)])
+        # Stylesheet (shared /* */ shape, separate reader): unchanged.
+        sheet = parse_text("s.css", "/*a\nb\nc*/\n.x { color: red; }\n")
+        self.assertEqual((sheet.logical_loc, sheet.comment_lines), (1, 3))
+        sheet = parse_text("s.css", "/*a\n\nc*/\n.x { color: red; }\n")
+        self.assertEqual((sheet.logical_loc, sheet.comment_lines), (1, 3))
+
+    def test_unterminated_block_masks_to_eof_like_terminated(self):
+        """CLAUDE invariant: an unterminated ``/*`` masks to EOF exactly as a
+        terminated one masks its comment -- same ``logical_loc`` for the
+        single-line-tail case, ``confidence`` demoted to ``"low"``.
+
+        Hand: 3 code lines + 1 comment line = logical 3, comment 1, both
+        ways; only the verdict differs.  And the comment-only pair with no
+        trailing newline: 3 lines, logical 0, comment 3, both ways.
+        """
+        terminated = "function first() {\n  return 1;\n}\n/* closes */\n"
+        unterminated = "function first() {\n  return 1;\n}\n/* never closes\n"
+        a = parse_brace(terminated, "javascript")
+        b = parse_brace(unterminated, "javascript")
+        self.assertEqual((a.logical_loc, a.comment_lines, a.confidence), (3, 1, "medium"))
+        self.assertEqual((b.logical_loc, b.comment_lines, b.confidence), (3, 1, "low"))
+        self.assertFalse(b.balanced)
+        self.assertIn("unterminated block comment", b.parse_error)
+        self.assertEqual([(f.name, f.line, f.end_line) for f in a.floors],
+                         [(f.name, f.line, f.end_line) for f in b.floors])
+
+        a = parse_brace("/*a\nb\nc*/", "javascript")
+        b = parse_brace("/*a\nb\nc", "javascript")
+        self.assertEqual((a.logical_loc, a.comment_lines), (0, 3))
+        self.assertEqual((b.logical_loc, b.comment_lines), (0, 3))
+        self.assertEqual(b.confidence, "low")
+        self.assertFalse(b.balanced)
+
+    def test_block_comment_sharing_lines_with_code_keeps_the_code(self):
+        """A block that opens or closes on a code line does not eat the code.
+
+        Hand: ``x = 1; /*a`` / ``b`` / ``c*/ y = 2;`` -- lines 1 and 3 carry
+        code, line 2 is comment-only: logical 2, comment 1.  And a block
+        closing into code on the same line: ``/*a`` / ``b*/ function f(){}``
+        -- line 1 comment-only, line 2 code: logical 1, comment 1, floor
+        ``f`` on line 2.
+        """
+        result = parse_brace("x = 1; /*a\nb\nc*/ y = 2;", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (2, 1))
+        result = parse_brace("/*a\nb*/ function f(){}", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (1, 1))
+        self.assertEqual([(f.name, f.line, f.end_line) for f in result.floors],
+                         [("f", 2, 2)])
+
+    def test_final_line_comment_without_newline_is_counted(self):
+        """The last line has no ``\\n`` to flush it, but it is still a line.
+
+        Hand: ``// hi`` alone -- logical 0, comment 1.  Code then a trailing
+        ``//`` tail with no newline -- logical 1, comment 1.
+        """
+        result = parse_brace("// hi", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (0, 1))
+        result = parse_brace("function f(){}\n// tail", "javascript")
+        self.assertEqual((result.logical_loc, result.comment_lines), (1, 1))
 
     def test_braces_inside_a_regex_literal_do_not_move_the_depth(self):
         """`s.replace(/{/g, "")` used to drop every later declaration.
@@ -1149,11 +1370,17 @@ class DataParserTests(unittest.TestCase):
         self.assertEqual(result.rows, 50)
 
     def test_json_row_proxy_prefers_the_largest_array(self):
+        # The empty-table case changed with #132: an empty array under a key
+        # is a zero-row table, not a fallback to the key count (which would
+        # invent a row and a 5.1 m silo for ``{"empty": []}``).  The scanner
+        # reports ``keys == -1`` ("a table existed") for every shape with a
+        # directly-under-key array, so ``max(largest, keys)`` is no longer
+        # the row formula -- parse_data_file applies the fallback-aware rule.
         cases = {
             '{"a": 1, "b": 2}': 2,
             '{"t": [1, 2, 3], "big": [{"x": 1}, {"x": 2}, {"x": 3}, {"x": 4}]}': 4,
             "[1, 2, 3, 4, 5]": 5,
-            '{"empty": []}': 1,
+            '{"empty": []}': 0,
         }
         for body, expected in cases.items():
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -1161,7 +1388,54 @@ class DataParserTests(unittest.TestCase):
                 path = fh.name
             self.addCleanup(os.unlink, path)
             largest, keys, _ = count_json_rows(path)
-            self.assertEqual(max(largest, keys), expected, body)
+            rows = largest if keys < 0 else max(largest, keys)
+            self.assertEqual(rows, expected, body)
+
+    def test_text_and_file_routes_agree_on_every_json_shape(self):
+        """One document, one row count: the entry point must not change height.
+
+        Hand-computed under the documented rule (tabular.py): rows is the
+        length of the table -- the largest array directly under a top-level
+        key, or the top-level array itself -- when such an array exists,
+        even an empty one (an empty table has zero rows); only a plain
+        object of scalars, which has no table to measure, falls back to its
+        key count.  A scalar document has neither table nor keys: zero.
+        """
+        cases = {
+            '{"empty": []}': 0,
+            '{}': 0,
+            '{"a": []}': 0,
+            '[1, 2]': 2,
+            '{"a": [1, 2], "b": 4}': 2,
+            '[]': 0,
+            '[[]]': 1,
+            '{"a": 1, "b": 2}': 2,
+            '{"a": 1}': 1,
+            '{"a": [1, 2]}': 2,
+            '{"a": [], "b": []}': 0,
+            '{"a": [], "b": [1]}': 1,
+            '{"a": [[1, 2]], "b": []}': 1,
+            '{"a": {"x": 1}}': 1,
+            '[[1, 2], [3]]': 2,
+            '[1, [2, 3]]': 2,
+            '{"a": [{"x": 1}, {"x": 2}]}': 2,
+            '42': 0,
+            '"hi"': 0,
+            'null': 0,
+        }
+        for body, expected in cases.items():
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                fh.write(body)
+                path = fh.name
+            self.addCleanup(os.unlink, path)
+            text = parse_text("a.json", body)
+            streamed = parse_file(path, "a.json", False)
+            self.assertEqual(text.rows, expected, body)
+            self.assertEqual(streamed.rows, expected, body)
+            self.assertEqual(text.logical_loc, expected, body)
+            self.assertEqual(streamed.logical_loc, expected, body)
+            self.assertEqual(text.confidence, streamed.confidence, body)
+            self.assertEqual(text.confidence, "high" if expected else "medium", body)
 
     def test_rows_and_physical_lines_come_from_one_pass(self):
         """A data file is streamed once: the row count and the line count are
@@ -1214,7 +1488,6 @@ class DataParserTests(unittest.TestCase):
 
         largest, keys, _depth = count_json_rows(path)
         self.assertEqual(keys, 2)
-        self.assertEqual(max(largest, keys), 2)
         self.assertEqual(parse_file(path, "a.json", False).rows, 2)
 
     def test_parquet_never_reaches_the_text_decoder(self):

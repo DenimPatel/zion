@@ -190,6 +190,6 @@ def at_baseline(records, baseline: dict | None, key=None) -> dict | None:
         row = baseline_row(before.get(key(record.rel)))
         if row is None:
             continue
-        loc, bits = row
+        loc, bits, _unit = row
         rows.append((record.rel, loc, {name for i, name in enumerate(names) if bits & (1 << i)}))
     return grade(rows)

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from support import (
@@ -398,3 +402,146 @@ class SymlinkSourceTests(TempRepoCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CollisionGridGuardTests(unittest.TestCase):
+    """#14 (IMP-065): a non-finite building position must not reach the grid.
+
+    The constructor used to read ``x``/``y`` straight into the cell-key
+    computation: a missing ``x`` made every cell index ``NaN``, the
+    ``cx <= cx1`` loop never ran, and the building was silently non-solid
+    while ``grid.count`` still claimed it. An infinite coordinate was
+    worse — the loop never terminated. The guard rejects the record
+    *before* any cell key exists and counts it on
+    ``grid.skippedNonFinite``; a skipped building stays walk-through
+    (the pre-existing silent behaviour, made observable), never solid at
+    an invented origin.
+    """
+
+    def _collision_source(self) -> str:
+        with open(os.path.join(ROOT, "viewer", "js", "collision.js"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_finite_guard_precedes_any_cell_key(self):
+        source = self._collision_source()
+        # The guard names the position it rejects, on the counter the
+        # acceptance criteria require.
+        self.assertIn("Number.isFinite(minX)", source)
+        self.assertIn("Number.isFinite(minZ)", source)
+        self.assertIn("this.skippedNonFinite++", source)
+        # Guard before key: no cell-key template literal may appear before
+        # the first finite guard in the constructor body.
+        ctor = source.index("constructor(placed)")
+        guard = source.index("Number.isFinite(minX)", ctor)
+        key = source.index("`${cx},${cz}`", ctor)
+        self.assertLess(guard, key, "cell key is computed before the finite guard")
+        # addBox carries the same one-line guard (its x0/z0/x1/z1 were
+        # equally unguarded: NaN silently registered nothing, an infinite
+        # corner hung the cell loop).
+        add_box = source.index("addBox(box)")
+        self.assertIn("Number.isFinite(box.x0)", source[add_box:])
+        self.assertLess(source.index("Number.isFinite(box.x0)", add_box),
+                        source.index("`${cx},${cz}`", add_box))
+
+    def test_a_missing_x_never_reaches_the_cells(self):
+        """Behavioural: run the real module in node on a synthetic list.
+
+        ``collision.js`` has no DOM dependency at module scope (it only
+        touches ``window`` inside ``WalkCamera``'s constructor), so the
+        grid can be exercised directly — this checks the counter, the
+        count and the cells, which a text pin cannot.
+        """
+        node = _collision_node()
+        if node is None:
+            self.skipTest("node is not available on this machine")
+        work = tempfile.mkdtemp(prefix="zion-collision-")
+        try:
+            probe = os.path.join(work, "probe.mjs")
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write(_COLLISION_PROBE)
+            # The viewer ships bare .js modules (no package.json to mark
+            # them ESM), so copy the real source next to the probe as .mjs;
+            # same bytes, only the extension node needs to load it.
+            # collision.js imports isTypingTarget from ./cameras.js (#20),
+            # so copy that module alongside too -- cameras.js has no imports
+            # of its own, so the pair is the complete closure. The probe
+            # still loads the real collision source unmodified.
+            module_copy = os.path.join(work, "collision.mjs")
+            shutil.copyfile(os.path.join(ROOT, "viewer", "js", "collision.js"), module_copy)
+            shutil.copyfile(os.path.join(ROOT, "viewer", "js", "cameras.js"),
+                            os.path.join(work, "cameras.js"))
+            proc = subprocess.run(
+                [node, probe, module_copy],
+                capture_output=True, text=True, timeout=30,
+            )
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = json.loads(proc.stdout)
+        normal = results["normalOnly"]
+        self.assertEqual(normal["count"], 1)
+        self.assertEqual(normal["skippedNonFinite"], 0)
+        for case in ("missingX", "nanX", "nanY", "infX"):
+            got = results[case]
+            # A skipped record must not inflate count nor appear in cells,
+            # and the skip is observable on the counter.
+            self.assertEqual(got["count"], 1, case)
+            self.assertEqual(got["skippedNonFinite"], 1, case)
+            self.assertEqual(got["idsInCells"], [1], case)
+            self.assertFalse(got["hasNaNKey"], case)
+            self.assertFalse(got["hasInfKey"], case)
+            # Normal records keep their exact cells.
+            self.assertEqual(got["cellKeys"], normal["cellKeys"], case)
+        bad_box = results["addBoxNonFinite"]
+        self.assertEqual(bad_box["count"], 1)
+        self.assertEqual(bad_box["skippedNonFinite"], 1)
+        self.assertEqual(bad_box["idsInCells"], [1])
+
+
+def _collision_node():
+    """The `node` binary, as `test_architecture` finds it (nvm glob)."""
+    found = shutil.which("node")
+    if found is None:
+        for pattern in ("~/.nvm/versions/node/*/bin/node", "/opt/homebrew/bin/node",
+                        "/usr/local/bin/node"):
+            matches = sorted(glob.glob(os.path.expanduser(pattern)))
+            if matches:
+                found = matches[-1]
+                break
+    return found
+
+
+_COLLISION_PROBE = """
+import { pathToFileURL } from 'node:url';
+const { CollisionGrid } = await import(pathToFileURL(process.argv[2]).href);
+const normal = { x: 10, y: 20, width: 4, depth: 4, height: 5, id: 1, rel: 'a.py' };
+const bad = (extra) => ({ width: 4, depth: 4, height: 5, id: 9, rel: 'bad.py', ...extra });
+const cases = {
+  normalOnly: [normal],
+  missingX: [normal, bad({ y: 20 })],
+  nanX: [normal, bad({ x: NaN, y: 20 })],
+  nanY: [normal, bad({ x: 10, y: NaN })],
+  infX: [normal, bad({ x: Infinity, y: 20 })],
+};
+const summarise = (grid) => {
+  const keys = [...grid.cells.keys()].sort();
+  const ids = [];
+  for (const bucket of grid.cells.values()) {
+    for (const box of bucket) if (!ids.includes(box.id)) ids.push(box.id);
+  }
+  return {
+    count: grid.count,
+    skippedNonFinite: grid.skippedNonFinite ?? null,
+    cellKeys: keys,
+    idsInCells: ids,
+    hasNaNKey: keys.some((k) => k.includes('NaN')),
+    hasInfKey: keys.some((k) => k.includes('Infinity')),
+  };
+};
+const results = {};
+for (const [name, placed] of Object.entries(cases)) results[name] = summarise(new CollisionGrid(placed));
+const withBox = new CollisionGrid([normal]);
+withBox.addBox({ x0: NaN, z0: 0, x1: 4, z1: 4, height: 9, id: 'hall' });
+results.addBoxNonFinite = summarise(withBox);
+console.log(JSON.stringify(results));
+"""

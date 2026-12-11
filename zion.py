@@ -150,10 +150,14 @@ def cmd_stats(args) -> int:
     for record in analysis.files:
         archetypes[record.archetype] = archetypes.get(record.archetype, 0) + 1
         bucket = language_stats.setdefault(
-            record.language, {"files": 0, "loc": 0, "physical": 0, "bytes": 0}
+            record.language, {"files": 0, "loc": 0, "rows": 0, "physical": 0, "bytes": 0}
         )
         bucket["files"] += 1
-        bucket["loc"] += record.logical_loc
+        # Lines population only (#131); a data language's rows ride in "rows".
+        if record.rows is not None:
+            bucket["rows"] += record.logical_loc
+        elif not record.is_binary:
+            bucket["loc"] += record.logical_loc
         bucket["physical"] += record.physical_lines
         bucket["bytes"] += record.size
 
@@ -162,7 +166,9 @@ def cmd_stats(args) -> int:
         "walker": analysis.walk_source,
         "files": len(analysis.files),
         "bytes": analysis.total_bytes,
+        # Lines population (#131), named beside the rows total it excludes.
         "logical_loc": analysis.total_logical_loc,
+        "logical_rows": analysis.total_rows,
         "physical_lines": sum(f.physical_lines for f in analysis.files),
         "noise_excluded": analysis.noise_excluded,
         "truncated": analysis.truncated,
@@ -189,7 +195,8 @@ def cmd_stats(args) -> int:
           + ("  (truncated)" if analysis.truncated else ""))
     print(f"  bytes on disk      {human_bytes(analysis.total_bytes)}")
     print(f"  physical lines     {human_int(payload['physical_lines'])}")
-    print(f"  logical source     {human_int(analysis.total_logical_loc)}")
+    print(f"  logical source     {human_int(analysis.total_logical_loc)}"
+          + (f"  (+ {human_int(analysis.total_rows)} data rows)" if analysis.total_rows else ""))
     print(f"  documented         {analysis.documented_files} files "
           f"({analysis.documented_files / max(1, len(analysis.files)):.0%})")
     print(f"  districts          {len(layout.districts)} at depth {layout.depth} "
@@ -197,9 +204,11 @@ def cmd_stats(args) -> int:
 
     print("  languages")
     for name, bucket in sorted(language_stats.items(), key=lambda kv: -kv[1]["loc"]):
+        size = (f"{bucket['rows']:>9,} rows" if bucket["rows"]
+                else f"{bucket['loc']:>9,} logical")
         print(
             f"      {name:<12} {bucket['files']:>5} files  "
-            f"{bucket['loc']:>9,} logical  {bucket['physical']:>9,} lines  "
+            f"{size}  {bucket['physical']:>9,} lines  "
             f"{human_bytes(bucket['bytes']):>10}"
         )
 

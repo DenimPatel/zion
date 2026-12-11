@@ -374,14 +374,21 @@ def _strip(source: str, language: str) -> _Stripped:
     paren_stack: list[str] = []
     forced_word = ""
 
-    def newline() -> None:
+    def newline(inside_comment: bool = False) -> None:
+        """End a line.  ``inside_comment`` keeps the comment flag set, so every
+        line a multi-line ``/* … */`` block covers counts as a comment line and
+        not only the one it opened on.  This mirrors the stylesheet reader's
+        carry in ``markup.py``; without it the block's interior and closing
+        lines read as code, inflating height and deflating the doc share
+        (#128)."""
         nonlocal line, line_has_code, line_has_comment
         out.append("\n")
         if line_has_comment and not line_has_code:
             comment_only.add(line)
         line += 1
         line_has_code = False
-        line_has_comment = False
+        if not inside_comment:
+            line_has_comment = False
         depth_at_line.append(depth)
 
     while i < n:
@@ -406,7 +413,7 @@ def _strip(source: str, language: str) -> _Stripped:
             line_has_comment = True
             while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
                 if source[i] == "\n":
-                    newline()
+                    newline(inside_comment=True)
                 i += 1
             if i >= n:
                 # No `*/` anywhere: the rest of the file is inside this comment.
@@ -472,6 +479,16 @@ def _strip(source: str, language: str) -> _Stripped:
         out.append(ch)
         i += 1
 
+    # A final line with no trailing newline never passes through `newline()`,
+    # so flush it here -- but only when the file's last character is not a
+    # newline.  When it is one, the line in hand is the phantom past EOF
+    # (already counted on its last real line by the `newline()` that consumed
+    # it), and counting it would invent a comment line the file does not have
+    # and break the unterminated invariant (#128).  The flush records what
+    # `newline()` would have had the file ended with a newline: a trailing
+    # `//` line, or a block closing on the last line.
+    if line_has_comment and not line_has_code and not source.endswith("\n"):
+        comment_only.add(line)
     return _Stripped(
         "".join(out).splitlines(), depth_at_line, comment_only, debt, unterminated,
         negative_depth, depth,
@@ -594,8 +611,17 @@ def parse_brace(source: str, language: str) -> ParseResult:
     )
 
     lines = source.splitlines()
-    blank = sum(1 for line in lines if not line.strip())
     comment_lines = len(comment_only)
+    # A blank line *inside* a block comment is both blank and a comment line,
+    # so it is counted once: ``blank`` excludes anything the stripper already
+    # owns.  This is the stylesheet rule (`markup.py`); without it a blank
+    # interior line would be subtracted twice and could drive ``logical``
+    # negative on a comment-only file (#128).
+    blank = sum(
+        1
+        for number, line in enumerate(lines, 1)
+        if not line.strip() and number not in comment_only
+    )
     logical = max(0, len(lines) - blank - comment_lines)
 
     floors: list[Floor] = []

@@ -150,7 +150,12 @@ def _pyproject(text: str) -> set[str]:
     try:
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, ValueError):
-        return set()
+        # A malformed file (a missing comma, say) must not declare nothing:
+        # that would make every imported package read as undeclared. The
+        # regex reader is best-effort by design and salvages what it can.
+        # An empty yet valid file never reaches here -- it parses fine and
+        # yields the empty set through the success path below.
+        return _pyproject_regex(text)["names"]
     names: set[str] = set()
     project = data.get("project") or {}
     specs = list(project.get("dependencies") or [])

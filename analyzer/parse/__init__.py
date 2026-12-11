@@ -51,8 +51,9 @@ class Floor:
     loc: int = 0              # lines of source this floor spans: end_line - line + 1
     depth: int = 0            # 0 = top level, 1 = nested (methods inside a class)
     is_entrypoint: bool = False  # a __main__ guard or a function literally named main
-    complexity: int = 0       # decision points: If/For/While/Try/BoolOp/comprehension (exact
-                              # for Python; a keyword count for brace languages, medium confidence)
+    complexity: int = 0       # decision points: If/For/While/Try/BoolOp/comprehension/With/Match
+                              # (exact for Python; a keyword count for brace languages,
+                              # medium confidence)
     # True when the parser stopped at a cap and did **not** read to this floor's
     # real end, so `end_line` is a bound the scan reached rather than a line it
     # read (see brace.FLOOR_SPAN_CAP).  One unmeasurable floor is that floor's

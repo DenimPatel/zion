@@ -1,11 +1,23 @@
-"""Layout tests: district depth and the street-generating treemap."""
+"""Layout tests: district depth and the street-generating treemap.
+
+Also carries the viewer-resize pin for IMP-067 (#16): the acceptance
+prescribes a Python test in this module reading ``viewer/js/main.js`` --
+``setPixelRatio`` at least twice, the second inside ``resize()`` reading
+``window.devicePixelRatio``, plus a ``matchMedia`` resolution change
+listener. The lane is layout/treemap, not viewer mirror, so the justification
+is the acceptance's own placement; ``docs``/``third_layer`` would also work,
+but moving the pin there would contradict the prescribed location for no
+gain.
+"""
 
 from __future__ import annotations
 
+import os
+import re
 import types
 import unittest
 
-from support import TempRepoCase, make_repo
+from support import ROOT, TempRepoCase, make_repo
 
 from analyzer.gitmeta import read_git_index
 from analyzer.layout import (
@@ -178,6 +190,94 @@ class TreemapTests(TempRepoCase):
         git = read_git_index(repo, {e.rel for e in walk.files})
         analysis = analyze(repo, walk.files, git)
         return analysis, build_layout(analysis)
+
+
+class ViewerPixelRatioTests(unittest.TestCase):
+    """IMP-067 (#16): the renderer must re-read ``devicePixelRatio`` on resize.
+
+    The browser-zoom / second-display failure is that ``setPixelRatio`` ran
+    once at startup while ``resize()`` never re-read the ratio, so the
+    drawing buffer stayed stale for the session. These pins read the shipped
+    source (the acceptance's prescribed form): at least two
+    ``renderer.setPixelRatio(`` call sites, the second inside ``resize()``
+    and reading ``window.devicePixelRatio`` with the minimap's clamp, a
+    ``getPixelRatio()`` comparison guarding the call, and a
+    ``matchMedia('(resolution: …dppx)')`` change listener re-running
+    ``resize()``. The behavioural half (a synthetic ratio change moving
+    ``getPixelRatio()`` and ``canvas.width``) is proven with a Playwright
+    probe over HTTP, not in Python -- Python has no browser to ask; see the
+    issue comment for the before/after table. Comments mentioning
+    ``setPixelRatio`` are not call sites: the regex requires the call.
+    """
+
+    def _main(self):
+        with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def _resize_body(self, source):
+        start = source.index("function resize()")
+        end = source.index("\n}\n", start)
+        return source[start:end]
+
+    def test_set_pixel_ratio_appears_at_least_twice(self):
+        source = self._main()
+        calls = re.findall(r"renderer\.setPixelRatio\s*\(", source)
+        self.assertGreaterEqual(
+            len(calls), 2,
+            "expected >=2 renderer.setPixelRatio( call sites (startup + resize())",
+        )
+
+    def test_second_set_pixel_ratio_is_inside_resize_and_reads_device_pixel_ratio(self):
+        source = self._main()
+        body = self._resize_body(source)
+        self.assertIn("renderer.setPixelRatio(", body, "no setPixelRatio inside resize()")
+        self.assertIn("window.devicePixelRatio", body, "resize() does not read window.devicePixelRatio")
+        # The minimap clamp, copied semantically: min(dpr || 1, 2).
+        self.assertRegex(
+            body,
+            r"Math\.min\(\s*window\.devicePixelRatio\s*\|\|\s*1\s*,\s*2\s*\)",
+            "resize() does not clamp with the minimap's Math.min(dpr || 1, 2)",
+        )
+        # Only when changed: compared against the renderer's current ratio.
+        self.assertIn("getPixelRatio()", body, "resize() does not compare against getPixelRatio()")
+
+    def test_startup_clamp_matches_the_minimap_precedent(self):
+        source = self._main()
+        with open(os.path.join(ROOT, "viewer", "js", "minimap.js"), encoding="utf-8") as fh:
+            minimap = fh.read()
+        self.assertRegex(
+            minimap,
+            r"Math\.min\(\s*window\.devicePixelRatio\s*\|\|\s*1\s*,\s*2\s*\)",
+            "minimap clamp not found -- the precedent moved; re-derive before pinning",
+        )
+        # The renderer's startup site uses the same clamp (not min(dpr, 2)
+        # without the || 1 guard the minimap carries).
+        self.assertRegex(
+            source,
+            r"renderer\.setPixelRatio\(\s*Math\.min\(\s*window\.devicePixelRatio\s*\|\|\s*1\s*,\s*2\s*\)\s*\)",
+            "startup setPixelRatio does not use the minimap clamp",
+        )
+
+    def test_matchmedia_resolution_change_listener_reruns_resize(self):
+        source = self._main()
+        self.assertRegex(
+            source,
+            r"matchMedia\(`\(resolution:",
+            "no matchMedia('(resolution: …dppx)') query",
+        )
+        # The change handler re-runs resize() (directly, or via the named
+        # onResolution handler that calls resize() -- the re-arming form an
+        # exact query needs to survive a second zoom step).
+        self.assertRegex(
+            source,
+            r"addEventListener\('change',\s*(resize|onResolution)\)",
+            "no 'change' listener re-running resize()",
+        )
+        self.assertIn("function onResolution()", source, "no named resolution handler")
+        handler = source[source.index("function onResolution()"):]
+        handler = handler[:handler.index("\n}\n")]
+        self.assertIn("resize()", handler, "onResolution does not re-run resize()")
+        self.assertIn("watchResolution()", handler, "onResolution does not re-arm the query")
 
 
 if __name__ == "__main__":

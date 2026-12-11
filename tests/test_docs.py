@@ -1076,7 +1076,7 @@ class SelftestRecipeTests(unittest.TestCase):
     The documented ``--virtual-time-budget --dump-dom`` invocation truncates
     deterministically on this host (plain city: 73/73, ``complete:false``,
     ``stoppedAt:query-owner``, zero reds) because the virtual clock expires
-    mid-run, while a Playwright-driven browser completes 153/153 with
+    mid-run, while a Playwright-driven browser completes 154/154 with
     ``complete:true`` and ``ok:true``.  A reader following the old recipe got
     ``ok:false`` forever and could not tell method-limit from product-red, so
     both documents must state the truncation caveat and name Playwright
