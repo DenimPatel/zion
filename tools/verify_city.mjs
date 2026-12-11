@@ -3,6 +3,13 @@
 //
 //   node tools/verify_city.mjs --city out --out .verify-shots [--port 8799]
 //                              [--budget 180000] [--only 03,07] [--skip-selftest]
+//                              [--shots all|red|none|03,15]
+//
+// --shots decides which screenshots are taken (default all). Each costs ~5-6 s
+// under SwiftShader, about half a full run, so `--shots red` (pictures only for
+// what failed) or a list of the states a change touches is the fast form; the
+// assertions and the self-test are identical in every mode. The report's
+// `timing` block says where the wall time went.
 //
 // Serves the built city over loopback, drives it with Playwright, writes one
 // screenshot per state into --out, and prints a single JSON report on stdout.
@@ -50,6 +57,27 @@ const SHOTS = path.resolve(arg('out', path.join(process.cwd(), '.verify-shots'))
 const PORT = Number(arg('port', 8799));
 const BUDGET_MS = Number(arg('budget', 180000));
 const ONLY = arg('only', '') ? new Set(arg('only').split(',').map((s) => s.trim())) : null;
+
+// Which screenshots to take. Under SwiftShader one capture costs ~5-6 s whatever
+// its format, size or clip (it waits on a composited frame, not on encoding), so
+// on a full run the pictures were half the wall time. The assertions are the
+// verdict either way; this only decides which pictures exist to be looked at.
+//   all (default)  every state, plus 00-selftest -- the behaviour before this flag
+//   red            only a state (or the self-test) whose assertion failed
+//   none           no pictures at all
+//   03,07,15       those states (00 = the self-test), plus anything red
+const SHOTS_MODE = String(arg('shots', 'all'));
+const SHOT_LIST = /^[0-9,\s]+$/.test(SHOTS_MODE) ? new Set(SHOTS_MODE.split(',').map((s) => s.trim()).filter(Boolean)) : null;
+if (!SHOT_LIST && !['all', 'red', 'none'].includes(SHOTS_MODE)) {
+  process.stderr.write(`--shots must be all, red, none or a list of state numbers like 03,15; got ${SHOTS_MODE}\n`);
+  process.exit(2);
+}
+function wantShot(id, ok) {
+  if (SHOTS_MODE === 'all') return true;
+  if (SHOTS_MODE === 'none') return false;
+  if (!ok) return true;
+  return SHOT_LIST ? SHOT_LIST.has(id) : false;
+}
 
 async function loadPlaywright() {
   const candidates = [
@@ -325,11 +353,17 @@ const STATES = [
   {
     name: '08-plan-view',
     run: async (page) => {
+      const focusBefore = await page.evaluate(
+        `(() => { const a = document.activeElement; return a ? a.tagName.toLowerCase() + (a.id ? '#' + a.id : '') : null; })()`,
+      );
       await page.keyboard.press('KeyP');
       await wait(page, 2200);
       const p = await page.evaluate(
         `(() => ({ mode: window.zion?.state?.mode, flows: document.querySelectorAll('#scene canvas').length }))()`,
       );
+      // Where the keyboard was when P went in: a red here with focus on a
+      // control means P was (correctly) eaten by the typing gate, not ignored.
+      p.focusBefore = focusBefore;
       return { probe: p, expect: (v) => v.mode === 'top', why: 'P did not enter the plan view' };
     },
   },
@@ -432,6 +466,10 @@ const STATES = [
   },
   {
     name: '15-narrow-viewport',
+    // This state's picture has to be taken at 420 px, inside `run`, before the
+    // viewport is restored. The loop used to take a second one afterwards under
+    // the same file name, at 1600 px, overwriting the only narrow picture.
+    ownShot: true,
     run: async (page) => {
       await page.setViewportSize({ width: 420, height: 780 });
       await wait(page, 2000);
@@ -440,7 +478,7 @@ const STATES = [
         const r = hud ? hud.getBoundingClientRect() : null;
         return { w: innerWidth, hudW: r ? Math.round(r.width) : 0, overflowX: document.documentElement.scrollWidth > innerWidth + 2 };
       })()`);
-      await shot(page, '15-narrow-viewport');
+      if (wantShot('15', !p.overflowX)) await shot(page, '15-narrow-viewport');
       await page.setViewportSize({ width: 1600, height: 1000 });
       await wait(page, 800);
       return { probe: p, expect: (v) => !v.overflowX, why: 'the HUD overflows a 420px viewport horizontally' };
@@ -483,8 +521,13 @@ const report = {
   selfTest: null,
   consoleErrors: [],
   pageErrors: [],
+  // Wall-clock milliseconds per phase, so a slow run says where its time went
+  // instead of only how long it took. Each state also carries its own `ms`
+  // (assertion run) and `shotMs` (its screenshot).
+  timing: { selfTestMs: null, bootMs: null, statesMs: null, shotsMs: 0, totalMs: null },
   ok: false,
 };
+const T0 = Date.now();
 
 // `zion.py build` COPIES viewer/ into the city, so this harness serves a
 // bundle, not the working tree. Editing a viewer file and re-running without
@@ -526,6 +569,7 @@ page.on('pageerror', (e) => report.pageErrors.push(String(e && e.message ? e.mes
 const base = `http://127.0.0.1:${PORT}/`;
 try {
   if (!has('skip-selftest')) {
+    const selfTestStarted = Date.now();
     await page.goto(base + '?selftest=1', { waitUntil: 'load', timeout: 60000 });
     const st = await collectSelfTest(page);
     report.selfTest = st
@@ -538,13 +582,13 @@ try {
           red: (st.results || []).filter((r) => !r.ok).map((r) => ({ step: r.step, detail: (r.detail || '').slice(0, 160) })),
         }
       : { error: 'ZION_SELFTEST never appeared' };
-    await shot(page, '00-selftest');
+    if (wantShot('00', Boolean(st && st.ok && st.complete))) await shot(page, '00-selftest');
+    report.timing.selfTestMs = Date.now() - selfTestStarted;
     report.consoleErrors = consoleBuf.slice();
     consoleBuf = [];
-    await page.goto(base, { waitUntil: 'load', timeout: 60000 });
-  } else {
-    await page.goto(base, { waitUntil: 'load', timeout: 60000 });
   }
+  const bootStarted = Date.now();
+  await page.goto(base, { waitUntil: 'load', timeout: 60000 });
   // The entry point is a top-level `await boot()`, so window.zion appears after
   // the load event. Every state below reads it, so wait for it rather than
   // guessing a settle time. The budget is generous because this is the one
@@ -562,11 +606,14 @@ try {
     );
   }
   await page.waitForTimeout(3000);
+  report.timing.bootMs = Date.now() - bootStarted;
 
+  const statesStarted = Date.now();
   for (const state of STATES) {
     if (ONLY && !ONLY.has(state.name.slice(0, 2))) continue;
     const before = consoleBuf.length;
-    const entry = { name: state.name, ok: true, why: null, probe: null, shotFailed: null, consoleErrors: [] };
+    const stateStarted = Date.now();
+    const entry = { name: state.name, ok: true, why: null, probe: null, shotFailed: null, shotSkipped: false, consoleErrors: [], ms: null, shotMs: null };
     try {
       const { probe, expect, why } = await withDeadline(
         state.run(page),
@@ -578,8 +625,17 @@ try {
         entry.ok = false;
         entry.why = why;
       }
+      const shotStarted = Date.now();
       try {
-        await shot(page, state.name);
+        // A state that takes its own picture inside `run` (at a viewport it
+        // then restores) is not photographed again here.
+        if (state.ownShot || !wantShot(state.name.slice(0, 2), entry.ok)) {
+          entry.shotSkipped = !state.ownShot;
+        } else {
+          await shot(page, state.name);
+          entry.shotMs = Date.now() - shotStarted;
+          report.timing.shotsMs += entry.shotMs;
+        }
       } catch (e) {
         // A screenshot that times out is not a verdict about the city. The
         // assertion above already ran and already had its answer; this only
@@ -592,7 +648,7 @@ try {
       entry.ok = false;
       entry.why = String(e && e.message ? e.message : e).split('\n')[0];
       try {
-        await shot(page, state.name + '-FAILED');
+        if (wantShot(state.name.slice(0, 2), false)) await shot(page, state.name + '-FAILED');
       } catch {
         /* the page may be gone */
       }
@@ -610,8 +666,10 @@ try {
       entry.ok = false;
       entry.why = entry.why || 'console errors: ' + entry.consoleErrors[0];
     }
+    entry.ms = Date.now() - stateStarted;
     report.states.push(entry);
   }
+  report.timing.statesMs = Date.now() - statesStarted;
 } catch (e) {
   report.fatal = String(e && e.message ? e.message : e);
 } finally {
@@ -621,6 +679,7 @@ try {
 
 report.consoleErrors = [...report.consoleErrors, ...consoleBuf];
 report.finishedAt = new Date().toISOString();
+report.timing.totalMs = Date.now() - T0;
 const selfTestOk = has('skip-selftest') ? true : Boolean(report.selfTest && report.selfTest.ok && report.selfTest.complete);
 const redStates = report.states.filter((s) => !s.ok);
 // A state whose assertion passed but whose screenshot did not is reported
@@ -632,12 +691,16 @@ report.summary = {
   red: redStates.map((s) => `${s.name}: ${s.why}`),
   screenshotsMissing: noShot.length,
   screenshotsMissingIn: noShot.map((s) => s.name),
+  // Not taken because --shots did not ask for them -- a choice, never a failure.
+  shots: SHOTS_MODE,
+  screenshotsSkipped: report.states.filter((s) => s.shotSkipped).length,
   selfTest: report.selfTest
     ? `${report.selfTest.passed}/${report.selfTest.total} complete=${report.selfTest.complete} ok=${report.selfTest.ok}`
     : 'skipped',
   selfTestRed: report.selfTest?.red?.length || 0,
   consoleErrors: report.consoleErrors.length,
   pageErrors: report.pageErrors.length,
+  timing: report.timing,
 };
 // A missing screenshot does not make the run red: the assertions are the
 // verdict. It is surfaced so nobody reads a green run as "and every picture
