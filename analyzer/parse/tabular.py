@@ -5,9 +5,14 @@ not count lines.  Silo height has to come from logical rows, so:
 
   * CSV/TSV  -> data rows counted with ``csv.reader`` over an on-disk stream.
   * JSON     -> the length of the largest top-level array (the table inside the
-                document), falling back to the number of top-level keys.
-                ``llm-bpe-vocab.json`` measures 1,565 rows, not 2 keys and not
-                1 line.
+                document), falling back to the number of top-level keys only
+                when the document has no such array at all.  An *empty* table
+                is still a table: it has zero rows, and the key count must not
+                invent one (``{"empty": []}`` is a 0-row silo, height 4.0 m,
+                not a 1-row one at 5.1 m).  ``llm-bpe-vocab.json`` measures
+                1,565 rows, not 2 keys and not 1 line.  Both routes
+                (``parse_data`` and ``parse_data_file``) apply this one rule,
+                so the entry point can never change a building's height.
   * JSONL    -> record count.
 
 Files are read in chunks with a small state machine, so a multi-gigabyte data
@@ -105,6 +110,7 @@ def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, in
     arr_commas = 0
     arr_has_element = False
     largest = 0
+    saw_table_array = False
 
     # Top-level array (document is itself a list).
     top_commas = 0
@@ -155,6 +161,7 @@ def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, in
                         expecting_key = ch == "{"
                     elif depth == 2 and root_is_object and ch == "[":
                         tracking_array = True
+                        saw_table_array = True
                         arr_commas = 0
                         arr_has_element = False
                     continue
@@ -190,8 +197,14 @@ def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, in
     if root_is_object is False:
         length = top_commas + 1 if top_has_element else 0
         largest = max(largest, length)
+        saw_table_array = True
 
-    return largest, keys, depth
+    # ``largest`` must stay distinguishable from "no array was seen": an empty
+    # table (largest 0, saw_table_array True) has zero rows and the keys
+    # fallback must not fire.  Encode that in the returned ``keys`` slot --
+    # ``-1`` means "a table existed, ignore keys" -- so existing readers of
+    # the triple keep working unchanged.
+    return largest, (-1 if saw_table_array else keys), depth
 
 
 def parse_data_file(path: str, language: str, ext: str) -> ParseResult:
@@ -207,7 +220,9 @@ def parse_data_file(path: str, language: str, ext: str) -> ParseResult:
             rows = _count_jsonl(path, tally)
         elif ext in {".json", ".jsonc"}:
             largest, keys, _depth = count_json_rows(path, tally)
-            rows = max(largest, keys)
+            # ``keys == -1``: a table array existed (possibly empty), so the
+            # key fallback does not apply -- same rule as parse_data.
+            rows = largest if keys < 0 else max(largest, keys)
         elif ext == ".parquet":
             rows = 0
     except (OSError, ValueError):

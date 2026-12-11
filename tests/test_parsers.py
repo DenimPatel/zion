@@ -1370,11 +1370,17 @@ class DataParserTests(unittest.TestCase):
         self.assertEqual(result.rows, 50)
 
     def test_json_row_proxy_prefers_the_largest_array(self):
+        # The empty-table case changed with #132: an empty array under a key
+        # is a zero-row table, not a fallback to the key count (which would
+        # invent a row and a 5.1 m silo for ``{"empty": []}``).  The scanner
+        # reports ``keys == -1`` ("a table existed") for every shape with a
+        # directly-under-key array, so ``max(largest, keys)`` is no longer
+        # the row formula -- parse_data_file applies the fallback-aware rule.
         cases = {
             '{"a": 1, "b": 2}': 2,
             '{"t": [1, 2, 3], "big": [{"x": 1}, {"x": 2}, {"x": 3}, {"x": 4}]}': 4,
             "[1, 2, 3, 4, 5]": 5,
-            '{"empty": []}': 1,
+            '{"empty": []}': 0,
         }
         for body, expected in cases.items():
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -1382,7 +1388,54 @@ class DataParserTests(unittest.TestCase):
                 path = fh.name
             self.addCleanup(os.unlink, path)
             largest, keys, _ = count_json_rows(path)
-            self.assertEqual(max(largest, keys), expected, body)
+            rows = largest if keys < 0 else max(largest, keys)
+            self.assertEqual(rows, expected, body)
+
+    def test_text_and_file_routes_agree_on_every_json_shape(self):
+        """One document, one row count: the entry point must not change height.
+
+        Hand-computed under the documented rule (tabular.py): rows is the
+        length of the table -- the largest array directly under a top-level
+        key, or the top-level array itself -- when such an array exists,
+        even an empty one (an empty table has zero rows); only a plain
+        object of scalars, which has no table to measure, falls back to its
+        key count.  A scalar document has neither table nor keys: zero.
+        """
+        cases = {
+            '{"empty": []}': 0,
+            '{}': 0,
+            '{"a": []}': 0,
+            '[1, 2]': 2,
+            '{"a": [1, 2], "b": 4}': 2,
+            '[]': 0,
+            '[[]]': 1,
+            '{"a": 1, "b": 2}': 2,
+            '{"a": 1}': 1,
+            '{"a": [1, 2]}': 2,
+            '{"a": [], "b": []}': 0,
+            '{"a": [], "b": [1]}': 1,
+            '{"a": [[1, 2]], "b": []}': 1,
+            '{"a": {"x": 1}}': 1,
+            '[[1, 2], [3]]': 2,
+            '[1, [2, 3]]': 2,
+            '{"a": [{"x": 1}, {"x": 2}]}': 2,
+            '42': 0,
+            '"hi"': 0,
+            'null': 0,
+        }
+        for body, expected in cases.items():
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                fh.write(body)
+                path = fh.name
+            self.addCleanup(os.unlink, path)
+            text = parse_text("a.json", body)
+            streamed = parse_file(path, "a.json", False)
+            self.assertEqual(text.rows, expected, body)
+            self.assertEqual(streamed.rows, expected, body)
+            self.assertEqual(text.logical_loc, expected, body)
+            self.assertEqual(streamed.logical_loc, expected, body)
+            self.assertEqual(text.confidence, streamed.confidence, body)
+            self.assertEqual(text.confidence, "high" if expected else "medium", body)
 
     def test_rows_and_physical_lines_come_from_one_pass(self):
         """A data file is streamed once: the row count and the line count are
@@ -1435,7 +1488,6 @@ class DataParserTests(unittest.TestCase):
 
         largest, keys, _depth = count_json_rows(path)
         self.assertEqual(keys, 2)
-        self.assertEqual(max(largest, keys), 2)
         self.assertEqual(parse_file(path, "a.json", False).rows, 2)
 
     def test_parquet_never_reaches_the_text_decoder(self):
