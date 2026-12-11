@@ -197,7 +197,7 @@ function signsFor(b, flags, source) {
   if (flags.clones && b.cloneOf && b.cloneOf.length) signs.push(['Twin', `shares copied code with ${plural(b.cloneOf.length, 'other file')}`, 'cycle', 'clones']);
   if (flags.hiddenCoupling && b.hiddenCoupling && b.hiddenCoupling.length) signs.push(['Hidden coupling', `changes with ${plural(b.hiddenCoupling.length, 'file')} in other folders that it never imports`, 'cycle', 'hidden-coupling']);
   if (flags.codes && b.codeViolations && b.codeViolations.length) signs.push(['Code notice', `breaks ${plural(b.codeViolations.length, 'declared building code')}`, 'risk', 'codes']);
-  if (flags.delta && b.delta) signs.push(['Survey stake', `${b.delta} since the baseline${b.locDelta ? ` (${b.locDelta > 0 ? '+' : ''}${b.locDelta} lines)` : ''}`, 'new']);
+  if (flags.delta && b.delta) signs.push(['Survey stake', `${b.delta} since the baseline${b.locDelta ? ` (${b.locDelta > 0 ? '+' : ''}${b.locDelta.toLocaleString()} ${b.locUnit === 'rows' ? 'rows' : 'lines'})` : ''}`, 'new']);
   // The three signals the analyzer computes last. Each one is phrased as a
   // count off this building's own record rather than as a pass/fail against a
   // threshold the browser does not carry, so a building just under the
@@ -402,7 +402,7 @@ export function buildTextDigest(source, options) {
   // paragraph: what the README claims and what the measurement says are two
   // different kinds of statement and running them together would blur them.
   const purpose = source.s((manifest.orientation && manifest.orientation.purpose) ?? -1);
-  const cities = `${int(stats.fileCount)} files, ${int(stats.logicalLoc)} logical lines, ` +
+  const cities = `${int(stats.fileCount)} files, ${int(stats.logicalLoc)} logical lines${stats.rowsLoc ? ` and ${int(stats.rowsLoc)} data rows` : ''}, ` +
     `${int(stats.districtCount)} folders`;
   if (purpose) root.append(el('p', { className: 'insp-lede', textContent: purpose }));
   root.append(el('p', { textContent:
@@ -501,7 +501,7 @@ export function buildTextDigest(source, options) {
   root.append(el('h3', { textContent: 'Folders' }));
   const table = el('table', { className: 'detail-table' });
   table.append(el('caption', { textContent:
-    `${plural(districts.length, 'folder')}, largest first. Logical lines are code, not blank lines or comments.` }));
+    `${plural(districts.length, 'folder')}, largest first. Logical lines are code, not blank lines or comments; data rows are counted apart.` }));
   const head = el('tr');
   for (const heading of ['Folder', 'Files', 'Logical lines', 'Documented', 'Grade', 'Imports in', 'Imports out', 'Cohesion', 'Tests', 'Debt markers']) {
     head.append(el('th', { scope: 'col', textContent: heading }));
@@ -966,10 +966,13 @@ export class Inspector {
     const delta = source.manifest.delta;
     if (flags.delta && delta) {
       const since = this._baselineLabel(delta);
+      // #131: the delta is in this file's own population; `locUnit` names it
+      // (an old city carries no unit and its deltas were lines by construction).
+      const deltaUnit = b.locUnit === 'rows' ? 'rows' : 'logical lines';
       const change = b.delta === 'added'
         ? 'new since then'
         : b.locDelta
-          ? `${b.locDelta > 0 ? '+' : ''}${b.locDelta.toLocaleString()} logical lines${b.delta ? ` (${b.delta})` : ''}`
+          ? `${b.locDelta > 0 ? '+' : ''}${b.locDelta.toLocaleString()} ${deltaUnit}${b.delta ? ` (${b.delta})` : ''}`
           : 'unchanged in size';
       const items = [fact('Change', change, `against ${since}`)];
       if (b.became && b.became.length) items.push(fact('Newly flagged', b.became.join(', '), 'signals this file did not carry at the baseline'));
@@ -1064,7 +1067,7 @@ export class Inspector {
       if (doubled || halved) {
         push((headTs - baseTs) / 86400, el('span', {}, [
           el('strong', { textContent: doubled ? 'It doubled' : 'It halved' }),
-          ` ${doubled ? 'from' : 'to'} ${(doubled ? before : b.loc).toLocaleString()} to ${(doubled ? b.loc : before).toLocaleString()} lines, `,
+          ` ${doubled ? 'from' : 'to'} ${(doubled ? before : b.loc).toLocaleString()} to ${(doubled ? b.loc : before).toLocaleString()} ${b.locUnit === 'rows' ? 'rows' : 'lines'}, `,
           `since ${this._baselineLabel(delta)}.`,
         ]));
       }
@@ -1705,7 +1708,7 @@ export class Inspector {
           'Its ground is sized by how much code it holds.',
       }),
       fact('Buildings', String(district.buildings), `${district.testFiles} tests (parks) · ${district.dataFiles} data files (silos)`),
-      fact('Logical lines', (district.logicalLoc || 0).toLocaleString()),
+      fact('Logical lines', (district.logicalLoc || 0).toLocaleString(), district.rowsLoc ? `${district.rowsLoc.toLocaleString()} data rows besides (silos)` : undefined),
       fact('Documented', `${district.documented} of ${district.buildings}`, 'files where at least 10% of lines are documentation'),
       fact('Language', source.s(district.primaryLanguage)),
       fact('Tallest', `${Math.round(district.skyline.maxHeight)} m`),
@@ -1974,7 +1977,7 @@ export class Inspector {
           'the deeper the folder, the narrower its roads.',
       }),
       fact('Buildings', (region.buildings || 0).toLocaleString(), `in ${plural(region.districts, 'district')}`),
-      fact('Logical lines', (region.logicalLoc || 0).toLocaleString()),
+      fact('Logical lines', (region.logicalLoc || 0).toLocaleString(), region.rowsLoc ? `${region.rowsLoc.toLocaleString()} data rows besides (silos)` : undefined),
     ];
     if (children.length) {
       overview.push(fact('Sub-folders', children.map((c) => source.regionLabel(c)).join(', '), 'each on its own, higher plinth'));

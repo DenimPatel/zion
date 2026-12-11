@@ -158,7 +158,10 @@ export async function renderBuilding(source, id) {
     ['district', district ? source.districtLabel(district) : String(districtId)],
     ['language', source.s(building.language)],
     ['archetype', building.archetype],
-    ['logical lines', (building.loc || 0).toLocaleString()],
+    // #131: a silo's `loc` is its row count; the label says which population.
+    building.rows !== null && building.rows !== undefined
+      ? ['data rows', (building.rows || 0).toLocaleString()]
+      : ['logical lines', (building.loc || 0).toLocaleString()],
     ['floors', String(building.floors || 0)],
     ['documented', `${Math.round((building.docRatio || 0) * 100)}%`],
   ];
@@ -232,9 +235,10 @@ export async function renderBuilding(source, id) {
   }
   if (building.braceComplexity) rows.push(['busiest function', `${building.braceComplexity} decision points`]);
   if (flags.delta && source.manifest.delta) {
+    const deltaUnit = building.locUnit === 'rows' ? 'rows' : 'lines';
     rows.push(['since baseline', building.delta
-      ? `${building.delta}${building.locDelta ? ` (${building.locDelta > 0 ? '+' : ''}${building.locDelta} lines)` : ''}`
-      : building.locDelta ? `${building.locDelta > 0 ? '+' : ''}${building.locDelta} lines` : 'unchanged']);
+      ? `${building.delta}${building.locDelta ? ` (${building.locDelta > 0 ? '+' : ''}${building.locDelta} ${deltaUnit})` : ''}`
+      : building.locDelta ? `${building.locDelta > 0 ? '+' : ''}${building.locDelta} ${deltaUnit}` : 'unchanged']);
     if (building.became && building.became.length) rows.push(['newly flagged', building.became.join(', ')]);
   }
   root.append(metricList(rows));
@@ -363,6 +367,7 @@ export async function renderDistrict(source, id) {
   const rows = [
     ['buildings', String(district.buildings)],
     ['logical lines', (district.logicalLoc || 0).toLocaleString()],
+    ...(district.rowsLoc ? [['data rows', district.rowsLoc.toLocaleString()]] : []),
     ['documented', `${district.documented} of ${district.buildings}`],
     ['language', source.s(district.primaryLanguage)],
     ['test files', String(district.testFiles)],
@@ -457,7 +462,7 @@ export async function renderDistrict(source, id) {
     const buildingId = row[cols.id];
     const button = el('button', {
       className: 'chip-btn',
-      textContent: `${source.locked ? `building ${buildingId}` : source.s(row[cols.name])} — ${row[cols.loc]} lines`,
+      textContent: `${source.locked ? `building ${buildingId}` : source.s(row[cols.name])} — ${row[cols.loc]} ${row[cols.archetype] === 'silo' ? 'rows' : 'lines'}`,
     });
     button.addEventListener('click', () => {
       resetDetailPanel();
@@ -495,7 +500,7 @@ export async function renderDistrict(source, id) {
       const name = source.s(sub.name);
       const chip = el('button', {
         className: 'chip-btn',
-        textContent: `${name}/ (${sub.files} files, ${sub.loc} lines)`,
+        textContent: `${name}/ (${sub.files} files, ${sub.loc} lines${sub.rows ? `, ${sub.rows} rows` : ''})`,
       });
       chip.addEventListener('click', () => {
         activePrefix = activePrefix === name ? null : name;

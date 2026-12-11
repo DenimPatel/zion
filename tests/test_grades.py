@@ -323,7 +323,9 @@ class GradeBaselineTests(TempRepoCase):
         older_names = summary["signals"][:8]
         self.assertLess(len(older_names), len(summary["signals"]))
         summary["signals"] = older_names
-        summary["files"] = {k: [loc, bits & 0xFF] for k, (loc, bits) in summary["files"].items()}
+        summary["files"] = {
+            k: [loc, bits & 0xFF, unit] for k, (loc, bits, unit) in summary["files"].items()
+        }
         dropped = [name for name in SIGNAL_NAMES if name not in older_names]
         self.assertTrue(dropped, "the truncated table must actually drop something")
         delta = history.apply_delta(analysis, summary)

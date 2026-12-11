@@ -134,7 +134,10 @@ class Region:
     parent: str = ""
     districts: int = 0
     buildings: int = 0
+    # Lines population only (#131): data rows are counted in `rows` below, so
+    # this field is what `total_logical_loc` sums to over the region's files.
     logical_loc: int = 0
+    rows_loc: int = 0
 
 
 @dataclass
@@ -149,7 +152,11 @@ class DistrictLayout:
     readme_rel: str = ""
     mayor: str = ""
     primary_language: str = ""
+    # Lines population only (#131), with data rows in `rows_loc`: summing
+    # `logical_loc` over every member mixed lines and rows into one number
+    # whose unit depended on the folder's contents.
     logical_loc: int = 0
+    rows_loc: int = 0
     documented: int = 0
     test_files: int = 0
     data_files: int = 0
@@ -179,6 +186,7 @@ class DistrictLayout:
             "mayor": self.mayor,
             "primaryLanguage": self.primary_language,
             "logicalLoc": self.logical_loc,
+            "rowsLoc": self.rows_loc,
             "documented": self.documented,
             "testFiles": self.test_files,
             "dataFiles": self.data_files,
@@ -609,7 +617,8 @@ def _build_layout(analysis: RepoAnalysis, depth: int | None) -> CityLayout:
             has_readme=any(f.is_doc for f in members),
             readme_rel=next((f.rel for f in members if f.is_doc), ""),
             primary_language=_primary_language(members),
-            logical_loc=sum(f.logical_loc for f in members),
+            logical_loc=sum(f.logical_loc for f in members if f.rows is None and not f.is_binary),
+            rows_loc=sum(f.logical_loc for f in members if f.rows is not None),
             documented=sum(1 for f in members if f.doc_ratio >= 0.1),
             test_files=sum(1 for f in members if f.is_test),
             data_files=sum(1 for f in members if f.rows is not None),
@@ -861,4 +870,5 @@ def _region_totals(layout: CityLayout) -> None:
             region.districts += 1
             region.buildings += district.building_count
             region.logical_loc += district.logical_loc
+            region.rows_loc += district.rows_loc
             key = region.parent

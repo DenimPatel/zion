@@ -230,8 +230,8 @@ class HistoryTests(TempRepoCase):
         delta = second.delta
         self.assertTrue(second.flags.delta)
         self.assertEqual(delta["added"], ["app/new.py"])
-        self.assertEqual([p for p, _ in delta["removed"]], ["app/jobs.py"])
-        self.assertIn("app/service.py", [p for p, _ in delta["grown"]])
+        self.assertEqual([p for p, _, _ in delta["removed"]], ["app/jobs.py"])
+        self.assertIn("app/service.py", [p for p, _, _ in delta["grown"]])
         by_rel = {f.rel: f for f in second.files}
         self.assertEqual(by_rel["app/new.py"].delta, "added")
         self.assertEqual(by_rel["app/service.py"].delta, "grown")

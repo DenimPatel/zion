@@ -88,6 +88,10 @@ TOTAL_KEYS = {
     "zone-of-pain": "zonePain", "pain": "zonePain",
     "undeclared-dep": "undeclared",
     "undeclared": "undeclared",
+    # #131: the two size populations, gateable in their own unit. A baseline
+    # written before the key existed has no number for it, so its `-up` form
+    # is unevaluable (see `evaluate_gates`) rather than a rise from 0.
+    "loc": "loc", "lines": "lines", "rows": "rows",
 }
 # Budget keys a rules file may set, and how each is measured on a file.
 BUDGETS = {
@@ -520,7 +524,9 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
         districts.append({
             "folder": district.key,
             "files": district.building_count,
+            # Lines population (#131); data rows ride in "rows" beside it.
             "loc": district.logical_loc,
+            "rows": district.rows_loc,
             "readme": district.has_readme,
             "ca": deps.ca if deps else 0,
             "ce": deps.ce if deps else 0,
@@ -561,7 +567,11 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
         "repo": os.path.basename(os.path.abspath(analysis.root)) or analysis.root,
         "head": git.head[:12] if git is not None and git.head else "",
         "files": len(files),
+        # Lines population (#131), named: `rows` is the data-rows total beside
+        # it, so the header number can no longer be misread as the sum of the
+        # per-file sizes underneath it.
         "loc": analysis.total_logical_loc,
+        "rows": analysis.total_rows,
         "districts": len(layout.districts),
         "docCoverage": round(analysis.documented_files / max(1, len(files)), 4),
         "flags": {k: v for k, v in flags.to_dict().items() if k != "notes"},
@@ -683,9 +693,15 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
             "baseline": delta["baseline"],
             "added": len(delta["added"]),
             "removed": len(delta["removed"]),
-            "grown": [{"path": p, "lines": d} for p, d in cut("deltaGrown", delta["grown"])],
+            # #131: a growth number carries its unit. "lines" keeps the
+            # legacy key; "rows" growth is under "rows", never under "lines".
+            "grown": [{"path": p, "lines": d, "unit": u} if u == "lines"
+                      else {"path": p, "rows": d, "unit": u}
+                      for p, d, u in cut("deltaGrown", delta["grown"])],
             "grownCount": len(delta["grown"]),
-            "shrunk": [{"path": p, "lines": d} for p, d in cut("deltaShrank", delta["shrunk"])],
+            "shrunk": [{"path": p, "lines": d, "unit": u} if u == "lines"
+                       else {"path": p, "rows": d, "unit": u}
+                       for p, d, u in cut("deltaShrank", delta["shrunk"])],
             "shrunkCount": len(delta["shrunk"]),
             "became": became,
             "becameCount": {signal: len(paths) for signal, paths in delta["became"].items() if paths},
@@ -787,6 +803,12 @@ def evaluate_gates(report: dict, conditions: list[str]) -> tuple[list[str], list
                 skipped.append(f"{raw}: unknown total")
             elif delta is None:
                 skipped.append(f"{raw}: needs a baseline (--compare REV or --baseline FILE)")
+            elif key not in delta["before"]:
+                # A baseline written before this total existed has no number
+                # for it: unevaluable, not a rise from 0 (#131). `lines`
+                # against a v1 baseline is the same case — v1 recorded only
+                # `loc`, so `lines-up` cannot be judged from it either.
+                skipped.append(f"{raw}: baseline has no {key} total (written before it was recorded)")
             elif now.get(key, 0) > delta["before"].get(key, 0):
                 failures.append(f"{raw}: {key} rose from {delta['before'].get(key, 0)} to {now.get(key, 0)}")
         else:
@@ -844,7 +866,11 @@ def render_markdown(report: dict) -> str:
     add(f"# Architect's report: {report['repo']}")
     add("")
     head = f" at `{report['head']}`" if report["head"] else ""
-    add(f"{report['files']:,} files, {report['loc']:,} logical lines in {report['districts']} districts{head}. "
+    # #131: the header names its population. The lines total excludes data
+    # rows and binaries; the rows total rides beside it, so neither number
+    # can be mistaken for the sum of the other.
+    rows_clause = f", {report['rows']:,} data rows" if report.get("rows") else ""
+    add(f"{report['files']:,} files, {report['loc']:,} logical lines{rows_clause} in {report['districts']} districts{head}. "
         f"{_pct(report['docCoverage'])} of files are documented.")
     add("")
     t = report["totals"]
@@ -857,7 +883,8 @@ def render_markdown(report: dict) -> str:
         ("defects", "Defect-prone files"), ("rising", "Rising hotspots"), ("hubs", "Hubs"),
         ("clones", "Clone pairs"), ("hiddenCoupling", "Hidden coupling pairs"),
         ("debt", "Debt markers"), ("codes", "Building-code breaches"), ("zonePain", "Folders in the zone of pain"),
-        ("undeclared", "Undeclared packages"), ("files", "Files"), ("loc", "Logical lines"),
+        ("undeclared", "Undeclared packages"), ("files", "Files"), ("loc", "Logical lines (code, excl. data rows)"),
+        ("rows", "Data rows"),
     ):
         row = f"| {label} | {t.get(key, 0):,} |"
         if report["delta"]:
@@ -891,7 +918,11 @@ def render_markdown(report: dict) -> str:
         for signal, count in d["resolved"].items():
             add(f"- **No longer {signal}:** {count} file(s)")
         if d["grown"]:
-            add("- **Grew most:** " + ", ".join(f"`{g['path']}` (+{g['lines']})" for g in d["grown"][:5]))
+            def _grown(g):
+                if g.get("unit") == "rows":
+                    return f"`{g['path']}` (+{g['rows']} rows)"
+                return f"`{g['path']}` (+{g['lines']})"
+            add("- **Grew most:** " + ", ".join(_grown(g) for g in d["grown"][:5]))
         for cap_id, noun in (("deltaGrown", "grown file"), ("deltaShrank", "shrunk file")):
             row = caps.get(cap_id)
             if row and row["dropped"]:
@@ -1046,14 +1077,16 @@ def render_markdown(report: dict) -> str:
 
     add("## Folders")
     add("")
-    add("| Folder | Files | Lines | Ca | Ce | Instability | A | D | Violations | Bus factor | Recent people | Tested | Ask |")
-    add("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    # "Lines" is the lines population (#131); a folder's data rows ride in
+    # their own column, so the two never sum into one unlabelled number.
+    add("| Folder | Files | Lines | Data rows | Ca | Ce | Instability | A | D | Violations | Bus factor | Recent people | Tested | Ask |")
+    add("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for d in report["districtTable"]:
         inst = "—" if d["instability"] is None else f"{d['instability']:.2f}"
         a = "—" if d.get("abstractness") is None else f"{d['abstractness']:.2f}"
         dist = "—" if d.get("distance") is None else f"{d['distance']:.2f}" + (f" ({d['zone']})" if d.get("zone") else "")
         people = str(d.get("recentAuthors", 0)) + (" (many cooks)" if d.get("manyCooks") else "")
-        add(f"| `{d['folder']}` | {d['files']} | {d['loc']:,} | {d['ca']} | {d['ce']} | {inst} | {a} | {dist} | "
+        add(f"| `{d['folder']}` | {d['files']} | {d['loc']:,} | {d.get('rows', 0):,} | {d['ca']} | {d['ce']} | {inst} | {a} | {dist} | "
             f"{d['violations']} | {d['busFactor']} | {people} | {d['tested'] or '—'} | {', '.join(d['experts']) or '—'} |")
     add("")
     experts_cap = caps.get("districtExperts")

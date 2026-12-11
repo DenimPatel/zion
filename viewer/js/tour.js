@@ -66,7 +66,7 @@ export class CityHall {
     // twice in one report reads as emphasis rather than as a second answer.
     summary.textContent =
       `${stats.fileCount.toLocaleString()} buildings in ${stats.districtCount} districts · ` +
-      `${stats.logicalLoc.toLocaleString()} logical lines · ` +
+      `${stats.logicalLoc.toLocaleString()} logical lines${stats.rowsLoc ? ` · ${stats.rowsLoc.toLocaleString()} data rows` : ''} · ` +
       `${stats.districtsWithReadme} of ${stats.districtsTotal} districts have a README.`;
     this.body.append(summary);
 
@@ -124,7 +124,8 @@ export class CityHall {
       const tr = document.createElement('tr');
       tr.innerHTML = `<td>${escapeHtml(s(row.name))}</td>` +
         `<td class="num">${row.files}</td>` +
-        `<td class="num">${row.loc.toLocaleString()}</td>`;
+        // #131: a data language's size is its rows; `loc` is lines only.
+        `<td class="num">${row.rows ? `${row.rows.toLocaleString()} rows` : row.loc.toLocaleString()}</td>`;
       langTable.append(tr);
     }
 
@@ -153,7 +154,7 @@ export class CityHall {
         `<td>${escapeHtml(s(row.name))}</td>` +
         `<td>${g}</td>` +
         `<td class="num">${row.buildings}</td>` +
-        `<td class="num">${row.loc.toLocaleString()}</td>` +
+        `<td class="num">${row.loc.toLocaleString()}${row.rows ? ` · ${row.rows.toLocaleString()} rows` : ''}</td>` +
         `<td>${row.hasReadme ? 'README' : '—'}</td>`;
       tr.addEventListener('click', () => {
         if (district && this.onTeleport) this.onTeleport({ kind: 'district', district });
@@ -180,7 +181,7 @@ export class CityHall {
       tr.className = 'clickable';
       tr.innerHTML =
         `<td class="path">${escapeHtml(s(row.path))}</td>` +
-        `<td class="num">${row.loc.toLocaleString()}</td>` +
+        `<td class="num">${row.unit === 'rows' ? `${row.loc.toLocaleString()} rows` : row.loc.toLocaleString()}</td>` +
         `<td class="num">${row.floors}</td>`;
       tr.addEventListener('click', () => {
         const building = this.source.buildings.find((b) => b.path === row.path);
@@ -275,7 +276,7 @@ CityHall.prototype._orientation = function _orientation(o, s) {
     this.body.append(note);
     this._buildingTable(entries, [
       { label: 'file', path: true },
-      { label: 'lines', value: (row, col) => (row[col.loc] || 0).toLocaleString() },
+      { label: 'size', value: (row, col) => `${(row[col.loc] || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'lines'}` },
       { label: 'imported by', value: (row, col) => String(row[col.fanin] || 0) },
       { label: 'documented', value: (row, col) => `${Math.round((row[col.doc] || 0) * 100)}%` },
     ]);
@@ -296,7 +297,7 @@ CityHall.prototype._orientation = function _orientation(o, s) {
       risks.map(([id]) => id),
       [
         { label: 'file', path: true },
-        { label: 'lines', value: (row, col) => (row[col.loc] || 0).toLocaleString() },
+        { label: 'size', value: (row, col) => `${(row[col.loc] || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'lines'}` },
         { label: 'why', text: (row, col, id) => why((o.topRisks.find((r) => r[0] === id) || [])[1]) },
       ]
     );
@@ -705,9 +706,9 @@ CityHall.prototype._census = function _census(manifest) {
     const to = Number(last[signal.key] || 0);
     const change = to - from;
     const tr = document.createElement('tr');
-    // Rising is worse for every signal here; `files` and `loc` are in the table
+    // Rising is worse for every signal here; `files`, `loc` and `rows` are in the table
     // too and rising is not worse for them, so they are marked apart.
-    const neutral = signal.key === 'files' || signal.key === 'loc';
+    const neutral = signal.key === 'files' || signal.key === 'loc' || signal.key === 'rows';
     tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
     tr.innerHTML = `<td>${escapeHtml(signal.name)}</td><td class="num">${from.toLocaleString()}</td>` +
       `<td class="num">${to.toLocaleString()}</td>` +
@@ -914,7 +915,7 @@ function districtCaption(district, s, spot) {
   if (!claims.length) {
     return (
       `${name} — ${files(district.buildings, 'building')} and ` +
-      `${district.logicalLoc.toLocaleString()} logical lines, ${district.documented} of them documented. ` +
+      `${district.logicalLoc.toLocaleString()} logical lines${district.rowsLoc ? ` and ${district.rowsLoc.toLocaleString()} data rows` : ''}, ${district.documented} of them documented. ` +
       'An ordinary block: no hotspot, no absent owner, no cycle and no untested-risk file among them.'
     );
   }

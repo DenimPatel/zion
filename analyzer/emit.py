@@ -498,6 +498,7 @@ def _regions(layout: CityLayout, strings: StringTable, analysis: RepoAnalysis | 
             "districts": r.districts,
             "buildings": r.buildings,
             "logicalLoc": r.logical_loc,
+            "rowsLoc": r.rows_loc,
         }
         for i, r in enumerate(layout.regions)
     ]
@@ -571,9 +572,14 @@ def _subfolders_of(members: list[FileMetrics], district_key: str, depth: int) ->
         if len(dirs) <= own_depth:
             continue  # the file sits directly in this district, not deeper
         name = dirs[own_depth]
-        bucket = groups.setdefault(name, {"name": name, "files": 0, "loc": 0})
+        # Lines population only (#131), with the rows population alongside:
+        # a subfolder's `loc` ranked and labelled as if it summed both.
+        bucket = groups.setdefault(name, {"name": name, "files": 0, "loc": 0, "rows": 0})
         bucket["files"] += 1
-        bucket["loc"] += record.logical_loc
+        if record.rows is not None:
+            bucket["rows"] += record.logical_loc
+        elif not record.is_binary:
+            bucket["loc"] += record.logical_loc
     return sorted(groups.values(), key=lambda g: -g["loc"])
 
 
@@ -1152,12 +1158,16 @@ def _delta(analysis: RepoAnalysis, order: dict[str, int], strings: StringTable) 
             "label": strings.add(delta["baseline"]["label"]) if delta["baseline"].get("label") else -1,
         },
         "added": ids(delta["added"]),
-        "grown": [[order[p], d] for p, d in delta["grown"] if p in order],
-        "shrunk": [[order[p], d] for p, d in delta["shrunk"] if p in order],
+        # Always [id, change, unit]: the unit is "lines" or "rows" (#131), so
+        # a +50 row growth can never be drawn as +50 lines. Old cities were
+        # lines-only by construction (rows files were still in these lists,
+        # unlabelled); the viewer reads the third element when present.
+        "grown": [[order[p], d, u] for p, d, u in delta["grown"] if p in order],
+        "shrunk": [[order[p], d, u] for p, d, u in delta["shrunk"] if p in order],
         # A removed file has no building; name it only when the baseline was
         # keyed by path (an encrypted city's baseline is keyed by HMAC). The
         # cap, and its disclosure in `manifest.caps`, are the same constant.
-        "removed": [[strings.add(k) if path_keyed else -1, loc] for k, loc in delta["removed"][:MAX_REMOVED_FILES]],
+        "removed": [[strings.add(k) if path_keyed else -1, loc, unit] for k, loc, unit in delta["removed"][:MAX_REMOVED_FILES]],
         "removedCount": len(delta["removed"]),
         "became": {name: ids(paths) for name, paths in delta["became"].items()},
         "resolved": dict(delta["resolved"]),
@@ -1861,7 +1871,7 @@ def build_manifest(
                 if district.key != ROOT_DISTRICT
                 else [],
                 "subfolders": [
-                    {"name": strings.add(g["name"]), "files": g["files"], "loc": g["loc"]}
+                    {"name": strings.add(g["name"]), "files": g["files"], "loc": g["loc"], "rows": g["rows"]}
                     for g in _subfolders_of(members, district.key, layout.depth)
                 ],
                 "rect": [
@@ -1877,6 +1887,7 @@ def build_manifest(
                 "mayor": strings.add(district.mayor) if district.mayor else -1,
                 "primaryLanguage": strings.add(district.primary_language),
                 "logicalLoc": district.logical_loc,
+                "rowsLoc": district.rows_loc,
                 "documented": district.documented,
                 "testFiles": district.test_files,
                 "dataFiles": district.data_files,
@@ -1912,14 +1923,20 @@ def build_manifest(
         )
 
     # ---- repo-wide stats for City Hall ----
+    # Per-language `loc` is the lines population (#131); a data language's
+    # size is its rows, carried in `rows` beside it. Binaries (language
+    # "binary") are in neither population and contribute 0 to both.
     languages: dict[str, dict] = {}
     for record in analysis.files:
-        bucket = languages.setdefault(record.language, {"files": 0, "loc": 0, "bytes": 0})
+        bucket = languages.setdefault(record.language, {"files": 0, "loc": 0, "rows": 0, "bytes": 0})
         bucket["files"] += 1
-        bucket["loc"] += record.logical_loc
+        if record.rows is not None:
+            bucket["rows"] += record.logical_loc
+        elif not record.is_binary:
+            bucket["loc"] += record.logical_loc
         bucket["bytes"] += record.size
     language_rows = [
-        {"name": strings.add(name), "files": v["files"], "loc": v["loc"], "bytes": v["bytes"]}
+        {"name": strings.add(name), "files": v["files"], "loc": v["loc"], "rows": v["rows"], "bytes": v["bytes"]}
         for name, v in sorted(languages.items(), key=lambda kv: -kv[1]["loc"])
     ]
 
@@ -1941,6 +1958,7 @@ def build_manifest(
         {
             "path": strings.add(f.rel),
             "loc": f.logical_loc,
+            "unit": "rows" if f.rows is not None else "lines",
             "bytes": f.size,
             "language": strings.add(f.language),
             "floors": len(f.floors),
@@ -1954,6 +1972,7 @@ def build_manifest(
             "name": strings.add(d.key),
             "buildings": d.building_count,
             "loc": d.logical_loc,
+            "rows": d.rows_loc,
             "hasReadme": d.has_readme,
             "documented": d.documented,
             "language": strings.add(d.primary_language),
@@ -1976,7 +1995,10 @@ def build_manifest(
     stats = {
         "fileCount": buildings_total,
         "districtCount": len(layout.districts),
+        # Lines population (#131), named: data rows are `rowsLoc`, beside it,
+        # so this figure is never the mixed sum a reader computes by hand.
         "logicalLoc": analysis.total_logical_loc,
+        "rowsLoc": analysis.total_rows,
         "totalBytes": analysis.total_bytes,
         "documentedFiles": documented_files,
         "docCoverage": round(doc_coverage, 4),
@@ -2423,9 +2445,12 @@ def _building_record(
         "untestedRisk": record.untested_risk,
         "braced": record.is_braced,
         "braceComplexity": record.brace_complexity,
-        # Change since the baseline (history.py).
+        # Change since the baseline (history.py). `locDelta` is in the file's
+        # own population (#131); `locUnit` names it, because a rows file's
+        # delta read as lines is the original misreading this issue fixes.
         "delta": record.delta,
         "locDelta": record.loc_delta,
+        "locUnit": record.loc_unit,
         # How tall it stood at the baseline, by the same height rule, for the
         # ghost outline around a building that grew or shrank. A function of
         # line counts only, so identical in a plain and an encrypted build.

@@ -455,12 +455,14 @@ export class GoToPalette {
     const facts = {
       grade: district ? district.grade || '' : '',
       lines: Number(row[col.loc]) || 0,
+      // #131: a silo's `loc` is its row count; the hint names the population.
+      unit: row[col.archetype] === 'silo' ? 'rows' : 'lines',
       floors: undefined, // filled in by `_fillFloors`, once the chunk lands
       age,
       districtId: row[col.district],
     };
     facts.parts = () => [
-      facts.lines ? `${facts.lines.toLocaleString()} lines` : '',
+      facts.lines ? `${facts.lines.toLocaleString()} ${facts.unit}` : '',
       // `floors…` while the chunk is in flight and nothing once it has failed:
       // a row must not sit on "floors…" for ever, which is a claim about a
       // number nobody can get.

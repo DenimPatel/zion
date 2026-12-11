@@ -153,14 +153,14 @@ export const HELP = {
   importedby: 'files that this path imports, e.g. importedby:zion.py',
   'testfloors~': 'a top-level definition in the file, e.g. testfloors~:parse_query',
   symbol: 'the same as testfloors~:, the shorter spelling',
-  loc: 'logical lines: loc>500',
+  loc: 'logical lines (data files by rows): loc>500',
   age: 'days since the file was created: age<30',
   heat: 'recency-weighted activity score, 0-1: heat>0.8',
   cx: 'cyclomatic complexity of the busiest definition: cx>=15',
   complexity: 'the same as cx',
   fanin: 'files that import this one: fanin>10',
   fanout: 'files this one imports: fanout>5',
-  delta: 'logical lines changed since the last build: delta>50',
+  delta: 'size changed since the last build, in the file’s own unit (lines or rows): delta>50',
   impact: 'transitive importers, the blast radius: impact>0',
   fixes: 'commits whose subject says this was a fix: fixes>3',
   trend: 'activity this quarter against the one before: trend>0',
@@ -757,8 +757,8 @@ function orderMatches(matches, order, col, score) {
  * Run a compiled predicate over the whole index, returning matching ids and a
  * summary.
  *
- * `options.limit` caps the LIST, never the answer: `count`, `districts`, `loc`
- * and `ids` always describe every match, and `order` is the first `limit` of
+ * `options.limit` caps the LIST, never the answer: `count`, `districts`, `loc`,
+ * `rows` and `ids` always describe every match, and `order` is the first `limit` of
  * them in the requested order. The cap is applied after the ordering, so the
  * rows a reader can see are the top of the order they asked for rather than a
  * cut of it, and `truncated` says so in as many words. With no `limit`, `order`
@@ -769,6 +769,7 @@ export function runQuery(rows, predicate, indexColumns, options = {}) {
   const idIdx = col.id ?? 0;
   const districtIdx = col.district ?? 1;
   const locIdx = col.loc;
+  const archetypeIdx = col.archetype;
   const cap = Number(options.limit) > 0 ? Number(options.limit) : 0;
   const matches = predicate ? rows.filter(predicate) : rows;
   // The order the answer comes back in: `similar:` produces a score, so its
@@ -780,9 +781,16 @@ export function runQuery(rows, predicate, indexColumns, options = {}) {
   const ids = new Set(ordered.map((row) => row[idIdx]));
   const districts = new Set();
   let loc = 0;
+  let rowsCount = 0;
   for (const row of matches) {
     districts.add(row[districtIdx]);
-    if (locIdx !== undefined) loc += Number(row[locIdx]) || 0;
+    if (locIdx === undefined) continue;
+    // One population per sum (#131): a silo's `loc` cell is its row count, so
+    // it goes to `rows`, never into the lines total — the same split
+    // `main.js::scopedTotals` already makes. Without an archetype column
+    // every row reads as lines, which is what an old index always was.
+    if (archetypeIdx !== undefined && row[archetypeIdx] === 'silo') rowsCount += Number(row[locIdx]) || 0;
+    else loc += Number(row[locIdx]) || 0;
   }
   // `count: 0` means the query ran and matched nothing. A term that could not
   // run at all -- a word this build does not know, a `sort:` field that is not
@@ -796,6 +804,7 @@ export function runQuery(rows, predicate, indexColumns, options = {}) {
     count: matches.length,
     districts: districts.size,
     loc,
+    rows: rowsCount,
     warnings: (predicate && predicate.warnings) || [],
   };
 }

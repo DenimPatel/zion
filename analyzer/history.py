@@ -219,14 +219,43 @@ def _bits(record) -> int:
     return value
 
 
+def _unit_of(record) -> str:
+    """The population a record's ``logical_loc`` belongs to (#131).
+
+    Read off the record itself rather than recomputed from ``rows`` here, so
+    the summary writer and the metrics pass that measured the file agree by
+    construction. A record built without the field (a test double) falls
+    back to the same rule `metrics.loc_unit_of` applies.
+    """
+    unit = getattr(record, "loc_unit", None)
+    if unit in ("lines", "rows"):
+        return unit
+    return "rows" if getattr(record, "rows", None) is not None else "lines"
+
+
 def totals(analysis) -> dict:
     from .health import _is_code
 
     files = analysis.files
     arch = getattr(analysis, "architecture", None)
+    # Two populations, named (#131). ``loc`` is the legacy key and keeps its
+    # legacy meaning -- logical *lines* only, data rows and binaries
+    # excluded (`metrics.RepoAnalysis.total_logical_loc`) -- so every
+    # existing consumer (report, census, --fail-on -up gates, the viewer)
+    # reads the same number it always did. ``lines`` and ``rows`` are the
+    # population-named companions: each equals the sum of its own per-file
+    # population in `summarize`'s rows, and `lines + rows` is the mixed sum
+    # a reader used to compute (and misread as lines) by hand. Binaries are
+    # in neither sum: they have no lines and no rows.
+    lines = analysis.total_logical_loc
+    rows_total = getattr(analysis, "total_rows", None)
+    if rows_total is None:
+        rows_total = sum(f.logical_loc for f in files if getattr(f, "rows", None) is not None)
     return {
         "files": len(files),
-        "loc": analysis.total_logical_loc,
+        "loc": lines,
+        "lines": lines,
+        "rows": rows_total,
         "documented": analysis.documented_files,
         "hotspots": sum(1 for f in files if f.is_hotspot),
         "oversized": sum(1 for f in files if f.is_oversized),
@@ -254,7 +283,13 @@ def summarize(analysis, key=None, keying: str = "path", label: str = "") -> dict
     git = analysis.git
     return {
         "format": SUMMARY_FORMAT,
-        "version": 1,
+        # Version 2 (#131): each per-file row gains a third element naming its
+        # size population -- "lines" or "rows" -- and the document states the
+        # populations in `loc_populations`, so ``totals.loc`` (lines only)
+        # can never be misread as the sum of the rows beside it. Version 1
+        # rows had two elements; `baseline_row` reads those as lines, which
+        # is what a v1 "loc" always was.
+        "version": 2,
         "keying": keying,
         "root": hashlib.sha256(os.path.abspath(analysis.root).encode("utf-8")).hexdigest()[:16],
         "generated": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -262,7 +297,8 @@ def summarize(analysis, key=None, keying: str = "path", label: str = "") -> dict
         "headTs": git.last_ts if git is not None else 0.0,
         "label": label,
         "signals": [name for name, _ in SIGNALS],
-        "files": {key(f.rel): [f.logical_loc, _bits(f)] for f in analysis.files},
+        "loc_populations": ["lines", "rows"],
+        "files": {key(f.rel): [f.logical_loc, _bits(f), _unit_of(f)] for f in analysis.files},
         "totals": totals(analysis),
     }
 
@@ -362,22 +398,25 @@ def write_summaries(out_dir: str, current: dict) -> int:
     return written
 
 
-def baseline_row(row) -> tuple[int, int] | None:
-    """`(logical_loc, signal bits)` from a summary's per-file row, or None.
+def baseline_row(row) -> tuple[int, int, str] | None:
+    """`(logical_loc, signal bits, unit)` from a summary's per-file row, or None.
 
     A `summary.json` is a file on disk: it can be truncated, half written,
     hand-edited, or written by an older version of this analyzer. So the row is
     taken apart defensively -- anything that is not a sequence of at least two
     numbers is skipped rather than raising out of a report or a manifest. An
-    extra third element is not malformed (it is ignored), which is what the
-    grade recomputed from the same baseline has always done, and it is the
-    reason both readers come through here rather than each unpacking the row
-    themselves.
+    extra third element was ignored; since #131 it is the row's size
+    population ("lines" or "rows"), and anything that is not exactly one of
+    those -- a missing element (a version-1 row), a stray number, a hand-edited
+    word -- reads as "lines", which is what a v1 ``loc`` always was. Both
+    readers (`apply_delta`, `grades.at_baseline`) come through here rather than
+    each unpacking the row themselves, so they cannot disagree about a row.
     """
     if not isinstance(row, (list, tuple)) or len(row) < 2:
         return None
     try:
-        return int(row[0]), int(row[1])
+        unit = row[2] if len(row) >= 3 else "lines"
+        return int(row[0]), int(row[1]), unit if unit in ("lines", "rows") else "lines"
     except (TypeError, ValueError):
         return None
 
@@ -418,6 +457,11 @@ def apply_delta(analysis, baseline: dict | None, key=None) -> dict | None:
         return None
     positions = _signal_positions(baseline.get("signals") or [name for name, _ in SIGNALS])
     before_files: dict = baseline.get("files") or {}
+    # Files whose population changed between builds (a path that was data and
+    # is now code, or the reverse): their sizes are in different units, so no
+    # growth claim can be made across the change. Counted and noted, never
+    # silently subtracted (#131).
+    unit_changes = 0
     seen = set()
     added, grown, shrunk = [], [], []
     became: dict[str, list[str]] = {name: [] for name, _ in SIGNALS}
@@ -439,12 +483,21 @@ def apply_delta(analysis, baseline: dict | None, key=None) -> dict | None:
             # signals or its size can be made either way.
             unreadable += 1
             continue
-        old_loc, old_bits = row
-        change = record.logical_loc - old_loc
-        record.loc_delta = change
-        if abs(change) >= GROWTH_MIN_LINES and abs(change) >= GROWTH_MIN_FRACTION * max(1, old_loc):
-            record.delta = "grown" if change > 0 else "shrunk"
-            (grown if change > 0 else shrunk).append((record.rel, change))
+        old_loc, old_bits, old_unit = row
+        unit = _unit_of(record)
+        record.loc_unit = unit
+        if old_unit != unit:
+            # Lines against rows is not a difference, it is two measurements.
+            # Leave the file out of the growth lists and say so once below;
+            # its signal changes are still read, because the bits are in
+            # neither unit.
+            unit_changes += 1
+        else:
+            change = record.logical_loc - old_loc
+            record.loc_delta = change
+            if abs(change) >= GROWTH_MIN_LINES and abs(change) >= GROWTH_MIN_FRACTION * max(1, old_loc):
+                record.delta = "grown" if change > 0 else "shrunk"
+                (grown if change > 0 else shrunk).append((record.rel, change, unit))
         for position, (name, _test) in enumerate(SIGNALS):
             was_position = positions.get(name)
             if was_position is None:
@@ -474,12 +527,18 @@ def apply_delta(analysis, baseline: dict | None, key=None) -> dict | None:
         if row is None:
             unreadable += 1
             continue
-        removed.append((k, row[0]))
+        removed.append((k, row[0], row[2]))
     if unreadable:
         _note(
             analysis,
             f"{unreadable} file(s) in the baseline summary are unreadable (truncated, hand-edited or "
             "from an older format) and are left out of this delta rather than reported as changed.",
+        )
+    if unit_changes:
+        _note(
+            analysis,
+            f"{unit_changes} file(s) changed population (lines vs rows) since the baseline; their size "
+            "change is not reported, because a line difference and a row difference are not the same unit.",
         )
     removed.sort(key=lambda kv: (-kv[1], kv[0]))
     grown.sort(key=lambda kv: -kv[1])

@@ -1234,11 +1234,14 @@ function healthItem(id, column = null, unit = '') {
   button.dataset.building = String(id);
   const path = row ? state.source.s(row[col.path !== undefined ? col.path : col.name]) : '';
   const loc = row ? row[col.loc] : 0;
+  // `#131`: with no section column the meta is the file's size, so its unit is
+  // the row's own population — a silo's number is rows, never "ln".
+  const isSilo = Boolean(row && col.archetype !== undefined && row[col.archetype] === 'silo');
   const meta = document.createElement('span');
   meta.className = 'meta';
   meta.textContent = column && row && col[column] !== undefined
     ? `${Number(row[col[column]] || 0).toLocaleString()} ${unit}`
-    : `${Number(loc || 0).toLocaleString()} ln`;
+    : `${Number(loc || 0).toLocaleString()} ${isSilo ? 'rows' : 'ln'}`;
   button.append(meta, document.createTextNode(path || `building ${id}`));
   return button;
 }
@@ -1487,12 +1490,15 @@ function scopedTotals() {
     codes: FLAG_BITS.codes, defects: FLAG_BITS.defect, rising: FLAG_BITS.rising, hubs: FLAG_BITS.hub,
     clones: FLAG_BITS.clone, hiddenCoupling: FLAG_BITS.hiddencoupling,
   };
-  const out = { files: 0, loc: 0, markers: 0, fixes: 0, reach: 0 };
+  const out = { files: 0, loc: 0, rows: 0, markers: 0, fixes: 0, reach: 0 };
   for (const name of Object.keys(bits)) out[name] = 0;
   for (const row of context.facetIndex) {
     if (!scope.has(row[col.id])) continue;
     out.files += 1;
-    out.loc += col.loc !== undefined ? Number(row[col.loc]) || 0 : 0;
+    // Lines population only (#131): a silo's row count is in `rows`, never
+    // summed into `loc`. The archetype column names the silo row.
+    if (row[col.archetype] === 'silo') out.rows += Number(row[col.loc]) || 0;
+    else out.loc += col.loc !== undefined ? Number(row[col.loc]) || 0 : 0;
     out.markers += col.debt !== undefined ? Number(row[col.debt]) || 0 : 0;
     out.fixes += col.fixes !== undefined ? Number(row[col.fixes]) || 0 : 0;
     if (col.impact !== undefined && (Number(row[col.impact]) || 0) > 0) out.reach += 1;
@@ -1508,7 +1514,7 @@ const SCOPED_ROWS = [
   ['untested', 'Untested risk'], ['bugprone', 'Bug-prone'], ['defects', 'Defect-prone'],
   ['rising', 'Rising hotspots'], ['hubs', 'Hubs'], ['codes', 'Code breaches'], ['drift', 'CODEOWNERS drift'],
   ['reach', 'Reachable by an import'], ['markers', 'Debt markers'], ['fixes', 'Fix commits'],
-  ['loc', 'Logical lines'], ['files', 'Files'],
+  ['loc', 'Logical lines'], ['rows', 'Data rows'], ['files', 'Files'],
 ];
 
 function scopedTable(counts) {
@@ -1518,7 +1524,7 @@ function scopedTable(counts) {
     const value = counts[key];
     if (!value) continue;
     const tr = document.createElement('tr');
-    tr.className = key === 'files' || key === 'loc' ? 'info' : 'same';
+    tr.className = key === 'files' || key === 'loc' || key === 'rows' ? 'info' : 'same';
     tr.innerHTML = `<td>${escapeHtml(name)}</td><td class="num">${Number(value).toLocaleString()}</td>`;
     table.append(tr);
   }
@@ -1546,7 +1552,7 @@ function renderDeltaCard(manifest) {
     ['untested', 'Untested risk'], ['oversized', 'Oversized'], ['knowledge', 'Knowledge risk'],
     ['orphans', 'Possible dead code'], ['bugprone', 'Bug-prone'], ['defects', 'Defect-prone'], ['rising', 'Rising hotspots'],
     ['hubs', 'Hubs'], ['clones', 'Clone pairs'], ['hiddenCoupling', 'Hidden coupling'], ['codes', 'Code breaches'],
-    ['debt', 'Debt markers'], ['zonePain', 'Folders in the zone of pain'], ['files', 'Files'], ['loc', 'Logical lines'],
+    ['debt', 'Debt markers'], ['zonePain', 'Folders in the zone of pain'], ['files', 'Files'], ['loc', 'Logical lines'], ['rows', 'Data rows'],
   ];
   const table = document.createElement('table');
   table.className = 'delta-table';
@@ -1558,8 +1564,8 @@ function renderDeltaCard(manifest) {
     const after = (delta.after || {})[key] || 0;
     const change = after - before;
     const tr = document.createElement('tr');
-    // Worse is red for every signal row; for files and lines a change is only information.
-    const neutral = key === 'files' || key === 'loc';
+    // Worse is red for every signal row; for files, lines and rows a change is only information.
+    const neutral = key === 'files' || key === 'loc' || key === 'rows';
     tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
     tr.innerHTML = `<td>${name}</td><td class="num">${before.toLocaleString()}</td><td class="num">&rarr; ${after.toLocaleString()}</td>` +
       `<td class="num">${change > 0 ? '+' : ''}${change.toLocaleString()}</td>`;
@@ -1582,11 +1588,13 @@ function renderDeltaCard(manifest) {
       list.append(li);
     }
   }
-  for (const [id, lines] of (delta.grown || []).slice(0, 5)) {
+  for (const [id, lines, unit] of (delta.grown || []).slice(0, 5)) {
     if (scoped && !state.filterMatches.has(id)) continue;
     const li = document.createElement('li');
     const item = healthItem(id);
-    item.querySelector('.meta').textContent = `+${lines} ln`;
+    // #131: the unit rides with the number; an old city has no third
+    // element and its growth was lines by construction.
+    item.querySelector('.meta').textContent = unit === 'rows' ? `+${lines} rows` : `+${lines} ln`;
     li.append(item);
     list.append(li);
   }
@@ -1975,7 +1983,7 @@ function renderCensusCard(manifest) {
   const rows = [
     ['hotspots', 'Hotspots'], ['cycles', 'Cycles'], ['violations', 'Layering'], ['untested', 'Untested risk'],
     ['bugprone', 'Bug-prone'], ['debt', 'Debt markers'], ['codes', 'Code breaches'], ['zonePain', 'Zone of pain'],
-    ['files', 'Files'], ['loc', 'Logical lines'],
+    ['files', 'Files'], ['loc', 'Logical lines'], ['rows', 'Data rows'],
   ];
   const table = document.createElement('table');
   table.className = 'delta-table census-table';
@@ -1985,7 +1993,7 @@ function renderCensusCard(manifest) {
     const last = values[values.length - 1];
     const change = last - values[0];
     const tr = document.createElement('tr');
-    const neutral = key === 'files' || key === 'loc';
+    const neutral = key === 'files' || key === 'loc' || key === 'rows';
     tr.className = change === 0 ? 'same' : neutral ? 'info' : change > 0 ? 'worse' : 'better';
     const name = document.createElement('td');
     name.textContent = label;
@@ -2318,7 +2326,7 @@ function setupPalette() {
         const col = columnIndex(manifest.indexColumns);
         for (const row of context.facetIndex) {
           const path = state.source.s(row[col.path]);
-          if (path) items.push({ kind: 'building', id: row[col.id], text: path, hint: `${(row[col.loc] || 0).toLocaleString()} lines` });
+          if (path) items.push({ kind: 'building', id: row[col.id], text: path, hint: `${(row[col.loc] || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'lines'}` });
         }
       }
       return items;
@@ -2552,7 +2560,7 @@ function renderTitle() {
   document.getElementById('city-subtitle').textContent =
     `${stats.fileCount.toLocaleString()} buildings · ` +
     `${stats.districtCount} districts · ` +
-    `${stats.logicalLoc.toLocaleString()} logical lines · ` +
+    `${stats.logicalLoc.toLocaleString()} logical lines${stats.rowsLoc ? ` · ${stats.rowsLoc.toLocaleString()} data rows` : ''} · ` +
     `${Math.round(stats.docCoverage * 100)}% documented` +
     hidden;
 }
@@ -2813,7 +2821,7 @@ class FilterResults {
       const district = state.source.manifest.districts[row[col.district]];
       li.append(
         textSpan('r-path', path || `building ${row[col.id]}`),
-        textSpan('r-meta', `${(Number(row[col.loc]) || 0).toLocaleString()} ln`),
+        textSpan('r-meta', `${(Number(row[col.loc]) || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'ln'}`),
         textSpan('r-where', `${row[col.archetype] || ''}`),
         textSpan('r-meta', district ? state.source.districtLabel(district) : ''),
       );
@@ -3003,9 +3011,13 @@ function applyActiveFilter(deferSummary) {
     });
     state.filterMatches = result.ids;
     context.city.applyFilter(result.ids);
+    // `#131`: the two populations are named apart — a silo's rows are never
+    // printed as lines. `rows` is 0 on a city with no data files, so the
+    // clause simply does not appear there.
     const numbers =
-      `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines ` +
-      `· in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
+      `${result.count.toLocaleString()} files · ${result.loc.toLocaleString()} lines` +
+      ((result.rows || 0) > 0 ? ` · ${result.rows.toLocaleString()} data rows` : '') +
+      ` · in ${result.districts} district${result.districts === 1 ? '' : 's'}` +
       (focus ? ' · inside the selected folder' : '');
     // What the query could not do, in the same voice as the numbers and without
     // an error style: `sort:bogus`, or `sort:score` with no `similar:` in the

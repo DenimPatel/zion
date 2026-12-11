@@ -42,7 +42,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (638 tests in 24 modules, stdlib only, no test runner dependency):
+Tests (645 tests in 24 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -244,7 +244,11 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
 - `history.py` — `summary.json` per build (paths HMAC-keyed under `--encrypt`), the delta against the last build in
   the same output dir (or the one before it when the head did not move), and `analyze_revision` for `--compare REV`
   (`git archive` into a temp dir; never touches the analyzed working tree). `census.json` keeps the totals of the last 30
-  builds (one per commit, counts only) for the Health tab's census sparklines. It also owns `StageClock`, the timing
+  builds (one per commit, counts only) for the Health tab's census sparklines. Size totals name their population (#131):
+  `totals.loc` keeps its legacy lines-only meaning (data rows and binaries excluded), `totals.lines`/`totals.rows` are
+  the named companions, and each per-file summary row's third element (`"lines"`/`"rows"`, version 2) says which
+  population its number belongs to — a v1 two-element row reads as lines. Growth is per-population: a rows file's
+  delta is rows, a file that changed population has no size delta at all. It also owns `StageClock`, the timing
   table behind `manifest.stages`, and the **fault list**: a `summary.json` or `census.json` that is present and
   *unreadable* records a fault, which `drain_faults` prints to stderr and turns into a `flags.notes` line. A fault is
   not the same as an absent file — the delta is what the previous build said, so a corrupt one used to make every

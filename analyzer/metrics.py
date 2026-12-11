@@ -61,6 +61,29 @@ ARCH_TOWN_HALL = "town_hall"
 ARCH_PARK = "park"
 ARCH_RUIN = "ruin"
 
+# The two size populations a file's ``logical_loc`` can belong to (#131).
+# ``logical_loc`` is rows for a data file and lines for everything else, so a
+# bare sum over ``logical_loc`` mixes units. ``loc_unit`` names which one a
+# file carries; a binary is in neither (its ``logical_loc`` is 0 and it is
+# excluded from both sums). These strings are the vocabulary `history`
+# publishes in ``summary.json`` rows and totals, so they live here, with the
+# records, rather than being retyped in each consumer.
+UNIT_LINES = "lines"
+UNIT_ROWS = "rows"
+
+
+def loc_unit_of(rows: int | None, is_binary: bool) -> str:
+    """Which population a file's ``logical_loc`` belongs to.
+
+    A data file's ``logical_loc`` is its row count; every other file's is a
+    line count. A binary belongs to ``"lines"`` only in the sense that its
+    measured value is 0 and it is excluded from the lines sum by the
+    ``not is_binary`` half of that sum's predicate -- the unit name exists so
+    a reader of a summary row never has to guess which population a number
+    came from.
+    """
+    return UNIT_ROWS if rows is not None else UNIT_LINES
+
 
 def is_test_path(rel: str) -> bool:
     parts = rel.split("/")
@@ -424,6 +447,11 @@ class FileMetrics:
     # Change since a baseline (analyzer/history.py).
     delta: str = ""  # "" | "added" | "grown" | "shrunk"
     loc_delta: int = 0
+    # The unit `loc_delta` is measured in, and of `logical_loc` itself (#131):
+    # "lines" or "rows" (`loc_unit_of`). Set by `analyze` from the parser's
+    # route, before any delta exists, so a file's own size always carries its
+    # population; `history.apply_delta` only reads it.
+    loc_unit: str = UNIT_LINES
     became: list[str] = field(default_factory=list)  # signals gained since the baseline
     # Third layer: impact, defects, debt, abstractness, external trade, codes.
     impact: int = 0  # files that transitively import this one (analyzer/health.py)
@@ -584,6 +612,19 @@ class RepoAnalysis:
         return sum(f.logical_loc for f in self.files if f.rows is None and not f.is_binary)
 
     @property
+    def total_rows(self) -> int:
+        """The rows population's total (#131): data files only, rows counted.
+
+        ``total_logical_loc`` is deliberately *not* this sum's sibling under
+        one name: it excludes data rows by construction, which is the
+        population every legacy ``loc`` consumer (totals, census, report,
+        manifest stats) has always read. The two named totals together make
+        the mixed sum a reader used to compute by hand -- lines + rows --
+        available without ever pretending the two units are one.
+        """
+        return sum(f.logical_loc for f in self.files if f.rows is not None)
+
+    @property
     def documented_files(self) -> int:
         return sum(1 for f in self.files if f.doc_ratio >= 0.1)
 
@@ -684,6 +725,7 @@ def analyze(
             language=language,
             size=entry.size,
             logical_loc=logical,
+            loc_unit=loc_unit_of(result.rows, entry.is_binary),
             physical_lines=result.physical_lines,
             floors=floors,
             rows=result.rows,

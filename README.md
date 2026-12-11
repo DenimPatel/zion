@@ -428,7 +428,12 @@ the heuristics cannot read its tests.
 (keyed by an HMAC of each path in an encrypted build, so it leaks nothing), and
 the next build into the same directory compares itself against it — or against
 any revision with `--compare REV`, analysed from `git archive` in a temporary
-directory without touching the working tree. Changed files carry survey stakes;
+directory without touching the working tree. Size totals name their population:
+`totals.loc` is logical *lines* only (data rows and binaries excluded), with
+`totals.lines` and `totals.rows` as the named companions, and each per-file row
+states its unit — so the header number always equals the sum of its own
+population, never a mixed lines-plus-rows total. Growth is likewise
+per-population: a data file's growth is reported in rows. Changed files carry survey stakes;
 the Health tab shows the before/after totals and what became a hotspot, joined a
 cycle or broke a rule; the delta lens and `is:added` / `is:grown` / `is:shrunk`
 find them. The **History** slider (and its play button) rebuilds the city as it
@@ -1260,7 +1265,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **638 tests across 24 modules** as of this revision, all green.
+The suite is **645 tests across 24 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1613,7 +1618,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   638 stdlib tests + committed fixture repositories
+tests/                   645 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results
