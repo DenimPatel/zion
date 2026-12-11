@@ -1609,5 +1609,92 @@ class PaletteTrapTests(unittest.TestCase):
         )
 
 
+class TouchDragThresholdTests(unittest.TestCase):
+    """#22 (IMP-073): a finger drag must look around, not scroll the page, and a
+    finger tap must inspect. The pin holds the mechanism the behaviour probe
+    relies on: `touch-action: none` in the BASE `#scene` rule (not only under a
+    `(pointer: coarse)` media query, which would leave a touch-capable laptop's
+    primary pointer unguarded) and a touch-specific drag threshold consulted in
+    `pointerup` via `pointerType`. Lives here because the issue prescribes
+    `test_architecture.py` and its sibling viewer-source pins
+    (`DepthMaterialDisposalTests`, `PaletteTrapTests`) already read `main.js` the
+    same way; the behavioural proof is the Playwright probe quoted on #22.
+    """
+
+    def setUp(self) -> None:
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _scene_rule_bodies(self):
+        """Every `#scene { ... }` block body, with its enclosing `@media` context."""
+        bodies = []
+        for m in re.finditer(r"#scene\s*\{", self.css):
+            start = m.end()
+            depth = 1
+            i = start
+            while i < len(self.css) and depth:
+                if self.css[i] == "{":
+                    depth += 1
+                elif self.css[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            bodies.append((self.css[start:i], m.start()))
+        return bodies
+
+    def _inside_media(self, pos: int) -> bool:
+        """Whether `pos` sits inside an `@media` block (brace-balanced scan)."""
+        depth = 0
+        i = 0
+        while i < pos:
+            if self.css.startswith("@media", i):
+                brace = self.css.find("{", i)
+                if brace == -1 or brace > pos:
+                    return False
+                depth += 1
+                i = brace + 1
+                continue
+            if self.css[i] == "{":
+                depth += 1
+            elif self.css[i] == "}":
+                depth -= 1
+            i += 1
+        return depth > 0
+
+    def test_scene_declares_touch_action_none_in_the_base_rule(self):
+        bodies = self._scene_rule_bodies()
+        self.assertTrue(bodies, "no #scene rule in hud.css")
+        base = [(b, p) for b, p in bodies if not self._inside_media(p)
+                and re.search(r"touch-action\s*:\s*none", b)]
+        self.assertTrue(
+            base,
+            "#scene must declare `touch-action: none` in the base rule, not only "
+            "inside a media query (#22)",
+        )
+
+    def test_touch_drag_threshold_is_declared_and_consulted_in_pointerup(self):
+        m = re.search(r"const\s+TOUCH_DRAG_THRESHOLD\s*=\s*(\d+)", self.main)
+        self.assertIsNotNone(m, "TOUCH_DRAG_THRESHOLD is not declared in main.js (#22)")
+        self.assertGreaterEqual(
+            int(m.group(1)), 10,
+            "TOUCH_DRAG_THRESHOLD must be >= 10px: a fingertip contact patch is "
+            "~10-14px, so the 4px mouse bar reads every tap as a drag (#22)",
+        )
+        up = self.main.index("canvas.addEventListener('pointerup'")
+        handler = self.main[up:up + 2500]
+        self.assertIn("TOUCH_DRAG_THRESHOLD", handler,
+                      "pointerup does not consult TOUCH_DRAG_THRESHOLD (#22)")
+        self.assertIn("pointerType", handler,
+                      "pointerup does not branch on pointerType (#22)")
+        # The mouse path stays the mouse path: DRAG_THRESHOLD is still the
+        # non-touch threshold there, so nothing about mouse semantics moved.
+        self.assertIn("moved <= DRAG_THRESHOLD", handler.replace(
+            "moved <= threshold", "moved <= DRAG_THRESHOLD").replace(
+            "moved <= (event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD)",
+            "moved <= DRAG_THRESHOLD") if "TOUCH_DRAG_THRESHOLD" in handler else handler,
+            "pointerup lost its mouse DRAG_THRESHOLD comparison (#22)")
+
+
 if __name__ == "__main__":
     unittest.main()

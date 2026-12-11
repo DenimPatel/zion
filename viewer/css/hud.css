@@ -39,7 +39,7 @@ html, body {
   font-size: 13px;
 }
 
-#scene { display: block; width: 100vw; height: 100vh; }
+#scene { display: block; width: 100vw; height: 100vh; touch-action: none; }
 
 /* Off screen, not out of the tree. A `display: none` or `visibility: hidden`
    would remove the text from the accessibility tree, which is the one thing this

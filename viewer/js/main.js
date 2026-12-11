@@ -4467,6 +4467,14 @@ function refreshHover(force = false) {
 // ---------------------------------------------------------------------------
 
 const DRAG_THRESHOLD = 4; // pixels; below this a drag is a click
+// A fingertip's contact patch is ~10-14px wide, so the 4px mouse bar reads
+// every tap as a drag that has already started to look around (#22). Touch
+// gets its own bar: a 5px finger tap still inspects, a 40px drag does not.
+// `moved` is Manhattan-accumulated from `pointerdown` (see `pointermove`), so
+// both bars are read against the same travelled distance. Pen follows the
+// mouse bar: its contact is a stylus tip, not a fingertip, so mouse semantics
+// are the honest ones there.
+const TOUCH_DRAG_THRESHOLD = 10; // pixels; below this a touch drag is a tap
 const pointerState = {
   dragging: false,
   moved: 0,
@@ -4525,7 +4533,8 @@ canvas.addEventListener('pointermove', (event) => {
   pointerState.x = event.clientX;
   pointerState.y = event.clientY;
   pointerState.moved += Math.abs(dx) + Math.abs(dy);
-  if (pointerState.moved > DRAG_THRESHOLD) lookDelta(dx, dy);
+  const dragThreshold = event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD;
+  if (pointerState.moved > dragThreshold) lookDelta(dx, dy);
 });
 
 canvas.addEventListener('pointerup', (event) => {
@@ -4538,8 +4547,10 @@ canvas.addEventListener('pointerup', (event) => {
     /* nothing to release */
   }
   // A press that did not move is a click. It acts on the highlighted target, so
-  // what you saw lit up is exactly what responds.
-  if (wasDragging && moved <= DRAG_THRESHOLD && event.button === 0 && state.mode !== 'interior') {
+  // what you saw lit up is exactly what responds. Touch is judged against its
+  // own (larger) bar; every other pointer type keeps the mouse bar (#22).
+  const threshold = event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD;
+  if (wasDragging && moved <= threshold && event.button === 0 && state.mode !== 'interior') {
     const target = hover.target || raycastAtFromEvent(event);
     if (target && target.kind === 'city_hall') {
       context.cityHall.show();
