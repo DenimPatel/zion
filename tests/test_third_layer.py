@@ -765,5 +765,95 @@ class BootManifestGuardTests(unittest.TestCase):
         self.assertIn('"camera": _camera(', emit)
 
 
+class DetailPageGuardTests(unittest.TestCase):
+    """IMP-068 (#17): `detail.html` rejects a non-numeric id and owns its title.
+
+    Placed here, not `test_architecture.py`, for the same reason as
+    `BootGuardTests` above: this pins the JavaScript reader's side of the wire
+    (whole viewer-file source assertions), while `test_architecture.py`
+    builds analyzer fixtures. The issue's prescription asserts the building
+    branch; these extend it to both parameters and both not-found branches,
+    as the acceptance criteria require. `?d=` stays a numeric district id:
+    what the parameter should accept semantically is #119's open decision,
+    and nothing here decides it.
+    """
+
+    def _detail(self):
+        with open(os.path.join(ROOT, "viewer", "js", "detail.js"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def _slice(self, source, marker, end_marker):
+        start = source.index(marker)
+        return source[start : source.index(end_marker, start)]
+
+    def _boot(self):
+        return self._slice(self._detail(), "async function boot()", "// Only auto-run when loaded")
+
+    def _assert_not_found_sets_title(self, marker, end_marker, branch, subject):
+        body = self._slice(self._detail(), marker, end_marker)
+        window = body[body.index(branch) : body.index(branch) + 600]
+        self.assertIn(
+            "title.textContent",
+            window,
+            "the %s not-found branch returns without setting title.textContent, "
+            "so #detail-title survives as 'loading…'" % subject,
+        )
+        self.assertLess(
+            window.index("title.textContent"),
+            window.index("return;"),
+            "the %s not-found branch returns before setting its title" % subject,
+        )
+
+    def test_boot_guards_both_ids_with_isinteger_before_any_render(self):
+        boot = self._boot()
+        squashed = re.sub(r"\s+", " ", boot)
+        first_render = min(
+            boot.index("renderBuilding(source,"),
+            boot.index("renderDistrict(source,"),
+        )
+        for guard in ("Number.isInteger(buildingId)", "Number.isInteger(districtId)"):
+            self.assertIn(guard, squashed, "boot() never applies %s" % guard)
+            self.assertLess(
+                boot.index(guard),
+                first_render,
+                "boot() applies %s only after a render branch is entered" % guard,
+            )
+
+    def test_boot_rejects_a_non_integer_id_with_the_link_message(self):
+        boot = self._boot()
+        self.assertIn(
+            "That link does not name a building in this city",
+            boot,
+            "a rejected ?b= does not render the prescribed refusal",
+        )
+        self.assertIn(
+            "That link does not name a district in this city",
+            boot,
+            "a rejected ?d= does not render the parallel refusal",
+        )
+        self.assertEqual(
+            boot.count("title.textContent = 'Not found'"),
+            2,
+            "each rejected-id branch must set its own title (building and district), "
+            "or #detail-title survives as 'loading…'",
+        )
+
+    def test_render_building_not_found_sets_its_title_before_returning(self):
+        self._assert_not_found_sets_title(
+            "export async function renderBuilding(",
+            "export async function renderDistrict(",
+            "if (!row)",
+            "building",
+        )
+
+    def test_render_district_not_found_sets_its_title_before_returning(self):
+        self._assert_not_found_sets_title(
+            "export async function renderDistrict(",
+            "async function unlockFlow(",
+            "if (!district)",
+            "district",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

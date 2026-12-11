@@ -142,6 +142,7 @@ export async function renderBuilding(source, id) {
   const cols = columnIndex(source.manifest.indexColumns);
   const row = index.find((r) => r[cols.id] === id);
   if (!row) {
+    title.textContent = 'Not found';
     root.append(el('p', { textContent: `Building ${id} was not found in this city.` }));
     return;
   }
@@ -356,6 +357,7 @@ export async function renderBuilding(source, id) {
 export async function renderDistrict(source, id) {
   const district = source.districts.find((d) => d.id === id);
   if (!district) {
+    title.textContent = 'Not found';
     root.append(el('p', { textContent: `District ${id} was not found in this city.` }));
     return;
   }
@@ -553,7 +555,16 @@ async function boot() {
   const buildingId = params.has('b') ? Number(params.get('b')) : null;
   const districtId = params.has('d') ? Number(params.get('d')) : null;
 
-  if (buildingId !== null) {
+  const badBuilding = buildingId !== null && !Number.isInteger(buildingId);
+  const badDistrict = districtId !== null && !Number.isInteger(districtId);
+
+  if (badBuilding) {
+    title.textContent = 'Not found';
+    root.append(el('p', { textContent: 'That link does not name a building in this city' }));
+  } else if (badDistrict) {
+    title.textContent = 'Not found';
+    root.append(el('p', { textContent: 'That link does not name a district in this city' }));
+  } else if (buildingId !== null) {
     await renderBuilding(source, buildingId);
   } else if (districtId !== null) {
     await renderDistrict(source, districtId);
