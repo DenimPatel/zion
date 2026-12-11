@@ -160,7 +160,12 @@ export class MiniMap {
     this.root.classList.toggle('collapsed', this.collapsed);
     document.body.classList.toggle('minimap-open', !this.collapsed);
     const button = this.root.querySelector('.minimap-toggle');
-    if (button) button.setAttribute('aria-expanded', String(!this.collapsed));
+    if (button) {
+      if (this.root.id && !button.getAttribute('aria-controls')) {
+        button.setAttribute('aria-controls', this.root.id);
+      }
+      button.setAttribute('aria-expanded', String(!this.collapsed));
+    }
     // Toggling the class IS the change, so this is a command and not a read:
     // measure now, so the first frame after the map comes back is drawn into a
     // backing store that already matches it.

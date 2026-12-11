@@ -1944,5 +1944,119 @@ class CameraKeysIgnoredInControlTests(unittest.TestCase):
         )
 
 
+class ExpanderControlsAndFocusRingsTests(unittest.TestCase):
+    """#18 (IMP-069): every expander names its panel; the four named
+    controls carry a visible `:focus-visible` ring.
+
+    The issue's line-range prescription (main.js 400-460) is stale at HEAD --
+    the builder is `keyRow()` -- so extraction is by function, the same
+    brace-balanced scan the class above uses. The minimap toggle must set
+    `aria-controls` before `aria-expanded` (its `_applyCollapsed` runs in the
+    constructor before `index.html` has been parsed by the reader). The CSS
+    pin requires a rule that names each of the four classes with
+    `:focus-visible` -- the generic `button:focus-visible` ring alone does
+    not satisfy it, because `.chip-dim.active`'s accent fill would swallow
+    that ring (the sheet already special-cases that one control).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.minimap = read_text(os.path.join(ROOT, "viewer", "js", "minimap.js"))
+        self.hud = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+
+    def _builder(self, needle: str) -> str:
+        # Brace-balanced, skipping template literals and strings: keyRow's
+        # body holds `${...}` interpolations whose braces are not block
+        # braces, and a naive count closes the span at the first one.
+        i = self.main.find(needle)
+        if i == -1:
+            return ""
+        # The body's opening brace follows the parameter list's closing
+        # paren; keyRow destructures its argument, so the first `{` after
+        # the needle is the pattern, not the body.
+        j = self.main.index("{", self.main.index(")", i))
+        src = self.main
+        depth = 0
+        k = j
+        while k < len(src):
+            c = src[k]
+            if c in ("'", '"'):
+                k += 1
+                while k < len(src) and src[k] != c:
+                    k += 2 if src[k] == "\\" else 1
+            elif c == "`":
+                k += 1
+                while k < len(src) and src[k] != "`":
+                    if src[k] == "\\":
+                        k += 1
+                    elif src[k] == "$" and k + 1 < len(src) and src[k + 1] == "{":
+                        inner_depth = 0
+                        k += 1
+                        while k < len(src):
+                            if src[k] == "{":
+                                inner_depth += 1
+                            elif src[k] == "}":
+                                inner_depth -= 1
+                                if inner_depth == 0:
+                                    break
+                            k += 1
+                    k += 1
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        return self.main[i:k + 1]
+
+    def test_key_row_sets_controls_alongside_expanded(self):
+        body = self._builder("function keyRow(")
+        self.assertTrue(body, "keyRow builder not found in main.js (#18)")
+        self.assertIn("aria-expanded", body,
+                      "the g-name expander must carry aria-expanded (#18)")
+        self.assertIn("aria-controls", body,
+                      "the g-name expander must set aria-controls alongside "
+                      "aria-expanded (#18)")
+        # The panel must carry the real id the control points at.
+        self.assertRegex(body, r"\.id\s*=",
+                         "the .g-more panel must be given a real id (#18)")
+
+    def test_toggle_explain_keeps_controls_in_step(self):
+        body = self._builder("function toggleExplain(")
+        self.assertTrue(body, "toggleExplain not found in main.js (#18)")
+        self.assertIn("aria-expanded", body,
+                      "toggleExplain must keep aria-expanded in step (#18)")
+
+    def test_minimap_toggle_sets_controls_before_expanded(self):
+        i = self.minimap.find("_applyCollapsed")
+        region = self.minimap[i:i + 4000] if i != -1 else ""
+        c = region.find("aria-controls")
+        e = region.find("aria-expanded")
+        self.assertNotEqual(c, -1,
+                            "the minimap toggle must set aria-controls (#18)")
+        self.assertNotEqual(e, -1,
+                            "the minimap toggle must set aria-expanded (#18)")
+        self.assertLess(c, e,
+                        "aria-controls must be assigned before aria-expanded "
+                        "in _applyCollapsed (#18)")
+
+    def test_focus_visible_rules_name_the_four_classes(self):
+        for cls in (".minimap-pill", ".chip-dim", ".chip-btn", ".brief-item"):
+            self.assertRegex(
+                self.hud,
+                re.escape(cls) + r"[^{]*:focus-visible\s*\{[^}]*outline",
+                f"hud.css must carry a :focus-visible outline rule naming "
+                f"{cls} (#18)",
+            )
+
+    def test_self_test_pins_expanders(self):
+        i = self.main.find("async function runSelfTest")
+        body = self.main[i:] if i != -1 else ""
+        self.assertIn("expanders-have-controls", body,
+                      "runSelfTest must pin that every [aria-expanded] "
+                      "controls a real id (#18)")
+
+
 if __name__ == "__main__":
     unittest.main()

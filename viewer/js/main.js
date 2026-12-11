@@ -476,10 +476,17 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
   chip.className = 'chip';
   chip.style.background = hexColour(colour);
 
+  // The explanation panel's id is derived from the row's stable key
+  // (`legend:<id>` / `form:<name>`), never from a counter or a random: the
+  // same row rebuilt carries the same id, so a saved view or a reader's
+  // place cannot drift from one render to the next. The name button is the
+  // expander for exactly this panel, so it names it with aria-controls.
+  const moreId = `guide-more-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
   const name = document.createElement('button');
   name.type = 'button';
   name.className = 'g-name';
   name.textContent = label;
+  name.setAttribute('aria-controls', moreId);
   name.setAttribute('aria-expanded', 'false');
 
   const count = document.createElement('span');
@@ -500,6 +507,7 @@ function keyRow({ key, label, short, colour, kind, target, legend, reason, descr
 
   const more = document.createElement('div');
   more.className = 'g-more';
+  more.id = moreId;
   more.hidden = true;
   const text = document.createElement('p');
   text.textContent = description || prettyEncoding(short);
@@ -8271,6 +8279,23 @@ async function runSelfTest() {
       unnamed.length
         ? `${unnamed.length} of ${controls.length} controls unnamed: ${unnamed.map((n) => n.id || n.name || n.tagName).slice(0, 5).join(', ')}`
         : `${controls.length} controls, all named`);
+
+    // An expander that does not name its panel leaves a screen-reader user
+    // told that something opened, and never told what. Every element that
+    // carries aria-expanded must carry aria-controls, and that id must
+    // resolve to a real element. This reads the live DOM (the guide has
+    // rendered every legend row by now), so a builder that drops the
+    // attribute -- or a panel that loses its id -- goes red here rather
+    // than shipping as a tolerated list.
+    const expanders = [...document.querySelectorAll('[aria-expanded]')];
+    const expandedNoControls = expanders.filter((n) => {
+      const target = n.getAttribute('aria-controls');
+      return !target || !document.getElementById(target);
+    });
+    check('expanders-have-controls', expandedNoControls.length === 0,
+      expandedNoControls.length
+        ? `${expandedNoControls.length} of ${expanders.length} expander(s) without a resolvable aria-controls: ${expandedNoControls.map((n) => n.className || n.id || n.tagName).slice(0, 5).join(', ')}`
+        : `${expanders.length} expander(s), every one naming its panel`);
 
     // The focus ring, on every reachable control in the HUD. This walks focus,
     // so it restores two things or it corrupts everything after it: the element
