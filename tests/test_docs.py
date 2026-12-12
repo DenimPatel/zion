@@ -1834,5 +1834,141 @@ class RepoPresentationTests(unittest.TestCase):
         )
 
 
+class StaleClaimTests(unittest.TestCase):
+    """Four self-descriptive README claims, held to the tree (#48, IMP-102).
+
+    Each was wrong against code a reader can check: the cache digest looked
+    commit-keyed but is a hash of the absolute path (``zion.py:40-47``), so
+    two clones at different paths get different cache directories; "Six
+    self-test checks" listed eight names, every one a real ``check()`` in
+    ``runSelfTest`` (``viewer/js/main.js:8302`` spells
+    ``panels-sized-by-layout`` with the plural, as the README now does);
+    "nothing else in the address bar is interpreted" hid ``?hold=``, read
+    at the end of ``runSelfTest`` (``viewer/js/main.js:8628``) for the
+    interior/hall/tour/district/hover/walk screenshot states; and the key
+    table omitted footer keys (``R``, standalone ``K``, ``Esc``,
+    ``Shift``/``Alt`` -- ``cameras.js:107-109``) while giving ``E`` two
+    rows for what ``viewer/index.html:264`` renders once ("up, or enter").
+
+    Expectations are derived from the tree -- ``cache_dir_for`` itself, the
+    ``check()``/``hold`` reads in ``main.js``, the footer ``<kbd>`` block --
+    and every region is found by heading, never by line number, so the pins
+    survive the doc edits they exist to force.  The ``main.js`` line cited
+    in the README row is documentation, not an assertion: lines drift, the
+    table region does not.
+    """
+
+    WORD_NUMBERS = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+        "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    }
+
+    def _main_js(self):
+        with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_cache_digest_is_the_hash_of_the_absolute_path(self):
+        """Path-keyed, undisclosed before: the digest names where, not what."""
+        import hashlib
+
+        import zion
+
+        norm = re.sub(r"\s+", " ", _section("README.md", "## Quickstart"))
+        for token in ("absolute path", "two clones", "different cache directories", "cache_dir_for"):
+            with self.subTest(claim=token):
+                self.assertIn(token, norm, "the cache paragraph never says %r" % token)
+        one = zion.cache_dir_for("/clone-one/zion-repo")
+        two = zion.cache_dir_for("/clone-two/zion-repo")
+        self.assertNotEqual(
+            one, two, "two paths share one cache directory, so the README could not claim they differ"
+        )
+        digest = hashlib.sha256(
+            os.path.abspath("/clone-one/zion-repo").encode("utf-8")
+        ).hexdigest()[:10]
+        self.assertTrue(one.endswith("-" + digest), "cache_dir_for no longer hashes the absolute path: %s" % one)
+        self.assertTrue(
+            os.path.basename(one).startswith("zion-repo-"),
+            "the slug is no longer the directory's base name: %s" % one,
+        )
+
+    def test_the_self_test_count_word_matches_the_listed_checks(self):
+        """The count word, the backticked list and the tree must agree."""
+        text = _read("README.md")
+        match = re.search(r"\b([A-Z][a-z]+) self-test checks hold", text)
+        self.assertIsNotNone(match, "README no longer states how many self-test checks hold the a11y claims down")
+        stated = self.WORD_NUMBERS.get(match.group(1).lower())
+        self.assertIsNotNone(stated, "%r is not a count word this test can check" % match.group(1))
+        listed = []
+        for line in text[match.end():].split("\n")[1:]:
+            if not line.strip():
+                break
+            listed += re.findall(r"`([^`\n]+)`", line)
+        self.assertTrue(listed, "the self-test sentence lists no check names for the count word to match")
+        self.assertEqual(
+            stated, len(listed),
+            "README says %s (%d) but lists %d checks: %s" % (match.group(1), stated, len(listed), ", ".join(listed)),
+        )
+        main = self._main_js()
+        for name in listed:
+            with self.subTest(check=name):
+                self.assertTrue(
+                    "check('%s'" % name in main or 'check("%s"' % name in main,
+                    "README lists %r, which is not a check() name in runSelfTest" % name,
+                )
+
+    def test_hold_is_a_row_in_the_url_parameter_table(self):
+        """``?hold=`` lives in the table region, with its code values."""
+        section = _section("README.md", "## URL parameters")
+        self.assertIn("| Parameter |", section, "the URL section lost its parameter table")
+        rows = [line for line in section.split("\n") if line.startswith("|") and "?hold=" in line]
+        self.assertTrue(rows, "the URL-parameter table has no ?hold= row, so a live parameter reads as inert")
+        row = rows[0]
+        self.assertIn("main.js", row, "the ?hold= row does not cite where the viewer reads it: %s" % row)
+        values = set(re.findall(r"hold === '([^']+)'", self._main_js()))
+        self.assertTrue(values, "main.js reads no hold state this test can check")
+        for value in sorted(values):
+            with self.subTest(hold=value):
+                self.assertIn(
+                    "`%s`" % value, row,
+                    "the ?hold= row omits %r, which runSelfTest still handles" % value,
+                )
+        norm = re.sub(r"\s+", " ", section)
+        self.assertNotRegex(
+            norm,
+            r"main\.js`;\s*nothing else in the address bar is interpreted",
+            "the URL section still claims absolutely that nothing else is interpreted -- ?hold= is",
+        )
+
+    def test_key_table_matches_the_footer_keys(self):
+        """First-column set equality with the rendered <kbd> set; E once."""
+        block = re.search(r'<div class="keys">(.*?)</div>', _read(os.path.join("viewer", "index.html")), re.S)
+        self.assertIsNotNone(block, "viewer/index.html lost its .keys footer block")
+        rendered = set(re.findall(r"<kbd>([^<]+)</kbd>", block.group(1)))
+        self.assertGreater(len(rendered), 10, "the footer renders %d keys; the block moved or emptied" % len(rendered))
+        documented = set()
+        e_rows = 0
+        in_table = False
+        for line in _section("README.md", "## Using the city").split("\n"):
+            if line.startswith("| Input"):
+                in_table = True
+                continue
+            if in_table and not line.startswith("|"):
+                break
+            if not in_table or "Input" in line or "---" in line:
+                continue
+            tokens = set(re.findall(r"`([^`\n]+)`", line.split("|")[1]))
+            documented |= tokens
+            if "E" in tokens:
+                e_rows += 1
+        self.assertTrue(documented, "the key table names no keys for the footer set to match")
+        self.assertEqual(
+            documented, rendered,
+            "key table and footer disagree: missing from README %s, on no footer key %s"
+            % (", ".join(sorted(rendered - documented)) or "none",
+               ", ".join(sorted(documented - rendered)) or "none"),
+        )
+        self.assertEqual(e_rows, 1, "`E` has %d rows in the key table; index.html renders it once" % e_rows)
+
+
 if __name__ == "__main__":
     unittest.main()

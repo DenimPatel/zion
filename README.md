@@ -26,8 +26,11 @@ city, serves it and opens a browser at it.** That is step 2. Step 1 is how you
 find out whether the tool works at all, and it writes nothing.
 
 **Where a city is written.** `build` takes `-o DIR`, and with no `-o` it writes to a
-per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`) rather than
-`./out`, and the printed line says so. `serve` uses the same place, so a plain `build` is now
+per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`, computed by
+`cache_dir_for` in `zion.py`) rather than `./out`, and the printed line says so. The `<sha10>` is a
+hash of the absolute path, not of any commit — `sha256` of the repository's absolute path, first ten
+hex digits — so two clones at different paths get different cache directories, and the same clone
+moved to a new path starts again in a new one. `serve` uses the same place, so a plain `build` is now
 immediately servable and a `build` never drops files into the working directory you happened to
 be standing in. Pass `-o ../out`, or any other path, for a location of your own — but keep `-o`
 *outside* the repository you are analyzing, because a city written inside it becomes part of that
@@ -740,14 +743,18 @@ that one is the repository root in each case.
 | Input | Effect |
 |---|---|
 | `W` `A` `S` `D` | move (fly, or walk on foot) |
-| `Q` / `E` | fly down / up |
+| `Q` | fly down |
+| `Shift` / `Alt` | fly faster / slower |
 | mouse | look (click once to capture the pointer; `Esc` releases) |
 | `V` | toggle fly ⇄ walk |
 | `O` | orbit: circle the city (or whatever you clicked) |
 | `P` | plan view: straight down, north up, a long lens; drag or `W` `A` `S` `D` pans, wheel or `Q` `E` zooms, `R` frames the whole city |
 | `M` | fold / unfold the minimap |
+| `R` | re-frame the whole city (the plan, or the orbit) |
 | `Ctrl` `K` or `/` | go to any file or folder by a fuzzy name |
-| `E` | enter the building you are facing, or City Hall when you are standing at it |
+| `E` | up (fly), or enter the building you are facing, or City Hall when you are standing at it |
+| `K` | pause the tour |
+| `Esc` | release the mouse, or close the top layer |
 | `U` | unlock an encrypted city |
 | `[` `]` | change floor while inside a building |
 | `T` | guided tour: one continuous route, holding at each district with a caption |
@@ -1206,8 +1213,8 @@ the viewer and the ground the analyzer kept clear cannot drift apart.
 
 ## URL parameters
 
-Everything below is read once at load in `viewer/js/main.js`; nothing else in
-the address bar is interpreted, so an unknown parameter is inert rather than an
+Everything below is read once at load in `viewer/js/main.js`; apart from the `?hold=` row below,
+nothing else in the address bar is interpreted, so an unknown parameter is inert rather than an
 error. The reader's own state — camera, filter, lens, selection and History date
 — travels in the **fragment**, not the query, and round-trips through *Copy view
 link*.
@@ -1221,6 +1228,7 @@ link*.
 | `?capture=1` | `preserveDrawingBuffer: true`, so `tests/capture.py` and any other CDP screenshot can read the canvas back |
 | `?rawkey=<base64url>` | install an already-derived AES key and skip PBKDF2. **Developer and CI only**: it is how the headless self-test exercises the whole decryption chain, because a 310,000-iteration PBKDF2 promise never settles under Chrome's virtual clock. Derive the value with `analyzer.crypto.derive_key` and the manifest's salt. Putting a real key in a URL puts it in shell history and in the browser's history |
 | `?pass=<passphrase>` | unlock with a passphrase. This one is legitimate to use by hand on a locked city, and the user-facing flow is the `U` key, which derives the key in the browser |
+| `?hold=<state>` | leave the viewer in a named state for a screenshot: `interior`, `hall`, `tour`, `district`, `hover` or `walk` (`viewer/js/main.js:8628`, at the end of `runSelfTest`) |
 
 ---
 
@@ -1277,7 +1285,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **742 tests across 25 modules** as of this revision, all green.
+The suite is **746 tests across 25 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1574,7 +1582,7 @@ panel and the title bar used to overlap outright there, and a status line ran of
 the right edge. The stylesheet now carries two media queries, the breakpoint and
 `prefers-reduced-motion`; it used to carry only the second.
 
-Six self-test checks hold this down rather than trusting it:
+Eight self-test checks hold this down rather than trusting it:
 `scene-has-accessible-name`, `scene-description-resolves`,
 `every-control-has-an-accessible-name`, `focus-rings-visible`,
 `live-regions-wired`, `hud-has-a-responsive-breakpoint`,
@@ -1630,7 +1638,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   742 stdlib tests + committed fixture repositories
+tests/                   746 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results
