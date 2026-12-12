@@ -2089,5 +2089,75 @@ class AgentsPointerTests(unittest.TestCase):
         )
 
 
+class MediaScreenshotTests(unittest.TestCase):
+    """The lightweight docs screenshot and the untouched heroes (#149).
+
+    ``docs/media/`` holds the one current-UI screenshot a reader can load
+    quickly (at most 300 KB, every file in it), and the README must show it.
+    The hero pair at the repository root is owner-owned (checklist #10):
+    this landed adding files beside it, never replacing it, so the pair is
+    held byte-identical to the base it landed on. The diff half skips --
+    by name, never silently -- where the checkout has no usable git
+    history for that base (a shallow CI checkout cannot diff against a
+    commit it does not have, and a diff against nothing proves nothing);
+    the size gate runs unconditionally everywhere.
+    """
+
+    # The base the hero pair is held to. Bump only when the owner's
+    # checklist (#10) decides the heroes' fate.
+    HERO_BASE = "82a9bd2"
+    MAX_BYTES = 307200  # 300 KB
+
+    def _media_files(self):
+        media = os.path.join(ROOT, "docs", "media")
+        if not os.path.isdir(media):
+            return []
+        return sorted(
+            os.path.relpath(os.path.join(media, name), ROOT)
+            for name in os.listdir(media)
+            if os.path.isfile(os.path.join(media, name))
+        )
+
+    def test_every_media_file_is_a_lightweight_screenshot_the_readme_shows(self):
+        files = self._media_files()
+        self.assertTrue(files, "docs/media/ holds no screenshot -- #149 added none")
+        readme = _read("README.md")
+        for rel in files:
+            with self.subTest(file=rel):
+                size = os.path.getsize(os.path.join(ROOT, rel))
+                self.assertLessEqual(
+                    size, self.MAX_BYTES,
+                    "%s is %d bytes; the ceiling is %d (300 KB)" % (rel, size, self.MAX_BYTES),
+                )
+                self.assertIn(
+                    os.path.basename(rel), readme,
+                    "README.md never references %s" % rel,
+                )
+
+    def test_the_hero_pair_is_byte_identical_to_the_base(self):
+        import subprocess
+
+        def git(*argv):
+            return subprocess.run(["git", *argv], cwd=ROOT, capture_output=True, timeout=60)
+
+        probe = git("rev-parse", "--is-inside-work-tree")
+        if probe.returncode != 0 or probe.stdout.strip() != b"true":
+            self.skipTest("not a git work tree -- the hero byte-identity gate has no base to diff against")
+        base = git("cat-file", "-e", self.HERO_BASE + "^{commit}")
+        if base.returncode != 0:
+            self.skipTest(
+                "%s is not in this checkout's history (shallow?) -- hero diff unavailable" % self.HERO_BASE
+            )
+        diff = git("diff", self.HERO_BASE, "--", "sample-zion.gif", "sample-zion.png")
+        self.assertEqual(
+            diff.returncode, 0,
+            "git diff against %s failed: %s" % (self.HERO_BASE, diff.stderr.decode("utf-8", "replace")),
+        )
+        self.assertEqual(
+            diff.stdout, b"",
+            "the hero pair changed against %s -- owner checklist #10 owns that decision" % self.HERO_BASE,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
