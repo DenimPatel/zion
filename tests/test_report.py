@@ -46,6 +46,7 @@ shards, and `test_docs.py` already imports `test_emit` the same way.
 
 from __future__ import annotations
 
+import os
 import unittest
 
 from analyzer import grades, history, report
@@ -160,3 +161,190 @@ class GateVocabularyTests(unittest.TestCase):
         self.assertEqual(set(test_grades.RESERVED), set(RESERVED_WEIGHTS),
                          f"test_grades.RESERVED={sorted(test_grades.RESERVED)} "
                          f"!= RESERVED_WEIGHTS={sorted(RESERVED_WEIGHTS)}")
+
+
+# ---------------------------------------------------------------------------
+# Direct pins for `fix_vocabulary` and `over_budget` (#139)
+# ---------------------------------------------------------------------------
+#
+# `fix_vocabulary` derives the report's published fix-commit vocabulary from
+# `gitmeta.FIX_RE` itself; the hand list below is the pattern expanded by
+# reading the regex, not by running the function:
+#
+#   ^(?:fix|hotfix|bugfix)(?:\([^)]*\))?!?:      -> fix, hotfix, bugfix
+#   \b(?:fix(?:e[sd])?|fixing|bug|bugs|hotfix|bugfix|regression|
+#        revert(?:s|ed)?|patch(?:e[sd])?|crash(?:es)?)\b
+#        -> fix, fixes, fixed, fixing, bug, bugs, hotfix, bugfix,
+#           regression, revert, reverts, reverted, patch, patches,
+#           patched, crash, crashes
+#   \b(?:close[sd]?|resolve[sd]?)\s+#\d+         -> forms (need the issue no.)
+#
+# Union of the two word branches, in pattern order, first occurrence wins
+# (hotfix/bugfix repeat and are de-duplicated): 17 words.  The expected list
+# is asserted exactly, in order, below.
+EXPECTED_FIX_WORDS = [
+    "fix", "hotfix", "bugfix",
+    "fixes", "fixed", "fixing", "bug", "bugs",
+    "regression", "revert", "reverts", "reverted",
+    "patch", "patches", "patched", "crash", "crashes",
+]
+EXPECTED_FIX_FORMS = ["close #12", "resolve #12"]
+
+
+class FixVocabularyTests(unittest.TestCase):
+    """`report.fix_vocabulary` expands FIX_RE deterministically (#139)."""
+
+    def test_default_expansion_matches_the_hand_list(self):
+        words, forms = report.fix_vocabulary()
+        self.assertEqual(words, EXPECTED_FIX_WORDS)
+        self.assertEqual(forms, EXPECTED_FIX_FORMS)
+
+    def test_every_published_word_is_one_the_matcher_counts(self):
+        # The contract in the docstring (report.py:292-297): anything the
+        # expander produces that `is_fix` disagrees with is dropped, so the
+        # published vocabulary can only under-claim.  Re-check independently
+        # here against `gitmeta.is_fix`, not only against the hand list.
+        from analyzer.gitmeta import is_fix
+
+        words, forms = report.fix_vocabulary()
+        for word in words:
+            self.assertTrue(is_fix(word), word)
+        for form in forms:
+            self.assertTrue(is_fix(form), form)
+
+    def test_unknown_words_are_not_in_the_vocabulary(self):
+        # Hand negatives from the pattern's own boundary rule (gitmeta.py):
+        # "prefix" and "debug" merely contain fix/bug and are not fixes.
+        from analyzer.gitmeta import is_fix
+
+        words, _forms = report.fix_vocabulary()
+        for word in ("prefix", "debug", "feature", "refactor"):
+            self.assertNotIn(word, words)
+            self.assertFalse(is_fix(word), word)
+
+
+class _BudgetFile:
+    """The smallest record `report.over_budget` measures.
+
+    `over_budget` reads `rel`, `is_binary`, `rows`, `logical_loc`,
+    `max_complexity`, `brace_complexity`, `imports_resolved` and
+    `import_depth` -- the four BUDGETS measures (report.py:97-102) plus the
+    three exclusions (report.py:169).
+    """
+
+    def __init__(self, rel, **over):
+        self.rel = rel
+        self.is_binary = False
+        self.rows = None
+        self.logical_loc = 0
+        self.max_complexity = 0
+        self.brace_complexity = 0
+        self.imports_resolved = []
+        self.import_depth = 0
+        for name, value in over.items():
+            setattr(self, name, value)
+
+
+class _BudgetAnalysis:
+    def __init__(self, root, files):
+        self.root = root
+        self.files = files
+
+
+class OverBudgetTests(unittest.TestCase):
+    """`report.over_budget` verdicts under, at, and over each limit (#139).
+
+    A budget fires only when `value > limit` (report.py:174) -- equality is
+    compliance, so the boundary case is pinned alongside both sides.
+    """
+
+    def _analysis(self, tmp, rules, files):
+        import json as _json
+        import os as _os
+
+        with open(_os.path.join(tmp, ".zion", "rules.json"), "w",
+                  encoding="utf-8") as fh:
+            _json.dump(rules, fh)
+        return _BudgetAnalysis(tmp, files)
+
+    def _tmp(self):
+        import os
+        import shutil
+        import tempfile
+
+        tmp = tempfile.mkdtemp(prefix="zion-budget-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        os.makedirs(os.path.join(tmp, ".zion"), exist_ok=True)
+        return tmp
+
+    def test_at_the_limit_is_not_over_and_over_is(self):
+        # Hand: budget max_file_loc = 100. A file at exactly 100 lines is
+        # compliant (`100 > 100` is false); 101 lines is over, once.
+        tmp = self._tmp()
+        analysis = self._analysis(
+            tmp, {"budgets": {"max_file_loc": 100}},
+            [_BudgetFile("at.py", logical_loc=100),
+             _BudgetFile("over.py", logical_loc=101)])
+        budgets, over, error = report.over_budget(analysis)
+        self.assertEqual(budgets, {"max_file_loc": 100})
+        self.assertEqual(error, "")
+        self.assertEqual(len(over), 1)
+        self.assertEqual(over[0]["path"], "over.py")
+        self.assertEqual(over[0]["value"], 101)
+        self.assertEqual(over[0]["limit"], 100)
+
+    def test_under_every_budget_is_clean(self):
+        tmp = self._tmp()
+        analysis = self._analysis(
+            tmp, {"budgets": {"max_file_loc": 100, "max_fanout": 3}},
+            [_BudgetFile("ok.py", logical_loc=50, imports_resolved=["a", "b"])])
+        _budgets, over, error = report.over_budget(analysis)
+        self.assertEqual(over, [])
+        self.assertEqual(error, "")
+
+    def test_each_budget_measure_reads_its_own_field(self):
+        # BUDGETS (report.py:97-102), hand-read:
+        # - max_function_cx: max(max_complexity, brace_complexity) -> brace 21
+        #   beats py 5, limit 20 -> over by brace.
+        # - max_fanout: len(imports_resolved) 4 > 3 -> over.
+        # - max_import_depth: import_depth 9 > 8 -> over.
+        tmp = self._tmp()
+        analysis = self._analysis(
+            tmp,
+            {"budgets": {"max_function_cx": 20, "max_fanout": 3,
+                         "max_import_depth": 8}},
+            [_BudgetFile("deep.py", import_depth=9),
+             _BudgetFile("wide.py", imports_resolved=["a", "b", "c", "d"]),
+             _BudgetFile("hot.py", max_complexity=5, brace_complexity=21)])
+        _budgets, over, error = report.over_budget(analysis)
+        self.assertEqual(error, "")
+        by_path = {row["path"]: row for row in over}
+        self.assertIn("deep.py", by_path)
+        self.assertIn("wide.py", by_path)
+        self.assertIn("hot.py", by_path)
+        self.assertEqual(by_path["hot.py"]["value"], 21)
+
+    def test_binary_rows_and_vendored_files_are_never_over(self):
+        # report.py:169 excludes all three populations before any measure:
+        # a huge binary, a huge data file, and vendored code all pass a
+        # limit they would otherwise break.
+        tmp = self._tmp()
+        analysis = self._analysis(
+            tmp, {"budgets": {"max_file_loc": 10}},
+            [_BudgetFile("blob.png", is_binary=True, logical_loc=10 ** 6),
+             _BudgetFile("data.csv", rows=10 ** 6, logical_loc=10 ** 6),
+             _BudgetFile("vendor/lib.py", logical_loc=10 ** 6)])
+        _budgets, over, _error = report.over_budget(analysis)
+        self.assertEqual(over, [])
+
+    def test_unknown_budget_names_the_error_and_is_not_measured(self):
+        # report.py:164-166: an unrecognised budget key is reported by name
+        # and dropped from the budgets dict; the known ones still measure.
+        tmp = self._tmp()
+        analysis = self._analysis(
+            tmp, {"budgets": {"max_file_loc": 100, "nonsense_budget": 5}},
+            [_BudgetFile("big.py", logical_loc=200)])
+        budgets, over, error = report.over_budget(analysis)
+        self.assertEqual(budgets, {"max_file_loc": 100})
+        self.assertIn("nonsense_budget", error)
+        self.assertEqual([row["path"] for row in over], ["big.py"])
