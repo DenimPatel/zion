@@ -1309,6 +1309,187 @@ class StructuralFiguresTests(unittest.TestCase):
             )
 
 
+class LegendTableMatchesSpec(unittest.TestCase):
+    """The README legend table against ``analyzer.emit.LEGEND_SPEC`` (#51).
+
+    The ``## The legend`` table is not a 1:1 copy of the spec and never was:
+    at HEAD (86e2c62) it carried 50 data rows against 53 spec rows because
+    it lacked ten spec signals entirely (``instability``, ``experts``,
+    ``defects``, ``hubs``, ``import_depth``, ``trend``, ``hidden_coupling``,
+    ``clones``, ``teams``, ``plan_flows`` -- each named in README prose
+    elsewhere but absent from the table) and carried seven rows with no
+    spec id of their own.  Forcing the bare count to ``len(LEGEND_SPEC)``
+    would have meant deleting documented viewer furniture (the census
+    colonnade, the street-name plates) or merging rows the spec itself
+    states in two halves, so the gate below pins the real contract instead
+    of the issue's arithmetic: every spec id is named by exactly one table
+    row, the seven non-spec rows are named below, and the row count is
+    ``len(LEGEND_SPEC) + len(EXTRA_TOKENS)`` -- derived, never hardcoded.
+    Per-id presence (not a bare count) is what catches a row swapped for
+    another at constant count, the weakness flagged for the ``is:`` gate.
+
+    Each spec id is matched by one distinctive substring -- ``SPEC_TOKENS``
+    -- found in exactly one data row: the signal wording where the signal
+    is unique, the city form where the wording is shared with a neighbour
+    (``churn`` is keyed by its row's ``recent activity (heat), top decile``
+    because the spec's own ``heat`` row carries the churn wording too).
+    The dict's keys are asserted against the spec's ids, so a spec row
+    added without a token fails here rather than passing unrepresented.
+    """
+
+    SPEC_TOKENS = {
+        "height": "logical source lines",
+        "footprint": "logical lines per floor",
+        "floors": "notebook cells",
+        "lit_windows": "lit windows",
+        "district_area": "district area (treemap)",
+        "roads": "road class: highway",
+        "regions": "raised plinths, one step per level",
+        "new_construction": "newest activity window",
+        "churn": "recent activity (heat), top decile",
+        "heat": "graded rooftop beacon",
+        "weathering": "grimy",
+        "author_tint": "district mayor",
+        "sole_tenant": "bus factor 1",
+        "town_hall": "town hall landmark",
+        "parks": "test files",
+        "silos": "silos (height = row count)",
+        "monuments": "binary artefacts",
+        "downtown": "downtown towers",
+        "skybridges": "co-change partners",
+        "hotspots": "striped hazard barriers",
+        "oversized": "raking shores",
+        "orphans": "boarded up: dark windows",
+        "zombie": "dead weight",
+        "cycles": "rooftop pennant, one colour per cycle",
+        "knowledge": "corner flag turns red",
+        "untested": "traffic cones at the kerb",
+        "complexity": "branch-heavy",
+        "imports": "utility lines: blue out",
+        "instability": "share of imports that point outward",
+        "cohesion": "dashes break up",
+        "violations": "red no-entry sign at the plot corner",
+        "district_coupling": "arcs between districts, as thick as the relationship",
+        "codeowners": "purple notice board",
+        "experts": "recency-weighted authorship",
+        "delta": "survey stake: green added",
+        "impact": "flood map on the ground: deepest violet",
+        "main_sequence": "folder inspector, an a/i plot",
+        "externals": "crate per package on the quay",
+        "bugprone": "smoke rising off the roof",
+        "debt": "potholes ringed in hazard yellow",
+        "codes": "orange code notice at the back corner",
+        "defects": "red warning lamp",
+        "reverts": "hook block and counterweight",
+        "hubs": "steel collar",
+        "import_depth": "longest chain of resolved imports",
+        "trend": "last quarter's commits against the quarter before",
+        "hidden_coupling": "dashed violet arcs",
+        "clones": "cyan twin links",
+        "abstractness": "main sequence as ground beside city hall",
+        "teams": "many cooks",
+        "grades": "survey mast at the district plate",
+        "plan_flows": "arrows in the plan view",
+        "timeline": "history slider rebuilds the city",
+    }
+
+    # Rows the table carries that no LEGEND_SPEC id owns, named so the row
+    # count above has a stated population: two are the second half of a
+    # spec row stated in two clauses (footprint's shape, skybridges'
+    # report listing) or a second mention of complexity, and four document
+    # encodings or furniture the spec has no id for (the entry-point star,
+    # the census colonnade, the street-name plates, risky floors).
+    EXTRA_TOKENS = {
+        "footprint shape": "how evenly the file divides into floors",
+        "skybridges report listing": "files changed together in one commit",
+        "complexity in the detail report": "decision points per function/class",
+        "entry-point star": "__main__",
+        "census colonnade": "**census**",
+        "street-name plates": "name plate standing on the road",
+        "risky floors": "which floors of a file are risky",
+    }
+
+    def _legend_rows(self):
+        """Data rows of the ``## The legend`` table: header and separator
+        skipped, the first non-table line ends the table (the section's
+        later tables are a different table and not this one's rows)."""
+        rows = []
+        in_table = False
+        for raw in _section("README.md", "## The legend").split("\n"):
+            if raw.startswith("| Repo signal"):
+                in_table = True
+                continue
+            if not in_table:
+                continue
+            if not raw.startswith("|"):
+                break
+            if set(raw) <= set("|- "):
+                continue
+            rows.append(raw)
+        return rows
+
+    def test_every_legend_spec_row_is_in_the_readme_table(self):
+        from analyzer import emit
+
+        self.assertEqual(
+            set(self.SPEC_TOKENS),
+            {entry[0] for entry in emit.LEGEND_SPEC},
+            "SPEC_TOKENS no longer names every LEGEND_SPEC id -- a spec row "
+            "was added or renamed without a table token",
+        )
+        rows = self._legend_rows()
+        self.assertTrue(rows, "no legend table rows parsed from README.md -- the slicing changed")
+        text = "\n".join(rows).lower()
+        problems = [
+            "%s (%r found %d times)" % (entry_id, token, text.count(token.lower()))
+            for entry_id, token in sorted(self.SPEC_TOKENS.items())
+            if text.count(token.lower()) != 1
+        ]
+        self.assertEqual(
+            problems, [],
+            "README.md's legend table does not name these LEGEND_SPEC signals exactly once:\n"
+            + "\n".join(problems),
+        )
+
+    def test_the_readme_table_rows_are_the_spec_plus_the_named_extras(self):
+        from analyzer import emit
+
+        rows = self._legend_rows()
+        self.assertEqual(
+            len(rows),
+            len(emit.LEGEND_SPEC) + len(self.EXTRA_TOKENS),
+            "README.md's legend table has %d data rows where LEGEND_SPEC (%d) plus "
+            "the named non-spec rows (%d : %s) make %d"
+            % (
+                len(rows),
+                len(emit.LEGEND_SPEC),
+                len(self.EXTRA_TOKENS),
+                ", ".join(sorted(self.EXTRA_TOKENS)),
+                len(emit.LEGEND_SPEC) + len(self.EXTRA_TOKENS),
+            ),
+        )
+        text = "\n".join(rows).lower()
+        for label, token in sorted(self.EXTRA_TOKENS.items()):
+            self.assertEqual(
+                text.count(token.lower()),
+                1,
+                "the legend table's %s row (%r) is not present exactly once" % (label, token),
+            )
+        # Every row is accounted for: exactly one spec token or one extra
+        # token, so a duplicated row replacing another cannot hide behind
+        # the count or the presence check above.
+        tokens = [token.lower() for token in self.SPEC_TOKENS.values()]
+        tokens += [token.lower() for token in self.EXTRA_TOKENS.values()]
+        for raw in rows:
+            lowered = raw.lower()
+            hits = [token for token in tokens if token in lowered]
+            self.assertEqual(
+                len(hits), 1,
+                "legend row %r matches %d named tokens (%s), expected exactly one"
+                % (raw[:80], len(hits), ", ".join(hits)),
+            )
+
+
 # ---------------------------------------------------------------------------
 # Owner-roadmap figures (#145): every current-tense count in docs/* beside a
 # named surface is asserted against the tree's derivation.  Ownership (no

@@ -162,9 +162,12 @@ Everything in the city is one of these, and nothing is decoration.
 | **layering violation**: an import against `.zion/rules.json`, or against the majority direction between two folders | a red no-entry sign at the plot corner |
 | **untested risk**: a hotspot, oversized or downtown file no test is linked to | traffic cones at the kerb |
 | **branch-heavy**: one function with 15+ decision points | steel cross-bracing up the facade |
+| **defect-prone**: an unusually large share of a file's commits read as fixes (`fix`, `bug`, `hotfix`, `revert`, "closes #12"), top decile with at least five commits and two fixes | a **red warning lamp** on the roof |
 | **CODEOWNERS drift**: the declared owners commit, but not to this file | a purple notice board |
+| recency-weighted authorship by lines added, halved for every six months since an author last touched the file | **who to ask**: the file's and folder's experts listed in the inspector, not drawn — a maintainer here today outranks a founder who left |
 | **changed since the baseline** (last build, or `--compare REV`) | a survey stake: green added, blue grown, grey shrunk |
 | the selected building's imports and importers | utility lines: blue out, amber in, red against the layering |
+| share of imports that point outward: instability = fan-out / (fan-in + fan-out), 0 a foundation many files lean on, 1 a leaf nothing depends on | the **instability lens** in the Filter tab paints it per file; each folder's own value is in its inspector |
 | the selected building's co-change partners | teal rings on the ground |
 | the selected folder's imports and co-change with other folders | arcs between districts, as thick as the relationship |
 | first commit dates | the History slider rebuilds the city as it stood on any day |
@@ -173,12 +176,19 @@ Everything in the city is one of these, and nothing is decoration.
 | **debt markers**: TODO / FIXME / HACK / XXX in comments | potholes ringed in hazard yellow behind the plot, one per few markers — the canonical form; a yellow tag on the facade per marker (up to five) is the secondary, countable one; a low haze over the whole plot, its spread and height growing with the count, is the form that reads from the air |
 | **building codes**: a limit declared under `codes` in `.zion/rules.json` is broken | an orange code notice at the back corner |
 | **revert-heavy**: a quarter or more of a file's commits took the change back, over at least three of them | a **hook block and counterweight** on the roof, cool iron at a couple of reverts and hot red at a quarter of them. The exact inverse of smoke: churn says a file changes, this says some of that changing was wrong |
+| **hub**: top tenth of the repository both for how many files import it and for how many it imports | a **steel collar** round the building — a change at a hub ripples up and down the import graph at once |
+| how deep a file's own import chain goes: the longest chain of resolved imports ending at it, 0 a foundation nothing imports, 5 a module five imports from a way in | the **depth lens** in the Filter tab paints it, its top band the hub collar; a repository that resolves no imports turns the lens off instead of calling every building deep |
+| last quarter's commits against the quarter before: rising, steady or cooling | the **trend lens** and `is:rising` / `is:cooling` in the Filter tab — a hotspot that is rising is the refactor that gets dearer every week |
+| two files in different folders that change in the same commits at least half the time although neither imports the other | **dashed violet arcs** from the selected building to its partners — the dependency is real (a format, a protocol, a copy) but the code does not say so |
+| two files that share a long run of near-identical code, fingerprinted over the normalised source so renames and reformatting still match | **cyan twin links** from the selected building — a fix made in one twin is easily missed in the other |
 | folder abstractness vs instability (Martin's main sequence) | *zone of pain* / *zone of uselessness* in the folder inspector, an A/I plot in the Health tab, and — on the ground — a **hatched kerb ring round the district plate** of a folder in the zone of pain |
 | **cohesion**: the share of a folder's whole import traffic — arriving, leaving, and passing between its own files — that never crosses the district boundary | a **kerb round the district plate whose dashes break up** as that share falls: green and almost continuous for a folder wired to itself, orange and broken for a district of strangers. `-1` (the folder imports nothing at all, so there is no traffic to be a share of) draws no kerb rather than an invented number |
 | third-party packages imported, against `requirements*.txt`, `pyproject.toml`, `package.json` | the harbour: a **crate per package on the quay along the south edge of the plan**, height ∝ the number of files importing it, and a **gantry straddling every undeclared one**; plus the full list per file, per folder and in City Hall |
 | **grades**: weighted share of flagged code per folder, A–F | a **survey mast at the district plate's corner**, height ∝ the score against that district's own tallest building, cap plate coloured on the A–F ramp — beside the letter on the folder's name |
 | the **census**: totals of the last 30 builds, one per commit | a **colonnade on the City Hall plaza** — one column per signal per build, height ∝ that build's total, oldest row at the back and darkest, so the question "when did this get worse" is answered by walking down it |
 | per-folder abstractness A against instability I | the **main sequence as ground beside City Hall**: a raised plane with the two zones shaded, the `A + I = 1` diagonal drawn and **one dot per folder** at (I, A), sized by how many files it holds. A fixed landmark, not a per-file view — it draws no relationship |
+| how many people worked in a folder in the last three 30-day buckets, how much of its work also touched another folder in the same commit, and whether anyone leads it | **coordination cost** in the folder inspector, not drawn — more than five recent authors and nobody above 40% of the recency-weighted lines is **many cooks**: the folder has no owner in practice |
+| the fifteen heaviest folder-to-folder imports | **arrows in the plan view** over the map (and the minimap), thicker for more imports and red for any against the layering — folder level and capped, so it reads as the shape of the architecture |
 | a road the layout gave a class and a name | a **name plate standing on the road it names**, oriented along that road's own long axis and as wide as the carriageway it names — one instanced mesh for the whole network. The name is a string-table index, so a locked city leaves the roads unplated rather than inventing "Street 4" |
 | which floors of a file are risky | the interior's floor list carries, per floor, whether a test is linked to it and whether *that floor* is risky — so "this file is untested" can be answered with "and this definition is the one" |
 
@@ -1267,7 +1277,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **740 tests across 25 modules** as of this revision, all green.
+The suite is **742 tests across 25 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1620,7 +1630,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   740 stdlib tests + committed fixture repositories
+tests/                   742 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results
