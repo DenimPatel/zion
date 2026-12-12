@@ -22,7 +22,6 @@ physical line count rides the same pass as the row count.
 
 from __future__ import annotations
 
-import codecs
 import csv
 import io
 
@@ -91,16 +90,56 @@ def _count_jsonl(path: str, tally: _LineTally) -> int:
     return count
 
 
+_STRUCTURAL = (
+    (bytes([34]), 34), (bytes([123]), 123), (bytes([91]), 91),
+    (bytes([125]), 125), (bytes([93]), 93),
+)
+_WS_BYTES = b" \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f"
+
+
+def _segment_has_element(segment: bytes) -> bool:
+    """Whether an out-of-string segment marks its array as populated.
+
+    The old per-character scanner marked an element for every character that
+    was neither whitespace (``str.isspace``) nor one of the structural cases
+    it handled -- which is why a pure string array read as zero rows, and why
+    commas never mark.  This keeps that exact rule on raw bytes: commas are
+    deleted first, then the segment is whitespace-stripped; a non-ASCII tail
+    decodes (with ``errors="replace"``, like the old incremental decoder) so
+    Unicode spaces such as U+00A0 still do not mark, and a trailing split
+    multi-byte sequence reads as the replacement character it becomes.
+    """
+    seg = segment.replace(b",", b"").strip(_WS_BYTES)
+    if not seg:
+        return False
+    if seg.isascii():
+        return True
+    return bool(seg.decode("utf-8", "replace").strip())
+
+
 def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, int, int]:
     """Stream a JSON document and return (largest_top_level_array, keys, depth).
 
     ``largest_top_level_array`` is the row proxy; ``keys`` is the fallback for a
     document that is a plain object of scalars.  ``tally``, when given, collects
     the physical line count from the same pass.
+
+    The scan advances with ``bytes.find`` over the structural delimiters
+    (``"``, ``{``, ``[``, ``}``, ``]``) instead of iterating characters: the
+    bytes between delimiters are one segment, strings are skipped wholesale,
+    and the in-string / escape / depth state machine is unchanged -- including
+    its element-marking rule (scalar bytes mark, string bodies and commas do
+    not), which this module's golden cities and the #132 two-route parity pin
+    depend on.  All five delimiters are ASCII, and UTF-8 continuation bytes
+    are never ASCII, so they cannot be mistaken for one; a multi-byte
+    sequence split across a chunk edge is held back one chunk (``pending``)
+    rather than decoded, which is the bytes twin of the old incremental
+    decoder carrying its state.
     """
     depth = 0
     in_string = False
     escape = False
+    pending = b""
     root_is_object: bool | None = None
     keys = 0
     expecting_key = False
@@ -116,35 +155,95 @@ def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, in
     top_commas = 0
     top_has_element = False
 
-    # A multi-byte character split across two chunks decodes to a replacement
-    # character per chunk if each chunk is decoded on its own, so the decoder
-    # has to carry its state between chunks.
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(CHUNK)
-            text = decoder.decode(chunk, not chunk)
-            if tally is not None and chunk:
+            if not chunk:
+                break
+            if tally is not None:
                 tally.add_chunk(chunk)
-            for ch in text:
+            if pending:
+                chunk = pending + chunk
+                pending = b""
+            end = len(chunk)
+            # Hold back a trailing incomplete UTF-8 sequence (lead byte plus
+            # fewer continuations than it needs) so a character split across
+            # the chunk edge is judged whole, exactly as the old incremental
+            # decoder judged it.  Only out-of-string segments are decoded, so
+            # a string that runs to the edge needs no hold-back.  ``pending``
+            # is rescanned from the top next chunk; a hold-back that is still
+            # incomplete at EOF is flushed below, never re-held.
+            if not in_string and end:
+                j = end - 1
+                while j >= 0 and 0x80 <= chunk[j] <= 0xBF:
+                    j -= 1
+                if j >= 0 and chunk[j] >= 0xC0:
+                    lead = chunk[j]
+                    need = 1 if lead < 0xE0 else (2 if lead < 0xF0 else 3)
+                    if end - 1 - j < need:
+                        pending = chunk[j:]
+                        end = j
+            find = chunk.find
+            i = 0
+            if escape:
+                # The previous chunk ended on a backslash inside a string:
+                # its escaped character is this chunk's first byte.
+                i = 1
+                escape = False
+            while i < end:
                 if in_string:
-                    if escape:
-                        escape = False
-                    elif ch == "\\":
+                    quote = find(b'"', i, end)
+                    slash = find(b"\\", i, end)
+                    if slash != -1 and (quote == -1 or slash < quote):
+                        if slash + 1 < end:
+                            i = slash + 2
+                            continue
                         escape = True
-                    elif ch == '"':
-                        in_string = False
+                        i = end
+                        break
+                    if quote == -1:
+                        i = end
+                        break
+                    in_string = False
+                    i = quote + 1
                     continue
 
-                if ch == '"':
+                # Nearest structural delimiter at or after i (ASCII bytes;
+                # UTF-8 continuation bytes can never equal one).
+                best = -1
+                byte = -1
+                for needle, value in _STRUCTURAL:
+                    pos = find(needle, i, end)
+                    if pos != -1 and (best == -1 or pos < best):
+                        best = pos
+                        byte = value
+                        if pos == i:
+                            break
+                stop = best if best != -1 else end
+                if stop > i:
+                    segment = chunk[i:stop]
+                    if depth == 1 and root_is_object is False:
+                        top_commas += segment.count(b",")
+                        if not top_has_element and _segment_has_element(segment):
+                            top_has_element = True
+                    elif depth == 2 and tracking_array:
+                        arr_commas += segment.count(b",")
+                        if not arr_has_element and _segment_has_element(segment):
+                            arr_has_element = True
+                    elif depth == 1 and root_is_object:
+                        if b"," in segment:
+                            expecting_key = True
+                if best == -1:
+                    i = end
+                    break
+                i = best + 1
+
+                if byte == 34:  # "
                     in_string = True
                     if root_is_object and depth == 1 and expecting_key:
                         keys += 1
                         expecting_key = False
-                    continue
-
-                if ch == "{" or ch == "[":
+                elif byte == 123 or byte == 91:  # { or [
                     # A container that *opens* inside a tracked array is itself
                     # an element of that array, so an array of objects must
                     # count as non-empty.  (Counting only scalar characters got
@@ -157,42 +256,34 @@ def count_json_rows(path: str, tally: _LineTally | None = None) -> tuple[int, in
 
                     depth += 1
                     if depth == 1:
-                        root_is_object = ch == "{"
-                        expecting_key = ch == "{"
-                    elif depth == 2 and root_is_object and ch == "[":
+                        root_is_object = byte == 123
+                        expecting_key = byte == 123
+                    elif depth == 2 and root_is_object and byte == 91:
                         tracking_array = True
                         saw_table_array = True
                         arr_commas = 0
                         arr_has_element = False
-                    continue
-
-                if ch == "}" or ch == "]":
-                    if depth == 2 and tracking_array and ch == "]":
+                else:  # } or ]
+                    if depth == 2 and tracking_array and byte == 93:
                         length = arr_commas + 1 if arr_has_element else 0
                         largest = max(largest, length)
                         tracking_array = False
                     depth = max(0, depth - 1)
-                    continue
 
-                if depth == 1 and root_is_object is False:
-                    if ch == ",":
-                        top_commas += 1
-                    elif not ch.isspace():
-                        top_has_element = True
-                    continue
-
-                if depth == 2 and tracking_array:
-                    if ch == ",":
-                        arr_commas += 1
-                    elif not ch.isspace():
-                        arr_has_element = True
-                    continue
-
-                if depth == 1 and root_is_object and ch == ",":
-                    expecting_key = True
-
-            if not chunk:
-                break
+        if pending and not in_string:
+            # EOF on an incomplete sequence: the old decoder flushed one
+            # replacement character, which is not whitespace and marks.  An
+            # unterminated string never marks (its bytes were skipped), so a
+            # hold-back taken while ``in_string`` was still false -- a string
+            # opened inside the held tail cannot happen, delimiters are
+            # ASCII -- is judged here; one taken inside a string needs no
+            # hold-back at all and is simply dropped with the string.
+            if depth == 1 and root_is_object is False:
+                if _segment_has_element(pending):
+                    top_has_element = True
+            elif depth == 2 and tracking_array:
+                if _segment_has_element(pending):
+                    arr_has_element = True
 
     if root_is_object is False:
         length = top_commas + 1 if top_has_element else 0

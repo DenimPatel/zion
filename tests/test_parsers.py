@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import resource
 import sys
 import tempfile
 import time
@@ -1504,6 +1505,152 @@ class DataParserTests(unittest.TestCase):
         self.assertEqual(result.logical_loc, 0)
         self.assertEqual(result.physical_lines, 0)
         self.assertEqual(result.parse_error, "")
+
+
+class JsonRowCountParityTests(unittest.TestCase):
+    """#79: the ``bytes.find`` JSON scan must reproduce the per-character
+    scanner's ``(largest, keys, depth)`` triple, ``physical_lines`` and
+    ``confidence`` exactly -- a behaviour-preserving rewrite whose only
+    licence is speed.  Every expected triple below was recorded from the
+    per-character implementation at ``0c36b10`` (cross-checked against the
+    base scanner in a throwaway worktree) and hand-derived from the #132
+    cardinality rule where the two could be told apart; the pure-string
+    array cases pin the scanner's long-standing marking rule (a string body
+    never marks an element), so a future "fix" there is a new issue, not a
+    drive-by.
+    """
+
+    # (body, (largest, keys, depth), rows, physical_lines, confidence)
+    CASES = (
+        (b"{}", (0, 0, 0), 0, 1, "medium"),
+        (b'{"empty": []}', (0, -1, 0), 0, 1, "medium"),
+        (b'{"a": [[1, 2], [3]], "b": [{"x": 1}, {"x": 2}]}', (2, -1, 0), 2, 1, "high"),
+        (b'{"a": "he said \\"hi\\"", "b": [1, 2]}', (2, -1, 0), 2, 1, "high"),
+        (b'{"a": "C:\\\\path", "t": [1, 2, 3]}', (3, -1, 0), 3, 1, "high"),
+        (b'{"a": "trail\\\\", "t": [1]}', (1, -1, 0), 1, 1, "high"),
+        (b'{"t": [1, 2, 3', (0, -1, 2), 0, 1, "medium"),
+        (b'{"a": "unterminated', (0, 1, 1), 1, 1, "high"),
+        (b"[1, 2, [3, 4], {\"x\": 1}]", (4, -1, 0), 4, 1, "high"),
+        (b"42", (0, 0, 0), 0, 1, "medium"),
+        ('{"ключ": "значение €", "t": [1, 2]}'.encode("utf-8"), (2, -1, 0), 2, 1, "high"),
+        (b'{"a": [], "b": 1, "c": 2, "d": 3}', (0, -1, 0), 0, 1, "medium"),
+        (b'{\n  "t": [1,\n2,\n3]\n}\n', (3, -1, 0), 3, 5, "high"),
+        # The marking rule, pinned on purpose: string elements never marked
+        # the per-character scanner's arrays, so a pure string array is a
+        # zero-row table through the streamed route (``parse_data`` reads it
+        # as its length -- that divergence predates this rewrite and is not
+        # this test's to settle).
+        (b'["a", "b"]', (0, -1, 0), 0, 1, "medium"),
+        (b'["a"]', (0, -1, 0), 0, 1, "medium"),
+        (b'["a", 1]', (2, -1, 0), 2, 1, "high"),
+        (b'{ "t" : [ "a" , "b" ] }', (0, -1, 0), 0, 1, "medium"),
+        (b'[""]', (0, -1, 0), 0, 1, "medium"),
+    )
+
+    def _write(self, body: bytes) -> str:
+        fh = tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False)
+        try:
+            fh.write(body)
+        finally:
+            fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def test_pinned_triples_match_the_per_character_scanner(self):
+        for body, triple, rows, lines, confidence in self.CASES:
+            with self.subTest(body=body[:40]):
+                path = self._write(body)
+                self.assertEqual(count_json_rows(path), triple)
+                result = parse_file(path, "a.json", False)
+                self.assertEqual(result.rows, rows)
+                self.assertEqual(result.logical_loc, rows)
+                self.assertEqual(result.physical_lines, lines)
+                self.assertEqual(result.confidence, confidence)
+                self.assertEqual(result.physical_lines, count_physical_lines(path))
+
+    def test_chunk_edge_delimiters_and_escapes(self):
+        # 64 KiB is a chunk, not a character boundary: a quote, a backslash,
+        # or a multi-byte character landing on the edge must read exactly as
+        # it did per-character (hand-derived below, cross-checked at base).
+        head = b'{"t": [\n'
+        pad = b"x" * (65536 - len(head) - 1)
+        cases = (
+            # A string element straddling the edge: string bodies never mark,
+            # and the ``1`` after it does, so the table reads 2.
+            (head + pad + b'"abc", 1]}', (2, -1, 0), 2),
+            # An escaped quote at the edge stays inside the string, so the
+            # ``1`` after the real close is the only element.
+            (head + pad + b'"a\\"b", 1]}', (2, -1, 0), 2),
+            # A three-byte character (€) split across the edge inside a
+            # string: the string still closes cleanly and the row is 1.
+            (b'{"k": "' + b"y" * (65536 - 10) + "€".encode("utf-8") + b'", "t": [1]}',
+             (1, -1, 0), 1),
+        )
+        for body, triple, rows in cases:
+            with self.subTest(size=len(body)):
+                path = self._write(body)
+                self.assertEqual(count_json_rows(path), triple)
+                self.assertEqual(parse_file(path, "a.json", False).rows, rows)
+
+    def _write_numbers_array(self, target_bytes: int) -> tuple[str, int]:
+        """A single-line ``{"t":[12345,12345,...]}`` of ~``target_bytes``,
+        written by repeating one block so generation stays streaming too."""
+        path = self._write(b"")
+        block = b"12345," * 16384
+        with open(path, "wb") as fh:
+            fh.write(b'{"t":[')
+            written = 6
+            while written < target_bytes:
+                fh.write(block)
+                written += len(block)
+            fh.write(b"0]}")
+        # Elements: one per comma in the blocks, plus the trailing 0.
+        elements = (written - 6) // 6 + 1
+        return path, elements
+
+    def test_5mb_single_line_under_two_seconds(self):
+        # The acceptance's 5 MB bound: on the development host the
+        # per-character scanner already read this file in ~0.7 s
+        # (``numbers`` shape, its slowest), so the discriminating pin is the
+        # 50 MB case below; this one keeps the stated bound honest.
+        path, elements = self._write_numbers_array(5 * 1024 * 1024)
+        start = time.perf_counter()
+        largest, keys, _depth = count_json_rows(path)
+        elapsed = time.perf_counter() - start
+        self.assertEqual((largest, keys), (elements, -1))
+        self.assertLess(elapsed, 2.0)
+
+    def test_50mb_single_line_under_two_seconds(self):
+        # Scaled until the per-character scanner fails it: at 50 MB numbers
+        # read ~7.3 s per-character against ~0.06 s through ``bytes.find``
+        # (measured at base ``0c36b10``; see the issue report).  The bound is
+        # the acceptance's 2 s, kept at a size where it discriminates.
+        path, elements = self._write_numbers_array(50 * 1024 * 1024)
+        start = time.perf_counter()
+        largest, keys, _depth = count_json_rows(path)
+        elapsed = time.perf_counter() - start
+        self.assertEqual((largest, keys), (elements, -1))
+        self.assertLess(elapsed, 2.0)
+
+    def test_200mb_streams_with_flat_peak_rss(self):
+        # Peak RSS must not scale with file size: count a 200 MB document and
+        # assert the process peak grew by less than a chunk-sized allowance
+        # over the pre-count peak.  The file is generated by repeating one
+        # block, and removed with the test.
+        self.assertGreaterEqual(
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, 1,
+            "ru_maxrss unavailable on this platform",
+        )
+        path, elements = self._write_numbers_array(200 * 1024 * 1024)
+        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        largest, keys, _depth = count_json_rows(path)
+        after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        self.assertEqual((largest, keys), (elements, -1))
+        # ru_maxrss is KiB on Linux.  A scanner that loaded the file (or a
+        # decoded copy of it) would grow the peak by ~200 MB; streaming in
+        # 64 KiB chunks grows it by nothing measurable.  The 16 MiB allowance
+        # covers allocator noise, not a second copy of the input.
+        self.assertLess(after - before, 16 * 1024)
 
 
 class FilenameTests(unittest.TestCase):
