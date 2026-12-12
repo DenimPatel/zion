@@ -799,10 +799,22 @@ def build_parser() -> argparse.ArgumentParser:
                           help="compare against the repository at REV (tag, branch or commit)")
     p_report.add_argument("--baseline", default=None, metavar="FILE",
                           help="compare against a summary.json written by an earlier build")
+    # The condition list is derived from `accepted_conditions()` — the same set
+    # `cmd_report` refuses an unknown name against — never typed here: a second
+    # copy of the vocabulary is how `--help` came to name 13 conditions while
+    # the gate accepted far more. Imported here, like `cmd_report` imports it,
+    # so building the parser stays free of the report's import graph until the
+    # report subcommand is actually built.
+    from analyzer.report import accepted_conditions
+
+    conditions = ", ".join(sorted(accepted_conditions()))
     p_report.add_argument("--fail-on", default=None, metavar="LIST",
-                          help="exit 1 when any condition holds: cycles, violations, hotspots, untested, drift, "
-                               "defects, rising-hotspots, hubs, clones, hidden-coupling, debt, zone-of-pain, "
-                               "budgets (from zion.rules.json), <signal>-up, new-<signal> (comma-separated)")
+                          help="exit 1 when any condition holds (comma-separated): "
+                               f"{conditions}, <signal>-up, new-<signal>. "
+                               "Exit 2, refused before analysis (cannot start), for an unknown "
+                               "condition or an empty --fail-on '' (not absent): exit 1 above "
+                               "alone means the gate fired. The <signal>-up and new-<signal> "
+                               "forms need --baseline or --compare.")
     p_report.set_defaults(func=cmd_report)
 
     p_bench = sub.add_parser("bench", help="synthetic scale benchmark")

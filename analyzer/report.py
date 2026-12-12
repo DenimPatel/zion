@@ -721,7 +721,9 @@ def accepted_conditions() -> set[str]:
     set is what the CLI rejects an unrecognised condition against, so a fourth
     copy of the vocabulary typed anywhere would be a gate refusing a name it
     supports, which is the same drift that left ``--help`` naming 13 conditions
-    while this set holds 79.
+    while this set held far more (85 at the time of writing, derived — not
+    typed — in `zion.py`'s parser and pinned by
+    `tests/test_cli.py::FailOnHelpCompletenessTests`).
     """
     names = set(TOTAL_KEYS)
     names.update(f"{name}-up" for name in TOTAL_KEYS)

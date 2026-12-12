@@ -670,6 +670,116 @@ class FailOnUnknownConditionTests(TempRepoCase):
                 self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
 
 
+class FailOnHelpCompletenessTests(unittest.TestCase):
+    """`report --help` must name every condition the gate accepts (IMP-010).
+
+    The help used to list 13 hand-typed names while `accepted_conditions()`
+    held far more, so a reader could not discover `oversized`, `orphans`,
+    `knowledge`, `bugprone`, `codes`, `undeclared-dep`, the `<signal>-up` forms
+    or the `new-<signal>` forms without reading the source. The help text is
+    now built from `accepted_conditions()` itself; this test renders the real
+    CLI help (subprocess, as `test_cli` does elsewhere — the rendered text,
+    wraps and all, is what a reader sees) and proves both directions:
+
+    * every accepted name appears, sorted, in the comma-separated segment
+      between `holds (comma-separated):` and the literal prefixes; and
+    * every token split out of that segment is accepted by `evaluate_gates`
+      — never merely skipped as "unknown" — against the same empty stub the
+      `test_every_accepted_condition_is_still_accepted` lane above uses.
+
+    The literal prefixes `<signal>-up` and `new-<signal>` are asserted present
+    as literals beside the segment. They are patterns, not conditions, so they
+    are deliberately outside the segment and never fed to `evaluate_gates`.
+    """
+
+    @classmethod
+    def _help_segment(cls):
+        proc = run_zion("report", "--help")
+        if proc.returncode != 0:
+            raise AssertionError(
+                "report --help exited %d\n%s" % (proc.returncode, proc.stdout + proc.stderr)
+            )
+        # argparse wraps mid-name (`clone-\nup`): rejoin a hyphen-newline
+        # before splitting, or a wrapped name reads as two tokens. The comma
+        # before the literal prefixes may itself sit at a wrap (`...up,\n
+        # <signal>-up`), so the anchor allows the flattened indent there too.
+        flat = re.sub(r"-\s*\n\s*", "-", proc.stdout).replace("\n", " ")
+        match = re.search(
+            r"holds \(comma-separated\):\s*(.*?),\s*<signal>-up, new-<signal>\.", flat
+        )
+        if match is None:
+            raise AssertionError(
+                "the --fail-on help has no `holds (comma-separated): <names>, "
+                "<signal>-up, new-<signal>.` segment; got:\n%s" % proc.stdout
+            )
+        return [token.strip() for token in match.group(1).split(",") if token.strip()]
+
+    def test_help_lists_every_accepted_condition_sorted_and_nothing_else(self):
+        from analyzer.report import accepted_conditions, evaluate_gates
+
+        tokens = self._help_segment()
+        accepted = sorted(accepted_conditions())
+
+        # Every accepted name, once, sorted — and no extra token. Equality of
+        # the ordered lists proves the segment is exactly the accepted set in
+        # sorted order, which is both directions at once: nothing accepted is
+        # missing, and nothing listed is unaccepted (a header, a stray word or
+        # a phantom name would all break the equality).
+        self.assertEqual(
+            tokens, accepted,
+            "help segment != sorted(accepted_conditions())\n"
+            "missing: %r\nextra: %r" % (
+                [n for n in accepted if n not in tokens],
+                [n for n in tokens if n not in accepted],
+            ),
+        )
+        self.assertEqual(len(tokens), len(set(tokens)), "a condition is listed twice")
+
+        # Every listed token runs in the gate: none may come back "unknown".
+        # Same empty-baseline stub as the still-accepted lane above: totals
+        # empty, no budgets, no delta — a real condition is skipped for
+        # needing a baseline or budgets, never for being unknown.
+        stub = {"totals": {}, "budgets": None, "overBudgetCount": 0, "delta": None}
+        for name in tokens:
+            with self.subTest(condition=name):
+                _failures, skipped = evaluate_gates(dict(stub), [name])
+                self.assertEqual([s for s in skipped if "unknown" in s], [])
+
+    def test_help_documents_the_exit_codes_and_the_literal_prefixes(self):
+        from analyzer.report import SIGNAL_ALIASES, TOTAL_KEYS, evaluate_gates
+
+        proc = run_zion("report", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        flat = re.sub(r"-\s*\n\s*", "-", proc.stdout).replace("\n", " ")
+
+        # The literal prefixes the acceptance asks for, as literals.
+        self.assertIn("<signal>-up, new-<signal>.", flat)
+
+        # IMP-004's semantics, documented where a reader looks: exit 2 is
+        # "cannot start" (refused before analysis — unknown name, or an empty
+        # --fail-on '' as distinct from absent), exit 1 alone means the gate
+        # fired. Verified against `cmd_report`'s current behaviour, which this
+        # issue changes nothing about.
+        self.assertIn("Exit 2", flat)
+        self.assertIn("refused before", flat)
+        self.assertIn("cannot start", flat)
+        self.assertIn("an empty --fail-on ''", flat)
+        self.assertIn("not absent", flat)
+        self.assertIn("exit 1 above alone", flat)
+        self.assertIn("the gate fired", flat)
+
+        # The prefixes are patterns over the real tables, not decoration: at
+        # least one expanded form of each is accepted, so the literal cannot
+        # outlive the table it stands for.
+        stub = {"totals": {}, "budgets": None, "overBudgetCount": 0, "delta": None}
+        expanded_up = f"{sorted(TOTAL_KEYS)[0]}-up"
+        expanded_new = f"new-{sorted(SIGNAL_ALIASES)[0]}"
+        for name in (expanded_up, expanded_new):
+            with self.subTest(condition=name):
+                _failures, skipped = evaluate_gates(dict(stub), [name])
+                self.assertEqual([s for s in skipped if "unknown" in s], [])
+
+
 class EncryptFlagTests(TempRepoCase):
     def test_an_empty_passphrase_env_exits_two_and_a_set_one_builds_a_locked_city(self):
         repo = make_repo(self.scratch("tiny"))
