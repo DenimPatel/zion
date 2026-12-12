@@ -8910,6 +8910,20 @@ async function boot() {
     const measure = () => hud.style.setProperty('--controls-height', `${controls.offsetHeight}px`);
     measure();
     if (window.ResizeObserver) new ResizeObserver(measure).observe(controls);
+    // The keyboard reference is a native `<details>` (#23): open on desktop
+    // (the markup attribute), collapsed by default at <=900px, and the
+    // summary toggles it. A closed details contributes 0x0 to its parent,
+    // so the open state -- not CSS on `.keys` -- is what keeps the desktop
+    // footer identical to the pre-details layout. Crossing the breakpoint
+    // re-syncs, so a resize never leaves the list in the wrong state.
+    const keysBlock = document.querySelector('.keys-block');
+    if (keysBlock) {
+      const narrow = window.matchMedia('(max-width: 900px)');
+      const syncKeysBlock = () => { keysBlock.open = !narrow.matches; };
+      syncKeysBlock();
+      if (narrow.addEventListener) narrow.addEventListener('change', syncKeysBlock);
+      else if (narrow.addListener) narrow.addListener(syncKeysBlock);
+    }
   }
   document.getElementById('tour-pause').addEventListener('click', (event) => {
     context.tour.togglePause();

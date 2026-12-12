@@ -2514,5 +2514,110 @@ class LegendContrastTests(unittest.TestCase):
         )
 
 
+class FooterKeyboardReferenceTests(unittest.TestCase):
+    """#23 (IMP-074): the footer keyboard list is reference, not chrome, and on
+    a phone it used to cost ~140px of an 844px viewport before any city showed.
+
+    The pin holds the HTML/CSS half of the acceptance (the Playwright half is
+    the 390x844 footer measurement quoted on #23): `index.html` carries a
+    `<details class="keys-block">` with a `<summary>` that names itself and
+    carries the live binding count -- derived from the rendered `<span>`
+    entries, never hardcoded -- and the `@media (max-width: 900px)` block in
+    `hud.css` collapses the block by default while desktop CSS keeps the list
+    always expanded (hiding the summary) so the desktop footer is unchanged.
+    The inner `.keys` div is kept verbatim: `tests/test_docs.py` pins the
+    footer `<kbd>` set through it, and breaking that pin to satisfy this one
+    would trade one gate for another.
+    """
+
+    def setUp(self) -> None:
+        self.html = read_text(os.path.join(ROOT, "viewer", "index.html"))
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _details_block(self) -> str:
+        m = re.search(r'<details class="keys-block"[^>]*>(.*?)</details>',
+                      self.html, re.S)
+        return m.group(1) if m else ""
+
+    def _narrow_media_block(self) -> str:
+        """The `@media (max-width: 900px)` block body, brace-balanced."""
+        m = re.search(r"@media \(max-width: 900px\)\s*\{", self.css)
+        if not m:
+            return ""
+        depth = 1
+        i = start = m.end()
+        while i < len(self.css) and depth:
+            if self.css[i] == "{":
+                depth += 1
+            elif self.css[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        return self.css[start:i]
+
+    def test_keys_block_is_a_details_with_a_named_counted_summary(self):
+        block = self._details_block()
+        self.assertTrue(block,
+                        'viewer/index.html must carry <details class="keys-block"> (#23)')
+        summary = re.search(r"<summary>(.*?)</summary>", block, re.S)
+        self.assertIsNotNone(summary,
+                             "the keys-block details must carry a <summary> (#23)")
+        text = re.sub(r"<[^>]+>", " ", summary.group(1))
+        text = re.sub(r"\s+", " ", text).strip().lower()
+        self.assertIn("keyboard", text,
+                      "the summary must name itself (keyboard reference) (#23)")
+        # The count is derived from the rendered entries, not typed: it must
+        # equal the number of <span> rows the block actually renders.
+        entries = len(re.findall(r"<span>", block))
+        self.assertGreater(entries, 0,
+                           "the keys block renders no entries; the count has nothing to count (#23)")
+        self.assertIn(str(entries), text,
+                      "the summary must show the live entry count (%d) (#23)" % entries)
+
+    def test_narrow_viewport_collapses_the_keys_block_by_default(self):
+        block = self._narrow_media_block()
+        self.assertTrue(block, "hud.css lost its @media (max-width: 900px) block (#23)")
+        self.assertRegex(
+            block,
+            r"(?:\.keys-block:not\(\[open\]\)|details\.keys-block:not\(\[open\]\)|\.keys-block\s*\{[^}]*display\s*:\s*none)",
+            "the narrow-viewport block must collapse .keys-block by default (#23)",
+        )
+
+    def test_desktop_renders_expanded_and_hides_the_summary(self):
+        # Desktop rendering is unchanged: the details ships `open`, the
+        # summary is hidden outside the narrow media block, and main.js
+        # re-syncs the open state to the 900px breakpoint. A closed
+        # `<details>` contributes 0x0 to its parent whatever is declared on
+        # `.keys` (measured: `.keys` 832px tall/0 wide inside a 46px footer,
+        # painting nothing; with `open` the desktop footer is 88px with a
+        # 1226x34 list, byte-identical boxes to the pre-details footer) --
+        # so the open state, not CSS on `.keys`, is what preserves desktop.
+        self.assertRegex(self.html,
+                         r'<details class="keys-block" open>',
+                         "the keys-block details must ship open so desktop "
+                         "renders expanded by default (#23)")
+        self.assertRegex(self.css,
+                         r"\.keys-block\s*>\s*summary\s*\{[^}]*display\s*:\s*none",
+                         "desktop CSS must hide the keys-block summary (#23)")
+        self.assertRegex(self.css,
+                         r"\.keys-block\s*>\s*\.keys\s*\{[^}]*display\s*:\s*(?:flex|block)",
+                         "desktop CSS must show the keys list (#23)")
+        self.assertRegex(self.css,
+                         r"(?<![\w-])\.keys-block\s*\{[^}]*display\s*:\s*contents",
+                         "desktop CSS must remove the details box from layout "
+                         "so the footer sizes from .keys (#23)")
+        self.assertIn("matchMedia('(max-width: 900px)')", self.main,
+                      "main.js must sync the keys-block open state to the "
+                      "900px breakpoint (#23)")
+        self.assertIn("keysBlock.open", self.main,
+                      "main.js must drive the keys-block open state (#23)")
+
+    def test_summary_remains_focusable(self):
+        self.assertRegex(self.css, r"summary\s*:focus-visible",
+                         "the summary must keep a visible focus ring (#23)")
+
+
 if __name__ == "__main__":
     unittest.main()
