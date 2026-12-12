@@ -43,7 +43,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (820 tests in 28 modules, stdlib only, no test runner dependency):
+Tests (823 tests in 28 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -65,13 +65,24 @@ keeps the single-process discovery form as an escape hatch.
 
 `tools/verify_city.mjs` is the other one: a Playwright harness that serves a built city over loopback,
 drives it through 15 named states, writes one screenshot per state (`--shots red|none|03,15` narrows that; a capture costs ~6 s under SwiftShader, half a full run) plus `verify-report.json` with a per-phase `timing` block, and exits 1
-if any state's own assertion failed, any console error appeared, or the self-test did not complete. Node
+if any state's own assertion failed, a console error appeared inside that state's window, or the self-test did not complete. Node
 is a **development dependency only** — `build`, `serve`, `stats`, `report` and `selftest` need neither node
-nor npm, and this harness is not collected by discovery. It resolves Playwright from a global
-`@playwright/mcp` install (`$ZION_PLAYWRIGHT` overrides) and never writes into a `node_modules`. Three of
+nor npm, and this harness is not collected by discovery. It resolves Playwright from `$ZION_PLAYWRIGHT` or a bare
+`playwright` specifier and never writes into a `node_modules`. Three of
 its rules matter when you read a red: a state is green only on its own assertion, every state runs under a
 deadline so a hang becomes a red rather than a wedged run, and **a missing screenshot is reported apart
 from a red state** because a slow machine and a broken city are different findings.
+
+Its flags (all nine the parser accepts; defaults in `tools/verify_city.mjs`): `--city DIR` (default `out`)
+and `--out DIR` (default `.verify-shots`) name the built city and the screenshot/report directory;
+`--port N` (8799) is the loopback port; `--budget MS` (180000) bounds self-test collection; `--only 03,09`
+runs a subset by two-digit state prefix; `--state-budget MS` (120000) is the per-state deadline;
+`--boot-budget MS` (240000) bounds waiting for `window.zion`; `--skip-selftest` skips the `?selftest=1`
+leg; `--shots all|red|none|03,15` (default `all`) decides which pictures are taken. Exit condition, exactly
+as implemented (`entry.consoleErrors = consoleBuf.slice(before)` per state): a console error inside a
+state's window reds that state; a console error outside every state window (e.g. during boot or the
+self-test leg) is summarised in `report.consoleErrors` but does not by itself fail the run — the run's
+`ok` is `!fatal && selfTestOk && pageErrors.length === 0 && redStates.length === 0`.
 
 Note the invocation: `tests/support.py` puts the repository root on `sys.path`, but not `tests/` itself, so
 `python3 -m unittest tests.test_layout` fails with `ModuleNotFoundError: No module named 'support'`. Every
@@ -192,7 +203,7 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
   fence, so its tail is read as markdown again instead of being thrown away — an unterminated fence once
   cost this repository its own README (2 floors, 101 documentation lines; the recovery read that file
   back at 18 floors, 938, and the stray opener behind it has since been deleted, so the fence-balanced
-  file today measures 23 floors, 1,295 documentation lines (`analyzer/parse/markup.py::parse_markdown`
+  file today measures 23 floors, 1,297 documentation lines (`analyzer/parse/markup.py::parse_markdown`
   on `README.md` — `tests/test_docs.py::FenceExampleFiguresTests` holds that pair to the derivation;
   a heading or fence edit that moves them fails there, and the fix is to re-measure).
   **Exactly one opener is abandoned** and that second pass is skipped above `MAX_RECOVERY_BYTES` (400,000

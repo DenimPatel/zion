@@ -82,7 +82,6 @@ function wantShot(id, ok) {
 async function loadPlaywright() {
   const candidates = [
     process.env.ZION_PLAYWRIGHT,
-    '/Users/pvrun/.nvm/versions/node/v24.21.0/lib/node_modules/@playwright/mcp/node_modules/playwright/index.js',
     'playwright',
   ].filter(Boolean);
   for (const c of candidates) {

@@ -177,6 +177,31 @@ class TestWorkflowTests(unittest.TestCase):
         self.assertNotIn("vllm-project", text)
         self.assertNotIn("build vllm", text)
 
+    def test_no_machine_specific_path_is_hardcoded_in_tools(self):
+        """#105: ``tools/verify_city.mjs`` resolves Playwright from
+        ``$ZION_PLAYWRIGHT`` or a bare ``playwright`` specifier only -- no
+        machine-specific home path (the old ``/Users/pvrun/...`` fallback)."""
+        tools_dir = os.path.join(ROOT, "tools")
+        for name in sorted(os.listdir(tools_dir)):
+            path = os.path.join(tools_dir, name)
+            if not os.path.isfile(path) or name == "__pycache__":
+                continue
+            with self.subTest(tool=name):
+                text = _read(path)
+                self.assertNotIn("/Users/", text)
+                self.assertNotRegex(text, r"['\"]/home/[^/'\"]+/")
+
+    def test_verify_city_resolves_playwright_env_first_then_bare(self):
+        """#105: resolution order is ``$ZION_PLAYWRIGHT``, then bare
+        ``playwright`` -- exactly what ``tools/check.py`` probes."""
+        text = _read(os.path.join(ROOT, "tools", "verify_city.mjs"))
+        self.assertIn("ZION_PLAYWRIGHT", text)
+        self.assertLess(
+            text.index("ZION_PLAYWRIGHT"),
+            text.index("'playwright'"),
+            "ZION_PLAYWRIGHT must be tried before the bare specifier",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

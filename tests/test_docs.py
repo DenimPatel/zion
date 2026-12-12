@@ -1753,6 +1753,32 @@ class SelftestRecipeTests(unittest.TestCase):
                     "%s never says a truncated --dump-dom run is not a pass" % name,
                 )
 
+    def test_verify_city_flags_are_documented_in_both_documents(self):
+        """#105: every flag the harness parser accepts is named in CLAUDE.md
+        (and README.md), derived from the source rather than typed twice."""
+        source = _read(os.path.join("tools", "verify_city.mjs"))
+        flags = sorted(set(re.findall(r"(?:arg|has)\('([a-z-]+)'", source)))
+        self.assertTrue(flags, "no verify_city flags parsed -- the extraction changed shape")
+        for name in DOC_FILES:
+            text = _read(name)
+            for flag in flags:
+                with self.subTest(document=name, flag=flag):
+                    self.assertIn(
+                        "--" + flag,
+                        text,
+                        "%s does not document verify_city flag --%s" % (name, flag),
+                    )
+        # The exit condition, as implemented: a console error inside a
+        # state's window reds that state; one outside every window does not
+        # by itself fail the run (verify_city.mjs slices consoleBuf per state).
+        claude = _read("CLAUDE.md")
+        self.assertIn("inside a", claude)
+        self.assertRegex(
+            claude,
+            r"outside every (state )?window",
+            "CLAUDE.md does not state the outside-window exit condition",
+        )
+
 
 class RepoPresentationTests(unittest.TestCase):
     """The language bar and the header badges, held to the tree (#147).
