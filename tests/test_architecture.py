@@ -2619,5 +2619,91 @@ class FooterKeyboardReferenceTests(unittest.TestCase):
                          "the summary must keep a visible focus ring (#23)")
 
 
+class MainLandmarkAndHeadingOrderTests(unittest.TestCase):
+    """#141: axe-core reported `landmark-one-main` + `region` x2 on first load
+    and `heading-order` with the inspector open, at 1280 and 390 alike.
+
+    The behavioural proof is the axe run quoted on #141 (axe 4.14.1, default
+    rules, Playwright at 1280x900 / 390x844, inspector opened by verify_city's
+    state-06 method): 3 violations on first load, 4 with the inspector open,
+    0 after. This pin holds the three structural facts that run proved, in
+    the file's established source-pin style (see TouchDragThresholdTests /
+    FooterKeyboardReferenceTests): a Python test cannot run axe, but it can
+    stop the next edit from silently deleting the landmark or re-skipping
+    the heading level, which is the only way this violation comes back
+    without anyone touching the accessibility tree on purpose.
+    """
+
+    def setUp(self) -> None:
+        self.html = read_text(os.path.join(ROOT, "viewer", "index.html"))
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.inspector = read_text(os.path.join(ROOT, "viewer", "js", "inspector.js"))
+
+    def test_exactly_one_main_wraps_scene_and_its_description(self):
+        # Comments stripped first: the comment above the landmark names
+        # `<main>` in prose, and prose is not a landmark.
+        html = re.sub(r"<!--.*?-->", "", self.html, flags=re.S)
+        mains = re.findall(r"<main\b", html)
+        self.assertEqual(len(mains), 1,
+                         "index.html must carry exactly one <main> landmark (#141)")
+        m = re.search(r"<main\b[^>]*>(.*?)</main>", html, re.S)
+        self.assertIsNotNone(m, "the <main> must be closed (#141)")
+        body = m.group(1)
+        self.assertIn('id="scene"', body,
+                      "the <main> must wrap #scene (#141)")
+        self.assertIn('id="scene-description"', body,
+                      "the <main> must wrap #scene-description: with the canvas "
+                      "it was the second region node (#141)")
+
+    def test_canvas_keeps_its_screen_reader_name(self):
+        # Acceptance 2: the canvas keeps role="img" + its descriptions; the
+        # landmark fix must not rename it. ids/selectors are unchanged.
+        m = re.search(r'<canvas id="scene"[^>]*>', self.html)
+        self.assertIsNotNone(m, "the canvas must keep id=scene (#141)")
+        tag = m.group(0)
+        self.assertIn('role="img"', tag, "the canvas must keep role=img (#141)")
+        self.assertRegex(tag, r'aria-label="[^"]+"',
+                         "the canvas must keep its aria-label (#141)")
+        self.assertIn("scene-description", tag,
+                      "the canvas must keep its aria-describedby (#141)")
+
+    def test_scene_main_takes_no_layout_space(self):
+        self.assertRegex(self.css, r"#scene-main\s*\{[^}]*display\s*:\s*contents",
+                         "#scene-main must be display:contents so the "
+                         "full-viewport canvas does not push past the fold (#141)")
+
+    def test_relationship_key_heading_cannot_skip_a_level(self):
+        # Directly under #inspector-title (h2): h4 skipped to h2->h4.
+        # Scoped to the function body: the file's own comments name the old
+        # `createElement('h4')` when explaining why it changed.
+        start = self.main.index("function renderRelationshipKey()")
+        nxt = self.main.find("\nfunction ", start + 10)
+        body = self.main[start:nxt if nxt > 0 else start + 4000]
+        self.assertNotIn("createElement('h4')", body,
+                         "renderRelationshipKey must not emit h4 under the "
+                         "h2 inspector title (#141)")
+        self.assertIn("createElement('h3')", body,
+                      "renderRelationshipKey must emit h3 (#141)")
+        # The visual size followed the tag rename, not the other way round:
+        # hud.css sizes `#relationship-key h3` and no h4 rule remains.
+        self.assertRegex(self.css, r"#relationship-key h3\s*\{",
+                         "hud.css must size the h3 relationship heading (#141)")
+        self.assertNotRegex(self.css, r"#relationship-key h4",
+                            "no stale #relationship-key h4 rule may remain (#141)")
+
+    def test_text_digest_headings_never_exceed_h3_then_h4(self):
+        start = self.inspector.index("export function buildTextDigest")
+        end = self.inspector.index("\nconst SIGNAL_NAMES", start)
+        seg = self.inspector[start:end]
+        levels = [int(n) for n in re.findall(r"el\('h([1-6])'", seg)]
+        self.assertTrue(levels, "the digest must still emit headings (#141)")
+        self.assertEqual(levels[0], 3,
+                         "the digest title must be h3, under the host "
+                         "document's h1/h2 (#141)")
+        self.assertLessEqual(max(levels), 4,
+                             "digest subsections must be h4, never deeper (#141)")
+
+
 if __name__ == "__main__":
     unittest.main()

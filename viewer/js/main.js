@@ -3868,7 +3868,11 @@ function renderRelationshipKey() {
     return;
   }
   node.hidden = false;
-  const heading = document.createElement('h4');
+  // h3, not h4: this key lives directly under #inspector-title (h2), so h2→h4
+  // skipped a level and axe heading-order fired with the inspector open.
+  // The size stays the old h4's because it comes from `#relationship-key h3`
+  // in hud.css, not from the tag.
+  const heading = document.createElement('h3');
   heading.textContent = summary.kind === 'region'
     ? `What this folder imports, and what imports it (${summary.districts} districts)`
     : summary.kind === 'district'

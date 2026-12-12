@@ -51,6 +51,13 @@ html, body {
 }
 
 #scene { display: block; width: 100vw; height: 100vh; touch-action: none; }
+/* #scene-main is the document's one <main> landmark (see index.html). It must
+   take no layout space of its own: the canvas already sizes the viewport and
+   #hud is fixed inset:0, so a block <main> pushing a full-height canvas past
+   the fold would shift the page. contents makes the wrapper transparent to
+   layout; the canvas and its visually-hidden description keep their exact
+   boxes, and axe still sees both inside the landmark. */
+#scene-main { display: contents; }
 
 /* Off screen, not out of the tree. A `display: none` or `visibility: hidden`
    would remove the text from the accessibility tree, which is the one thing this
@@ -1500,7 +1507,7 @@ body.panels-hidden #minimap:not(.collapsed) { opacity: 0.85; }
    were actually drawn in, read from selection.js, so the key cannot drift. */
 #relationship-key { margin-top: 8px; }
 #relationship-key[hidden] { display: none; }
-#relationship-key h4 {
+#relationship-key h3 {
   margin: 0 0 4px;
   font-size: 10px;
   letter-spacing: 0.12em;

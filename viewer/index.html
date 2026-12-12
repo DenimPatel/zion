@@ -15,11 +15,16 @@
 </script>
 </head>
 <body>
-<!-- The city itself. A canvas has no accessible name and no text equivalent by
-     default, so a screen reader met a nameless rectangle; `role="img"` plus the
-     two descriptions below give it one. The second is #city-subtitle, which
-     main.js keeps current, so the numbers in the description are the same
-     numbers already on screen and cannot drift from them. -->
+<!-- The city itself is the page's main content: <main> wraps the canvas and
+     its description so the document has the one main landmark axe's
+     landmark-one-main and region rules ask for (the canvas + description
+     outside any landmark were the whole of both violations). The canvas
+     keeps role="img": it has no accessible name and no text equivalent by
+     default, so a screen reader met a nameless rectangle; role="img" plus
+     the two descriptions below give it one. The second is #city-subtitle,
+     which main.js keeps current, so the numbers in the description are the
+     same numbers already on screen and cannot drift from them. -->
+<main id="scene-main">
 <canvas id="scene" role="img"
         aria-label="Three-dimensional view of the repository as a city, seen from the camera"
         aria-describedby="scene-description city-subtitle"></canvas>
@@ -29,6 +34,7 @@
   can be panned, rotated, zoomed and walked through, and a building can be opened
   to read what it measures. The City guide panel beside it names every shape and
   colour, and the go-to palette opens with the Control and K keys.</p>
+</main>
 
 <div id="hud">
   <header id="titlebar">
