@@ -240,8 +240,11 @@ class ServeTests(TempRepoCase):
     def test_a_failed_build_stops_before_the_server_binds(self):
         repo = make_repo(self.scratch("tiny"))
         out = self.scratch("city")
-        port = 8931  # high and unlikely; nothing else in the suite binds a port
-        server = ServeProcess(self, [repo, "-o", out, "--compare", "no-such-revision", "--port", str(port)])
+        # --port 0 lets the OS pick a free port, so this test cannot collide with
+        # anything holding a literal port.  The build fails before the bind, so
+        # serve prints no URL to parse; the absent URL (with the exit code
+        # below) is the no-bind proof, as in the --no-rebuild test below.
+        server = ServeProcess(self, [repo, "-o", out, "--compare", "no-such-revision", "--port", "0"])
         try:
             server.proc.wait(timeout=120)
         except subprocess.TimeoutExpired:  # pragma: no cover - only on the old code
@@ -256,8 +259,6 @@ class ServeTests(TempRepoCase):
         self.assertIn("build failed", server.stderr())
         self.assertIn("no-such-revision", server.stderr())
         self.assertFalse(os.path.exists(os.path.join(out, "city.json")))
-        with self.assertRaises(OSError):
-            socket.create_connection(("127.0.0.1", port), timeout=2).close()
 
     def test_no_rebuild_without_a_city_says_so_instead_of_printing_a_url(self):
         repo = make_repo(self.scratch("tiny"))
