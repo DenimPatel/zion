@@ -1996,5 +1996,98 @@ class StaleClaimTests(unittest.TestCase):
         self.assertEqual(e_rows, 1, "`E` has %d rows in the key table; index.html renders it once" % e_rows)
 
 
+class AgentsPointerTests(unittest.TestCase):
+    """``AGENTS.md`` is a thin pointer at ``CLAUDE.md``, never a copy (#146).
+
+    Agents look for ``AGENTS.md`` first; copying ``CLAUDE.md`` into it would
+    guarantee the drift the figure gates exist to prevent.  So the file must
+    exist, name ``CLAUDE.md`` as authoritative, and carry no digit-bearing
+    count claim that can rot: no suite size, no self-test total, no legend
+    row count.  A bare ``\\d+`` ban would be wrong -- it would forbid the
+    Python floor (``3.9``), edition markers (``§5``) and section-style
+    references a pointer legitimately carries -- so only count-claim
+    shapes are forbidden, each named by the noun it counts.  Word numbers
+    (``three`` tiers) are not banned: the invariant list keeps them in
+    words, matching how CLAUDE.md spells that tier count, and a word count
+    cannot be confused with the typed figures the gates hold.
+    """
+
+    AGENTS = "AGENTS.md"
+
+    # Count-claim shapes, noun by noun.  Versions (``3.9``), section refs
+    # (``§5``, ``section 5``) and prose numbers stay allowed; a digit next
+    # to one of these nouns is a duplicated figure that can rot.
+    COUNT_CLAIMS = (
+        r"\b\d[\d,]*\s+(?:tests?\b|modules?\b|checks?\b|results?\b|steps?\b|rows?\b|"
+        r"columns?\b|call sites?\b|distinct\b)",
+        r"\b\d[\d,]*\s+`?LEGEND_SPEC`?",
+        r"`LEGEND_SPEC`\s+is\s+\d+",
+        r"\b\d[\d,]*\s+tiers?\b",
+        r"\b\d+(?:\.\d+)?\s*(?:s|ms|m|km)\b\s*$",
+    )
+
+    def _agents(self):
+        with self.subTest(check="AGENTS.md exists"):
+            self.assertTrue(
+                os.path.exists(os.path.join(ROOT, self.AGENTS)),
+                "AGENTS.md is absent, so an agent that looks for it first never finds "
+                "CLAUDE.md's invariants",
+            )
+        return _read(self.AGENTS)
+
+    def test_agents_pointer_names_claude_as_authoritative(self):
+        text = self._agents()
+        self.assertIn("CLAUDE.md", text, "AGENTS.md never names the document it points at")
+        self.assertRegex(
+            text,
+            r"CLAUDE\.md[^.\n]{0,120}authoritative",
+            "AGENTS.md never says CLAUDE.md is authoritative",
+        )
+        self.assertRegex(
+            text,
+            r"must be read first|read first|must-read-first",
+            "AGENTS.md never says CLAUDE.md must be read first",
+        )
+        self.assertRegex(
+            text,
+            r"`?Key invariants[^`\n]*`?|## Key invariants",
+            "AGENTS.md points at no CLAUDE.md invariants section",
+        )
+
+    def test_agents_pointer_has_no_rotting_count_claims(self):
+        text = self._agents()
+        for pattern in self.COUNT_CLAIMS:
+            with self.subTest(pattern=pattern):
+                self.assertNotRegex(
+                    text,
+                    pattern,
+                    "AGENTS.md carries a digit-bearing count claim (%r); the pointer "
+                    "exists so figures live only where the gates hold them" % pattern,
+                )
+        # The specific stale figures the issue names, in any grouping --
+        # even without their nouns, four digits are never a pointer.
+        for figure in ("571", "153", "161", "53"):
+            with self.subTest(figure=figure):
+                self.assertNotIn(
+                    figure,
+                    text,
+                    "AGENTS.md repeats the %s figure; it must point, not copy" % figure,
+                )
+
+    def test_claude_notes_that_agents_points_at_it(self):
+        text = _read("CLAUDE.md")
+        self.assertIn(
+            "AGENTS.md",
+            text,
+            "CLAUDE.md never notes that AGENTS.md points at it, so the pair looks "
+            "accidental",
+        )
+        self.assertRegex(
+            text,
+            r"AGENTS\.md[^.\n]{0,80}points at",
+            "CLAUDE.md's mention of AGENTS.md does not say it points at CLAUDE.md",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
