@@ -862,7 +862,7 @@ The words, in the groups they answer:
 | **how big** | `loc>` `age` `heat` `cx` (`complexity`) `fanin` `fanout` `delta` `impact` `fixes` `trend` `debt` (`todo`) `depth` `zombie` |
 | **how it is written** | `doc` (`docratio`) `own` (`ownership`) `gini` `bus` (`busfactor`) `commits` `churn` `revert` `instab` (`instability`) `cyc` (`cyclesize`) |
 | **what order the answer comes back in** | `sort:` — `sort:loc` biggest first, `sort:loc:asc` smallest first, `sort:score` closest first after `similar:`, `sort:id` index order |
-| **`is:` flags** | `test doc binary ruin data hot new downtown soletenant hotspot oversized orphan cycle knowledge violation untested untestedrisk drift added grown shrunk braced unowned bugprone debt todo codes defect rising hub clone hiddencoupling warming cooling deep zombie revertheavy solefloor` |
+| **`is:` flags** | `test doc binary ruin data hot new downtown soletenant hotspot oversized orphan cycle knowledge violation codeviolation untested untestedrisk drift added grown shrunk braced unowned bugprone debt todo codes defect rising hub clone hiddencoupling warming cooling deep zombie revertheavy solefloor` |
 
 `similar:` answers *which files are shaped like this one* — with a building
 selected, or `similar:analyzer/health.py`. It means **shape, not meaning**: the
@@ -1267,7 +1267,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **728 tests across 25 modules** as of this revision, all green.
+The suite is **732 tests across 25 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1620,7 +1620,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   728 stdlib tests + committed fixture repositories
+tests/                   732 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results

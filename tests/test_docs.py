@@ -1070,6 +1070,188 @@ class DocumentedNumbersTests(unittest.TestCase):
                     )
 
 
+# ---------------------------------------------------------------------------
+# Structural figures quoted in prose (#56, IMP-108)
+#
+# The suite-size figures above are owned by tools/sync_doc_numbers.py, which
+# rewrites them from discovery; the viewer's self-test totals are owned by
+# `zion.py selftest --check`.  Neither gate may be duplicated here.  What
+# remained ungated was the rest of the numeric spine the documents quote
+# beside a named table:
+#
+#   * `LEGEND_SPEC` rows -- CLAUDE.md: "LEGEND_SPEC` is N rows"  <==> len(emit.LEGEND_SPEC)
+#   * frozen INDEX_COLUMNS prefix -- CLAUDE.md: "The first N columns are
+#     frozen"  <==> the frozen prefix test_emit pins verbatim.
+#     The *total* length of INDEX_COLUMNS (34 today) is quoted in neither
+#     document -- verified by grep -- so it is deliberately not gated here:
+#     inventing a quoted figure to pin would fight the append-only contract
+#     test_emit's frozen pin protects ("The total length is deliberately not
+#     pinned at 34").  The "first N" figure is the documented meaning.
+#   * LEGEND_KEYS kind:null rows -- CLAUDE.md: "there are **N** of those"
+#     (the ids that follow are the named rows)  <==> rows parsed out of
+#     viewer/js/main.js::LEGEND_KEYS with kind: null, the same slicing
+#     MirrorTests in test_third_layer.py uses; the named-id list the prose
+#     prints is checked against the parsed set as well, so the count and
+#     its enumeration cannot drift apart or from the JS.
+#   * `is:` flag words -- README.md's query table row "`is:` flags" lists
+#     every word.  The documented meaning is FLAG_BITS + FLAG_BITS2 +
+#     FLAG_ALIASES + DERIVED keys in viewer/js/facets.js: 31 + 3 + 2 + 3 = 39
+#     today.  FLAG_ALIASES deliberately carries no bit of its own (codeviolation,
+#     todo), and DERIVED (warming/cooling/deep) reads numeric columns, so both
+#     belong to the word list but to no bitmask.  The count is derived from
+#     facets.js, never from emit.FLAG_* alone -- an emit-only count (31+3=34)
+#     would miss the aliases and derived words the README lists.
+#
+# RepoFlags "flag-bit total": metrics.RepoFlags has 24 bool gates (25 fields
+# incl. `notes: list`).  No figure for that total is quoted in README.md or
+# CLAUDE.md -- verified by grep for "24" beside RepoFlags/degeneration gates
+# (the only "24" hits are a 24-month sparkline and a [240, ..] bound) -- so
+# per the acceptance's presupposition it is Absorb-listed in the #56 report
+# rather than gated against prose that does not exist.  RepoFlags itself is
+# already held to the viewer by test_third_layer.MirrorTests
+# (every manifest.flags.<key> the viewer reads is emitted).
+#
+# Editing any quoted figure above fails the suite (acceptance 3); the
+# mutation evidence is in the #56 report.
+# ---------------------------------------------------------------------------
+
+LEGEND_SPEC_ROWS = r"`LEGEND_SPEC` is (\d+) rows"
+FROZEN_COLUMNS_CLAIM = r"The first (\d+) columns\s+are frozen"
+KIND_NULL_CLAIM = r"kind: null.*?there are \*\*(\d+)\*\* of those"
+IS_FLAGS_ROW = r"\*\*`is:` flags\*\* \| `([^`]+)`"
+
+
+def _legend_keys_block():
+    """The ``LEGEND_KEYS`` literal in viewer/js/main.js, sliced the way
+    ``test_third_layer.MirrorTests`` slices it (first ``};`` after the const)."""
+    with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+        source = fh.read()
+    start = source.index("const LEGEND_KEYS = {")
+    return source[start:source.index("};", start)]
+
+
+def _kind_null_ids(block):
+    """Ids whose LEGEND_KEYS row is ``{ kind: null, ... }``."""
+    return re.findall(r"\n  ([a-z_]+): \{ kind: null", block)
+
+
+def _facet_word_count():
+    """``(total, parts)``: every `is:` word facets.js understands, by source.
+
+    FLAG_BITS (1<<N entries) + FLAG_BITS2 + FLAG_ALIASES keys + DERIVED keys.
+    FLAG2_BITS is an alias name for FLAG_BITS2 (one map, two exports), so it
+    is not double-counted.  Parsed from facets.js itself -- the file the
+    README row describes -- not re-derived from emit.py.
+    """
+    with open(os.path.join(ROOT, "viewer", "js", "facets.js"), encoding="utf-8") as fh:
+        source = fh.read()
+
+    def block(name):
+        start = source.index("export const %s = {" % name)
+        return source[start:source.index("};", start)]
+
+    def literal_block(name):
+        # FLAG_BITS2 / FLAG_ALIASES are single-line literals `= { ... };` or
+        # multi-line; slice to the closing brace either way.
+        start = source.index("const %s = {" % name)
+        return source[start:source.index("};", start)]
+
+    bits = block("FLAG_BITS")
+    bits2 = block("FLAG_BITS2")
+    aliases = literal_block("FLAG_ALIASES")
+    derived_src = source[source.index("const DERIVED = {"):source.index("};", source.index("const DERIVED = {"))]
+    n_bits = len(re.findall(r"\b\w+: 1 << \d+", bits))
+    n_bits2 = len(re.findall(r"\b\w+: 1 << \d+", bits2))
+    n_alias = len(re.findall(r"\b\w+:", aliases))
+    n_derived = len(re.findall(r"\n  (\w+):", derived_src))
+    return n_bits + n_bits2 + n_alias + n_derived, (n_bits, n_bits2, n_alias, n_derived)
+
+
+class StructuralFiguresTests(unittest.TestCase):
+    """The remaining quoted spine: legend rows, frozen columns, kind:null
+    rows and the `is:` word list (#56).  Derivations are defined at the
+    pattern block above; suite size stays sync-tool-owned and self-test
+    totals stay `zion.py selftest --check`-owned."""
+
+    def test_the_legend_spec_row_count_is_the_legend_spec(self):
+        from analyzer import emit
+
+        derived = len(emit.LEGEND_SPEC)
+        claims = re.findall(LEGEND_SPEC_ROWS, _read("CLAUDE.md"))
+        self.assertTrue(claims, "CLAUDE.md no longer quotes a LEGEND_SPEC row count this test can check")
+        for stated in claims:
+            self.assertEqual(
+                int(stated),
+                derived,
+                "CLAUDE.md says LEGEND_SPEC is %s rows where analyzer/emit.py holds %d"
+                % (stated, derived),
+            )
+
+    def test_the_frozen_column_count_is_the_frozen_prefix(self):
+        """CLAUDE's "first N columns" against test_emit's verbatim pin --
+        the pinned list's length, not len(INDEX_COLUMNS) (which no document
+        quotes and test_emit deliberately leaves unpinned)."""
+        import test_emit
+
+        derived = len(test_emit.FROZEN_COLUMNS)
+        claims = re.findall(FROZEN_COLUMNS_CLAIM, _read("CLAUDE.md"))
+        self.assertTrue(claims, "CLAUDE.md no longer states a frozen column count this test can check")
+        for stated in claims:
+            self.assertEqual(
+                int(stated),
+                derived,
+                "CLAUDE.md says the first %s columns are frozen where test_emit pins %d"
+                % (stated, derived),
+            )
+        # The pin's prefix must still be INDEX_COLUMNS' prefix, or the
+        # documented figure would guard a list detached from the emitter.
+        from analyzer import emit
+
+        self.assertEqual(
+            list(emit.INDEX_COLUMNS[:derived]),
+            list(test_emit.FROZEN_COLUMNS),
+            "INDEX_COLUMNS no longer starts with the frozen prefix CLAUDE.md describes",
+        )
+
+    def test_the_kind_null_count_and_its_named_rows_are_the_legend_keys(self):
+        ids = _kind_null_ids(_legend_keys_block())
+        self.assertTrue(ids, "no kind:null rows parsed from LEGEND_KEYS -- the slicing changed")
+        text = _read("CLAUDE.md")
+        claims = re.findall(KIND_NULL_CLAIM, text, re.DOTALL)
+        self.assertTrue(claims, "CLAUDE.md no longer states a kind:null row count this test can check")
+        for stated in claims:
+            self.assertEqual(
+                int(stated),
+                len(ids),
+                "CLAUDE.md says there are %s kind:null rows where main.js holds %d (%s)"
+                % (stated, len(ids), ", ".join(ids)),
+            )
+        # The enumeration the sentence prints must name exactly those rows.
+        match = re.search(r"there are \*\*\d+\*\* of those —\n(.*?)\. `externals`", text, re.DOTALL)
+        self.assertIsNotNone(match, "CLAUDE.md's kind:null enumeration is gone")
+        named = re.findall(r"`([a-z_]+)`", match.group(1))
+        self.assertEqual(
+            set(named),
+            set(ids),
+            "CLAUDE.md names %s as the kind:null rows where main.js holds %s"
+            % (sorted(named), sorted(ids)),
+        )
+
+    def test_the_readme_is_flag_word_count_is_facets(self):
+        derived, parts = _facet_word_count()
+        claims = re.findall(IS_FLAGS_ROW, _read("README.md"))
+        self.assertTrue(claims, "README.md no longer lists the `is:` flag words this test can check")
+        for stated_words in claims:
+            words = stated_words.split()
+            self.assertEqual(
+                len(words),
+                derived,
+                "README.md lists %d `is:` words (FLAG_BITS %d + FLAG_BITS2 %d + "
+                "FLAG_ALIASES %d + DERIVED %d) where facets.js holds %d"
+                % (len(words), parts[0], parts[1], parts[2], parts[3], derived),
+            )
+
+
 class SelftestRecipeTests(unittest.TestCase):
     """The headless self-test recipe: ``--dump-dom`` is a smoke, never the gate (#126).
 
