@@ -108,7 +108,7 @@ LEGEND_SPEC = [
      "Images, archives and other binaries are monuments. They have no floors because there is no source to "
      "read. Under the archetype lens they are granite, marble and bronze; any other lens paints them one colour."),
     ("downtown", "Co-change degree + import in-degree + heat + author count -> downtown towers", "percentile", "Civic",
-     "The most central 5% of files, by how many files change with them, import them, how hot they are and "
+     "The most central 5% of ranked code files (3-file floor on small repositories), by how many files change with them, import them, how hot they are and "
      "how many people touch them. They get glass and an antenna. Changes here ripple furthest."),
     ("skybridges", "Files changed in one commit -> co-change rings around the selected building", "pairs",
      "Civic",
@@ -125,12 +125,12 @@ LEGEND_SPEC = [
      "and at least 400 of them. The cut is a share of this repository's code files, with a floor of one. Its "
      "report names the longest definition, the first thing to split out."),
     ("orphans", "No importers + untouched 6 months -> boarded up", "bool", "Health",
-     "Boarded windows and a vacancy sign: nothing in the repository imports this file, it is not an entry "
+     "Boarded windows and a vacancy sign: nothing in the repository imports this file (including tests and vendored), it is not an entry "
      "point, and it has not changed in six months. Import resolution is best-effort (Python, relative JS/TS), "
      "so treat this as a question, not a verdict."),
     ("zombie", "Old, unimported, untested, not a way in -> dead weight", "days", "Health",
      "A zombie looks like dead weight because it is in the oldest quarter of this repository's own "
-     "lifetime, nothing in the city imports it, no linked test names it, and no floor in it is an "
+     "lifetime, nothing in the city imports it (excluding tests and vendored), no linked test names it, and no floor in it is an "
      "entry point. Any one of those alone is ordinary; all four together is a file the project has "
      "been keeping out of habit. Counted in City Hall, listed per file in its report and queryable "
      "in the Filter tab as is:zombie. On the ground it is drawn as a cleared plot: a kerb, a bare "
@@ -151,7 +151,7 @@ LEGEND_SPEC = [
      "while, try, boolean operators). Exact for Python, heuristic elsewhere. Hard to test every path; split it."),
     ("imports", "Resolved imports -> utility lines from the selected building", "edges", "Structure",
      "Select a building and its dependencies are drawn as utility lines: blue to the files it imports, amber from "
-     "the files that import it, red for an import that breaks the layering. Only the selection is drawn, never the "
+     "the files that import it (including tests and vendored), red for an import that breaks the layering. Only the selection is drawn, never the "
      "whole graph, so a line can always be followed to its end. Resolution is best-effort (Python, relative JS/TS)."),
     ("instability", "Share of imports that point outward -> instability lens", "ratio", "Structure",
      "Instability is fan-out / (fan-in + fan-out): 0 is a foundation many files lean on and that should change "
@@ -159,7 +159,7 @@ LEGEND_SPEC = [
      "it per file; each folder's own value (Robert C. Martin's Ca / Ce) is in its inspector."),
     ("cohesion", "Imports that stay inside the folder -> district cohesion", "ratio", "Structure",
      "A district of strangers looks like a folder that never talks to itself because not one of the "
-     "imports between its own files is in the number: cohesion is the share of a folder's whole "
+     "design imports between its own files is in the number: cohesion is the share of a folder's whole design "
      "import traffic -- arriving, leaving, and passing between its own files -- that never crosses "
      "the district boundary. Near 1 the neighbourhood is internally wired; near 0 every one of its "
      "files depends on somewhere else, which makes it a split candidate: a namespace rather than a "
@@ -189,7 +189,7 @@ LEGEND_SPEC = [
     ("impact", "Transitive importers -> flood rings around the selected building", "files", "Structure",
      "Select a building and the files a change to it can reach are ringed on the ground like a flood map: deep blue "
      "for the files that import it directly, paler for each further hop. Its report counts every file and folder "
-     "downstream. The impact lens paints the blast radius of every file at once; foundations light up."),
+     "downstream (excluding tests and vendored). The impact lens paints the blast radius of every file at once; foundations light up."),
     ("main_sequence", "Abstractness vs instability -> zone of pain / uselessness", "distance", "Structure",
      "A folder is placed on Robert C. Martin's main sequence: abstractness (the share of its classes that are "
      "ABCs, Protocols, interfaces or traits) plus instability should be about 1. Concrete code that everything "
@@ -237,15 +237,16 @@ LEGEND_SPEC = [
      "without the history to judge it turns the row off rather than reporting a ratio out of one "
      "commit."),
     ("hubs", "Top 10% of both importers and imports -> steel collar", "edges", "Structure",
-     "A steel collar rings a hub: a file near the top of the repository both for how many files import it and "
-     "for how many it imports. The cut is over this repository's importable, non-test, non-vendored files, and "
+     "A steel collar rings a hub: a file near the top of the repository both for how many files import it "
+     "(fan-in counts including tests and vendored) and for how many it imports. The cut is over this repository's importable, non-test, non-vendored files, and "
      "it needs eight of them before a tenth means anything; under that the collar is decided by an absolute cut "
      "of three in and three out, and the report says which of the two answered. A change at a hub ripples up "
      "and down the import graph at once. Split it along its callers."),
     ("import_depth", "Colour: import depth and hubs", "hops", "Structure",
-     "A building is painted by how deep its own import chain goes: 0 is a foundation "
-     "nothing imports, and 5 is a module five imports from a way in. Depth is the "
-     "longest chain of resolved imports ending at this file, counted over the same "
+     "A building is painted by how deep its own import chain goes: 0 imports nothing, "
+     "and 5 imports something that itself is five imports from a way in. Depth is the "
+     "longest chain of resolved imports below it (following imports out, cycles "
+     "counted once), counted over the same "
      "resolved graph as the utility lines (Python, relative JS/TS), so a repository "
      "that resolves no imports reports every building as 0 rather than as deep, and "
      "the lens is turned off instead. The steel collar in the same lens is a file in "
@@ -285,7 +286,7 @@ LEGEND_SPEC = [
      "It is recomputed at the baseline the same way, so an arrow says which way a folder is going. The badge "
      "sits on the folder's name; the inspector says which signals cost the points."),
     ("plan_flows", "Heaviest folder imports -> arrows in the plan view", "edges", "Structure",
-     "In the plan view (P) the fifteen heaviest folder-to-folder imports are drawn as arrows on the map, thicker "
+     "In the plan view (P) the fifteen heaviest folder-to-folder design imports are drawn as arrows on the map, thicker "
      "for more imports, with every import that breaks the layering in red. Folder level and capped, so it reads "
      "as the shape of the architecture, not as a tangle of files."),
     ("timeline", "First commit dates -> the History slider", "days", "Construction & time",
@@ -2267,10 +2268,14 @@ FLAG2_SOLE_FLOOR = 1 << 2
 # the viewer reads it by name, not by index literal.
 INDEX_COLUMNS = [
     "id", "district", "archetype", "language", "ext", "name", "flags", "loc", "age", "heat", "path",
-    # Appended for the richer query tokens (owner:, cx>, fanin>, fanout>, delta>).
+    # Appended for the richer query tokens (owner:, cx>, fanin>, fanout>, delta>). `fanin` counts importers
+    # including tests and vendored (raw resolved specs); `imports:` is the deduped edge list over the
+    # same population.
     "owner", "cx", "fanin", "fanout", "delta",
     # Appended for the third layer and the deeper signals
-    # (impact>, fixes>, trend, todo>/debt>, depth>).
+    # (impact>, fixes>, trend, todo>/debt>, depth>). `impact` counts transitive dependents excluding
+    # tests and vendored as dependents; `depth` is the longest import chain below the file following
+    # imports out (0 imports nothing), over resolved imports excluding __init__ targets.
     "impact", "fixes", "trend", "debt", "depth",
     # Appended for the documented, ownership and symbol queries
     # (doc<, own>, gini>, bus>, commits>, churn>, revert>, instab>, cyc>,

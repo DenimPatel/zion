@@ -501,10 +501,10 @@ export const LENS_BANDS = {
     { label: 'unchanged', colour: DELTA_COLOURS.unchanged, test: () => true },
   ],
   impact: [
-    { label: 'reaches 50+ files', colour: 0x5b21b6, test: (b) => (b.impact || 0) >= 50 },
-    { label: '10–49 files', colour: 0x8b5cf6, test: (b) => (b.impact || 0) >= 10 },
-    { label: '1–9 files', colour: 0xc4b5fd, test: (b) => (b.impact || 0) >= 1 },
-    { label: 'nothing imports it', colour: 0x33363d, test: () => true },
+    { label: 'reaches 50+ files (excluding tests and vendored)', colour: 0x5b21b6, test: (b) => (b.impact || 0) >= 50 },
+    { label: '10–49 files (excluding tests and vendored)', colour: 0x8b5cf6, test: (b) => (b.impact || 0) >= 10 },
+    { label: '1–9 files (excluding tests and vendored)', colour: 0xc4b5fd, test: (b) => (b.impact || 0) >= 1 },
+    { label: 'nothing imports it (excluding tests and vendored)', colour: 0x33363d, test: () => true },
   ],
   trend: [
     { label: 'rising hotspot', colour: 0xff2d55, test: (b) => b.risingHotspot },
@@ -648,7 +648,7 @@ export const LENS_BANDS = {
       test: (b) => (b.centrality || 0) > 0,
     },
     {
-      label: 'imports nothing and nothing imports it',
+      label: 'centrality 0 — lowest in its ranking (non-code files are never ranked)',
       from: 0x2a2c31,
       to: 0x8fd6ff,
       grade: () => 0,

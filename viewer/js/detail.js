@@ -180,7 +180,7 @@ export async function renderBuilding(source, id) {
   if (flags.centrality) {
     rows.push(['centrality', `${Math.round((building.centrality || 0) * 100)}th percentile`]);
     rows.push(['downtown', building.downtown ? 'yes' : 'no']);
-    rows.push(['imported by', `${building.importInDegree || 0} other file(s) (best-effort)`]);
+    rows.push(['imported by', `${building.importInDegree || 0} other file(s) (including tests and vendored, best-effort)`]);
   }
   if (flags.authorship) {
     rows.push(['bus factor', building.busFactor
@@ -192,7 +192,7 @@ export async function renderBuilding(source, id) {
   if (flags.hotspots && building.isHotspot) rows.push(['hotspot', `#${building.hotspotRank} (frequent change × size)`]);
   if (building.oversized) rows.push(['oversized', `top ${Math.max(1, Math.round((1 - (building.sizePct || 0)) * 100))}% by lines`]);
   if (flags.imports && building.cycle) rows.push(['import cycle', `${building.cycleSize} files`]);
-  if (flags.imports && building.orphan) rows.push(['possible dead code', 'not imported, untouched 6+ months']);
+  if (flags.imports && building.orphan) rows.push(['possible dead code', 'not imported (including tests and vendored), untouched 6+ months']);
   if (flags.authorship && building.author >= 0) {
     rows.push(['author', source.s(building.author)]);
     rows.push(['ownership', `${Math.round((building.ownership || 0) * 100)}% of lines`]);
@@ -214,7 +214,7 @@ export async function renderBuilding(source, id) {
     } (0.00 would be perfectly even; 1.00 is one author)`]);
   }
   if (flags.age && flags.imports && flags.tests && building.zombie) {
-    rows.push(['zombie', 'yes — in the oldest quarter of this repository’s life, nothing imports it, no test covers it and nothing starts there. All four together is a file kept out of habit']);
+    rows.push(['zombie', 'yes — in the oldest quarter of this repository’s life, nothing imports it (excluding tests and vendored), no test covers it and nothing starts there. All four together is a file kept out of habit']);
   }
   // More than one commit, or the ratio is structurally zero rather than measured.
   if (flags.defects && building.commits > 1) {
@@ -225,7 +225,7 @@ export async function renderBuilding(source, id) {
     rows.push(['CODEOWNERS', `${declared}${building.ownerDrift ? ' (drifted: they did not write it)' : ''}`]);
   }
   if (flags.imports) {
-    rows.push(['imports', `${building.importsOut || 0} file(s) out, ${building.importInDegree || 0} in`]);
+    rows.push(['imports', `${building.importsOut || 0} file(s) out, ${building.importInDegree || 0} in (including tests and vendored)`]);
     if (building.instability >= 0) rows.push(['instability', building.instability.toFixed(2)]);
     if (flags.layering && building.violations) rows.push(['layering violations', String(building.violations)]);
   }
@@ -382,17 +382,17 @@ export async function renderDistrict(source, id) {
   if (flags.age) rows.push(['new files', `${district.newFiles || 0} of ${district.buildings}`]);
   if (flags.centrality) rows.push(['central business district', district.isCbd ? 'yes' : 'no']);
   if (flags.imports) {
-    rows.push(['afferent coupling (Ca)', `${district.ca || 0} file(s) elsewhere import something here`]);
-    rows.push(['efferent coupling (Ce)', `${district.ce || 0} file(s) here import something elsewhere`]);
+    rows.push(['afferent coupling (Ca)', `${district.ca || 0} file(s) elsewhere import something here (design imports)`]);
+    rows.push(['efferent coupling (Ce)', `${district.ce || 0} file(s) here import something elsewhere (design imports)`]);
     if (district.instability >= 0) rows.push(['instability Ce/(Ca+Ce)', district.instability.toFixed(2)]);
     // Cohesion answers a different question from coupling, and the difference is
     // the useful part: coupling says how busy the boundary is, cohesion says how
     // much of that traffic stays inside. A folder with high coupling and low
     // cohesion is a namespace, not a module, and that is a split candidate.
     if (district.cohesion === -1) {
-      rows.push(['cohesion', 'an island — nothing imports this folder and it imports nothing']);
+      rows.push(['cohesion', 'an island — nothing imports this folder and it imports nothing (design imports, excluding tests and vendored)']);
     } else if (district.cohesion >= 0) {
-      rows.push(['cohesion', `${Math.round(district.cohesion * 100)}% of the imports touching this folder stay inside it` +
+      rows.push(['cohesion', `${Math.round(district.cohesion * 100)}% of the design imports touching this folder stay inside it (excluding tests and vendored)` +
         (district.cohesion < 0.3 ? ' — a split candidate: the folder name promises a cohesion the code does not have' : '')]);
     }
     const sccs = (source.manifest.dependencies || {}).sccs || [];

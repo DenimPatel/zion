@@ -1473,14 +1473,15 @@ def design_edges(files) -> list[tuple[str, str]]:
 # it is applying and which it is not.
 IMPORT_GRAPH_VIEWS = {
     "cycles": "health.finalize_health -- cycle_graph: every file, no re-export hop",
-    "blast radius": "health._finalize_impact -- dependent_graph: design files, no self-edge",
+    "blast radius": "health._finalize_impact -- dependent_graph: design files, no self-edge; dependents excluding tests and vendored, unlike fan-in which counts importers including tests and vendored",
     "folder Ca/Ce and the matrix": "architecture.finalize_architecture -- design_edges: design files, no re-export hop",
     "hidden coupling": "architecture._hidden_coupling -- import_edges: the raw lists, no predicate at all",
 }
 
 IMPORT_GRAPH_NOTE = (
     "Import edges come from one resolved graph: the design views (folder Ca/Ce, the folder matrix, a file's "
-    "blast radius) drop spec files and vendored blobs, and the cycle lens additionally drops a package "
+    "blast radius) drop spec files and vendored blobs, while fan-in counts importers including tests and vendored "
+    "and impact counts dependents excluding tests and vendored, and the cycle lens additionally drops a package "
     "__init__ re-export hop, so a pair the cycle detector calls a cycle can be missing from the fan-in numbers."
 )
 

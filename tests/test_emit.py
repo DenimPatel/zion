@@ -176,9 +176,11 @@ class SingleBuildTests(TempRepoCase):
     """
 
     # sha256 of the canonical form above, for the `_carry_repo` fixture at
-    # district_depth=1. Pinned at a083852 (pre-change) and unchanged after.
+    # district_depth=1. Re-pinned deliberately in #166: 9 legend descriptions
+    # + 2 flags.notes population sentences + stringTable.bytes only (proven
+    # by substitution back to the pre-#166 digest); no number moved.
     FIXTURE_MANIFEST_DIGEST = (
-        "e013927f2e6b2b01f72d2894d70f63a861ae2b13d4d4a213465c3aacaa4741a1"
+        "cee83c3866f45b228dcfeb78914de4ef77206132d3bb4a4c3c2e59363f7a18cb"
     )
 
     @staticmethod

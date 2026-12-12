@@ -174,13 +174,13 @@ Everything in the city is one of these, and nothing is decoration.
 | the selected building's co-change partners | teal rings on the ground |
 | the selected folder's imports and co-change with other folders | arcs between districts, as thick as the relationship |
 | first commit dates | the History slider rebuilds the city as it stood on any day |
-| **blast radius**: every file that transitively imports the selected one | a flood map on the ground: deepest violet one hop away, paler per hop |
+| **blast radius**: every file that transitively imports the selected one (excluding tests and vendored) | a flood map on the ground: deepest violet one hop away, paler per hop |
 | **bug-prone**: commits whose subject says they fix it (fix, bug, hotfix, regression), top 5% | smoke rising off the roof |
 | **debt markers**: TODO / FIXME / HACK / XXX in comments | potholes ringed in hazard yellow behind the plot, one per few markers — the canonical form; a yellow tag on the facade per marker (up to five) is the secondary, countable one; a low haze over the whole plot, its spread and height growing with the count, is the form that reads from the air |
 | **building codes**: a limit declared under `codes` in `.zion/rules.json` is broken | an orange code notice at the back corner |
 | **revert-heavy**: a quarter or more of a file's commits took the change back, over at least three of them | a **hook block and counterweight** on the roof, cool iron at a couple of reverts and hot red at a quarter of them. The exact inverse of smoke: churn says a file changes, this says some of that changing was wrong |
-| **hub**: top tenth of the repository both for how many files import it and for how many it imports | a **steel collar** round the building — a change at a hub ripples up and down the import graph at once |
-| how deep a file's own import chain goes: the longest chain of resolved imports ending at it, 0 a foundation nothing imports, 5 a module five imports from a way in | the **depth lens** in the Filter tab paints it, its top band the hub collar; a repository that resolves no imports turns the lens off instead of calling every building deep |
+| **hub**: top tenth over importable, non-test, non-vendored files both for how many files import it (including tests and vendored) and for how many it imports, at 3+ each way | a **steel collar** round the building — a change at a hub ripples up and down the import graph at once |
+| how deep a file's own import chain goes: the longest chain of resolved imports below it following imports out, 0 imports nothing, 5 imports something five imports from a way in | the **depth lens** in the Filter tab paints it, its top band the hub collar; a repository that resolves no imports turns the lens off instead of calling every building deep |
 | last quarter's commits against the quarter before: rising, steady or cooling | the **trend lens** and `is:rising` / `is:cooling` in the Filter tab — a hotspot that is rising is the refactor that gets dearer every week |
 | two files in different folders that change in the same commits at least half the time although neither imports the other | **dashed violet arcs** from the selected building to its partners — the dependency is real (a format, a protocol, a copy) but the code does not say so |
 | two files that share a long run of near-identical code, fingerprinted over the normalised source so renames and reformatting still match | **cyan twin links** from the selected building — a fix made in one twin is easily missed in the other |
@@ -486,7 +486,7 @@ cluster, whether each part's abstraction fits its role, what the repository
 leans on from outside, and which way it is heading over many builds.
 
 **Blast radius.** Every file carries its *impact*: how many files import it,
-directly or through others (tests left out), and from how many folders. Select
+directly or through others (excluding tests and vendored), and from how many folders. Select
 a building and they are drawn as a flood map on the ground, deepest violet one
 hop away and paler for each further hop. The *impact* lens paints every file at
 once, so foundations light up; `impact>20` finds them. The count is exact: one
@@ -574,11 +574,11 @@ before. A hotspot that is *rising* is the refactor that gets dearer every week,
 and gets its own Health list, filter word (`is:rising`) and lens band.
 `is:warming` / `is:cooling` find the rest.
 
-**Hubs and import depth.** A file in the top tenth both for how many files
-import it and for how many it imports wears a **steel collar**: a change there
-ripples both ways. Every file also gets its **import depth** — the longest chain
-of imports below it, with cycles collapsed to one step — in its inspector, the
-`depth>` filter word and the depth lens.
+**Hubs and import depth.**  A file in the top tenth (over importable, non-test, non-vendored files, at 3+
+each way; fan-in counts including tests and vendored) both for how many files import it and for how many
+it imports wears a **steel collar**: a change there ripples both ways. Every file also gets its **import
+depth** — the longest chain of imports below it following imports out (0 imports nothing), with cycles
+collapsed to one step — in its inspector, the `depth>` filter word and the depth lens.
 
 **Hidden coupling.** Two files in *different* folders that change in the same
 commits at least half the time although neither imports the other. The
@@ -1285,7 +1285,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **806 tests across 28 modules** as of this revision, all green.
+The suite is **814 tests across 28 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1638,7 +1638,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   806 stdlib tests + committed fixture repositories
+tests/                   814 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results

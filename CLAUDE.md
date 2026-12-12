@@ -43,7 +43,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (806 tests in 28 modules, stdlib only, no test runner dependency):
+Tests (814 tests in 28 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -211,10 +211,10 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
 - `health.py` — the architect's signals, from numbers `metrics.py` already has: first/last author, bus
   factor, owner-inactive knowledge risk, hotspots (commit frequency × size), oversized files, orphan
   candidates and import cycles (iterative Tarjan), blast radius (`impact`: exact transitive importers via SCC
-  condensation + int bitsets — never a per-file BFS, which is quadratic on a long chain), bug-prone files (fix
+  condensation + int bitsets, excluding tests and vendored as dependents — never a per-file BFS, which is quadratic on a long chain), bug-prone files (fix
   commits) and debt markers (TODO/FIXME/HACK/XXX, counted by the parsers inside comments only). Also the deeper
   signals: defect-prone files (share of commits whose subject matches `gitmeta.FIX_RE`), trend (last quarter vs
-  the one before, rising hotspots), hubs (top decile fan-in *and* fan-out), import depth (longest chain on the
+  the one before, rising hotspots), hubs (top decile fan-in *and* fan-out over importable non-test non-vendored files, 3+ each way; fan-in counts including tests and vendored), import depth (longest import chain below the file following imports out — 0 imports nothing — on the
   cycle-collapsed graph, iterative). Each gated on its own flag (`hotspots`, `knowledge`, `imports`, `defects`,
   `trend`, `hubs`, `debt`); vendored paths are excluded.
 - `clones.py` — clone twins: `parse_text` fingerprints code (normalised lines, winnowed k-grams) into

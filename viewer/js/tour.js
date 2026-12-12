@@ -277,7 +277,7 @@ CityHall.prototype._orientation = function _orientation(o, s) {
     this._buildingTable(entries, [
       { label: 'file', path: true },
       { label: 'size', value: (row, col) => `${(row[col.loc] || 0).toLocaleString()} ${row[col.archetype] === 'silo' ? 'rows' : 'lines'}` },
-      { label: 'imported by', value: (row, col) => String(row[col.fanin] || 0) },
+      { label: 'imported by (including tests and vendored)', value: (row, col) => String(row[col.fanin] || 0) },
       { label: 'documented', value: (row, col) => `${Math.round((row[col.doc] || 0) * 100)}%` },
     ]);
   }
@@ -812,7 +812,7 @@ function spotlightTable(rows, col, s) {
     const add = (weight, clause) => why.push({ weight, clause });
     if (flags & FLAG_BITS.codes) add(5, 'it breaks a declared building code');
     if (flags & FLAG_BITS.untestedrisk) add(4, 'it is risky and covered by no test');
-    if (flags2 & FLAG_BITS2.zombie) add(3, 'it is dead weight: old, imported by nobody, covered by no test');
+    if (flags2 & FLAG_BITS2.zombie) add(3, 'it is dead weight: old, imported by nobody (excluding tests and vendored), covered by no test');
     const fixes = Number(row[col.fixes]) || 0;
     // "3 fix commits say they are fixing it" is the claim; a count of one does
     // not get to say "commits", and a single fix on a file with no other history
@@ -820,7 +820,7 @@ function spotlightTable(rows, col, s) {
     if (fixes > 1) add(3, `${files(fixes, 'fix commit')} say they are fixing it`);
     else if (fixes === 1) add(3, 'its one commit so far is a fix');
     const impact = Number(row[col.impact]) || 0;
-    if (impact > 0) add(2, `a change here reaches ${files(impact, 'file')}`);
+    if (impact > 0) add(2, `a change here reaches ${files(impact, 'file')} (excluding tests and vendored)`);
     if (flags2 & FLAG_BITS2.revertheavy) {
       add(2, `${Math.round((Number(row[col.revert]) || 0) * 100)}% of its history was taken back`);
     }
@@ -891,11 +891,11 @@ function districtCaption(district, s, spot) {
     claims.push(`${files(district.hotspots, 'hotspot')} — big, and changing faster than anything else around ${district.hotspots === 1 ? 'it' : 'them'}`);
   }
   if (district.cohesion === -1) {
-    claims.push('an island: nothing imports it and it imports nothing');
+    claims.push('an island: nothing imports it and it imports nothing (design imports, excluding tests and vendored)');
   } else if (district.cohesion >= 0 && district.cohesion < 0.3) {
     const share = Math.round(district.cohesion * 100);
     claims.push(
-      `barely wired to itself — ${share < 1 ? 'almost none' : `only ${share}%`} of the imports touching this folder stay inside it, which is what a folder that wants splitting looks like`
+      `barely wired to itself — ${share < 1 ? 'almost none' : `only ${share}%`} of the design imports touching this folder stay inside it (excluding tests and vendored), which is what a folder that wants splitting looks like`
     );
   }
   if (district.untestedRisk) {

@@ -8,13 +8,13 @@ import subprocess
 import unittest
 from types import SimpleNamespace
 
-from support import TempRepoCase, git_commit, read_json
+from support import ROOT, TempRepoCase, git_commit, read_json
 
 from analyzer.health import (
     TREND_WINDOW_DAYS, _finalize_age_impact, _is_code, _unfilled_trend_bucket, bus_factor, is_vendored,
     review, strongly_connected,
 )
-from analyzer.report import build_report
+from analyzer.report import build_report, render_markdown
 
 _EPOCH = datetime.datetime(2024, 1, 1, 10, 0, 0, tzinfo=datetime.timezone.utc)
 
@@ -335,7 +335,7 @@ class PopulationTests(TempRepoCase):
         self.assertEqual(listed["impact"], ["lib.py", "vendor/thing.py"])
         rep = build_report(analysis, layout)
         self.assertEqual(sorted(row["path"] for row in rep["impact"]), sorted(listed["impact"]))
-        self.assertTrue(listed["populations"]["impact"].endswith("(vendored included)"))
+        self.assertTrue(listed["populations"]["impact"].endswith("dependents counted excluding tests and vendored"))
 
 
 class FloorRiskTests(TempRepoCase):
@@ -463,6 +463,172 @@ class DegenerateRepoTests(TempRepoCase):
         legend = {e["id"]: e["enabled"] for e in manifest["legend"]}
         self.assertFalse(legend["hotspots"])
         self.assertFalse(legend["knowledge"])
+
+
+class ImportPopulationLabelTests(TempRepoCase):
+    """Fan-in counts tests+vendored importers; impact excludes them (#133/#166).
+
+    Each case anchors a user-facing string (unique anchor) and requires its
+    population phrase within a window of that same string. File-level presence
+    is not enough: a phrase elsewhere in the file must not satisfy a site
+    (Lesson #9). Stripping one phrase must redden exactly its anchor.
+    """
+
+    def _read(self, rel):
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    def _window(self, text, anchor):
+        i = text.find(anchor)
+        self.assertGreaterEqual(i, 0, "anchor not found: %r" % anchor[:60])
+        return text[max(0, i - 80): i + 500]
+
+    def test_fixture_fanin_and_impact_hand_table(self):
+        repo = self.scratch()
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        _write(repo, "pkg/__init__.py", "")
+        _write(repo, "pkg/core.py", "def core():\n    return 1\n")
+        _write(repo, "pkg/util.py", "from pkg.core import core\n\ndef util():\n    return core()\n")
+        _write(repo, "tests/test_core.py", "from pkg.core import core\n\ndef test_core():\n    assert core() == 1\n")
+        _write(repo, "vendor/blob.py", "from pkg.core import core\n\ndef blob():\n    return core()\n")
+        git_commit(repo, "initial")
+        analysis, _layout, _result = self.build_city(repo)
+        by_rel = {f.rel: f for f in analysis.files}
+        # Hand table: util (design) counts in both; test and vendored count
+        # only in fan-in (raw resolved specs, no eligibility filter).
+        self.assertEqual(by_rel["pkg/core.py"].import_in_degree, 3)
+        self.assertEqual(by_rel["pkg/core.py"].impact, 1)
+        self.assertEqual(by_rel["pkg/core.py"].impact_folders, 1)
+
+    def test_report_sites_state_both_populations(self):
+        repo = self.scratch()
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        _write(repo, "pkg/__init__.py", "")
+        _write(repo, "pkg/core.py", "def core():\n    return 1\n")
+        _write(repo, "pkg/util.py", "from pkg.core import core\n\ndef util():\n    return core()\n")
+        _write(repo, "tests/test_core.py", "from pkg.core import core\n\ndef test_core():\n    assert core() == 1\n")
+        _write(repo, "vendor/blob.py", "from pkg.core import core\n\ndef blob():\n    return core()\n")
+        git_commit(repo, "initial")
+        analysis, _layout, _result = self.build_city(repo)
+        report = build_report(analysis, _layout)
+        md = render_markdown(report)
+        self.assertIn("excluding tests and vendored", self._window(md, "Blast radius"))
+        self.assertIn("(excluding tests and vendored dependents)", md)
+        self.assertIn("including tests and vendored", self._window(md, "## Hubs"))
+        self.assertIn("populationName", report["populations"]["hubs"])
+        self.assertIn("including tests and vendored", report["populations"]["hubs"]["populationName"])
+        self.assertEqual(report["populations"]["fanin"], "importers including tests and vendored")
+        self.assertEqual(report["populations"]["impact"], "transitive dependents excluding tests and vendored")
+
+    def test_review_and_notes_state_both_populations(self):
+        text_health = self._read("analyzer/health.py")
+        self.assertIn("dependents counted excluding tests and vendored", text_health)
+        self.assertIn("that fan-in counts including tests and vendored", text_health)
+        self.assertIn("dependents", self._window(text_health, '"impact": "every non-test file'))
+        self.assertNotIn('"impact": "every non-test file something transitively imports (vendored included)"', text_health)
+        notes = self._read("analyzer/metrics.py")
+        self.assertIn("fan-in counts importers including tests and vendored", notes)
+
+    def test_viewer_fanin_and_impact_sites(self):
+        cases = [
+            ("viewer/js/inspector.js", "'Imports',", "including tests and vendored"),
+            ("viewer/js/inspector.js", "'Blast radius',", "excluding tests and vendored"),
+            ("viewer/js/inspector.js", "Wide blast radius on moving ground.", "excluding tests and vendored"),
+            ("viewer/js/inspector.js", "'Foundation.'", "excluding tests and vendored"),
+            ("viewer/js/inspector.js", "reached by many other files", "excluding tests and vendored"),
+            ("viewer/js/inspector.js", "reached by the most files", "including tests and vendored"),
+            ("viewer/js/inspector.js", "'Imported by',", "including tests and vendored"),
+            ("viewer/js/detail.js", "['imported by',", "including tests and vendored"),
+            ("viewer/js/detail.js", "['imports',", "including tests and vendored"),
+            ("viewer/js/facets.js", "fanin: 'files that import this one", "including tests and vendored"),
+            ("viewer/js/facets.js", "impact: 'transitive importers", "excluding tests and vendored"),
+            ("viewer/js/main.js", "briefItem(id, 'reached by the most files", "including tests and vendored"),
+            ("viewer/js/main.js", "with a blast radius", "excluding tests and vendored"),
+            ("viewer/js/main.js", "column: 'fanin', label:", "including tests and vendored"),
+            ("viewer/js/main.js", "column: 'impact', label:", "excluding tests and vendored"),
+            ("viewer/js/main.js", "name.textContent = 'blast radius", "excluding tests and vendored"),
+            ("viewer/js/main.js", "impact: 'blast radius (flood map:", "excluding tests and vendored"),
+            ("viewer/js/main.js", "short: 'Flood map", "excluding tests and vendored"),
+            ("viewer/js/tour.js", "a change here reaches ${files(impact", "excluding tests and vendored"),
+            ("viewer/js/tour.js", "label: 'imported by (including", "including tests and vendored"),
+            ("viewer/js/city.js", "nothing imports it", "excluding tests and vendored"),
+            ("viewer/index.html", "blast radius (files a change reaches", "excluding tests and vendored"),
+        ]
+        for rel, anchor, phrase in cases:
+            with self.subTest(site=rel + " " + anchor[:40]):
+                self.assertIn(phrase, self._window(self._read(rel), anchor))
+
+    def test_viewer_zombie_and_orphan_sites(self):
+        cases = [
+            ("viewer/js/inspector.js", "Zombie', 'old, nothing imports it", "excluding tests and vendored"),
+            ("viewer/js/inspector.js", "all four halves of the rule are true at once -- oldest quarter", "excluding tests and vendored"),
+            ("viewer/js/inspector.js", "Boarded up', 'nothing imports it", "including tests and vendored"),
+            ("viewer/js/inspector.js", "Possibly dead code.',", "including tests and vendored"),
+            ("viewer/js/inspector.js", "'Possible dead code', String(sum('orphans'))", "including tests and vendored"),
+            ("viewer/js/main.js", "it is dead weight: old, imported by nobody", "excluding tests and vendored"),
+            ("viewer/js/main.js", "orphans', title: 'Possible dead code'", "including tests and vendored"),
+            ("viewer/js/tour.js", "it is dead weight: old, imported by nobody", "excluding tests and vendored"),
+            ("viewer/js/detail.js", "['zombie', 'yes", "excluding tests and vendored"),
+            ("viewer/js/detail.js", "['possible dead code',", "including tests and vendored"),
+            ("viewer/js/facets.js", "'is:zombie':", "excluding tests and vendored"),
+            ("viewer/js/facets.js", "'is:orphan':", "including tests and vendored"),
+        ]
+        for rel, anchor, phrase in cases:
+            with self.subTest(site=rel + " " + anchor[:40]):
+                self.assertIn(phrase, self._window(self._read(rel), anchor))
+
+    def test_viewer_downtown_zero_band_is_true(self):
+        city = self._read("viewer/js/city.js")
+        win = self._window(city, "label: 'centrality 0")
+        # The band is centrality==0 for any reason (catch-all test:()=>true):
+        # non-code files are never ranked, so isolation must not be claimed.
+        self.assertIn("centrality 0", win)
+        self.assertIn("never ranked", win)
+        self.assertNotIn("'imports nothing and nothing imports it'", city)
+        facets = self._read("viewer/js/facets.js")
+        self.assertIn("ranked code files", self._window(facets, "'is:downtown':"))
+        inspector = self._read("viewer/js/inspector.js")
+        self.assertIn("ranked code files", self._window(inspector, "Antenna & glass"))
+
+    def test_emit_depth_direction_and_legends(self):
+        with open(os.path.join(ROOT, "analyzer/emit.py"), encoding="utf-8") as fh:
+            emit_src = fh.read()
+        depth = self._window(emit_src, '("import_depth"')
+        self.assertIn("0 imports nothing", depth)
+        self.assertNotIn("0 is a foundation", depth)
+        downtown = self._window(emit_src, '("downtown", "Co-change')
+        self.assertIn("ranked code files", downtown)
+        zombie = self._window(emit_src, '("zombie",')
+        self.assertIn("excluding tests and vendored", zombie)
+        cohesion = self._window(emit_src, '("cohesion",')
+        self.assertIn("design imports", cohesion)
+        orphans = self._window(emit_src, '("orphans",')
+        self.assertIn("including tests and vendored", orphans)
+        impact = self._window(emit_src, '("impact",')
+        self.assertIn("excluding tests and vendored", impact)
+        imports_leg = self._window(emit_src, '("imports",')
+        self.assertIn("including tests and vendored", imports_leg)
+
+    def test_underlying_directory_surfaces(self):
+        # Interiors (detail.html) read the same inspector/detail code; pin the
+        # remaining grammar surfaces: hubs, CaCe, cohesion share, relationship.
+        insp = self._read("viewer/js/inspector.js")
+        self.assertIn("top tenth both for importers and for imports", insp)
+        self.assertIn("importable, non-test, non-vendored", self._window(insp, "top tenth both for importers"))
+        self.assertIn("3+ importers and 3+ imports", self._window(insp, "top tenth both for importers"))
+        self.assertIn("design imports", self._window(insp, "files elsewhere that import something here"))
+        self.assertIn("excluding tests and vendored", self._window(insp, "Imports in (design, excluding"))
+        self.assertIn("design imports", self._window(insp, "of the design imports touching these folders stay inside"))
+        detail = self._read("viewer/js/detail.js")
+        self.assertIn("design imports", self._window(detail, "afferent coupling (Ca)"))
+        self.assertIn("design imports", self._window(detail, "of the design imports touching this folder stay inside"))
+        facets = self._read("viewer/js/facets.js")
+        self.assertIn("importable, non-test, non-vendored", self._window(facets, "'is:hub':"))
+        main = self._read("viewer/js/main.js")
+        win = self._window(main, "Nothing in this repository reaches it")
+        self.assertIn("summary.kind === 'building'", main[main.find("Nothing in this repository reaches it") - 400: main.find("Nothing in this repository reaches it") + 400])
 
 
 if __name__ == "__main__":
