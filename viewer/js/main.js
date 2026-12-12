@@ -292,7 +292,7 @@ const LEGEND_KEYS = {
   untested: { kind: 'mesh', target: 'traffic-cones', short: 'Traffic cones — untested risk', colour: 0xff6a1a, query: 'is:untestedrisk' },
   complexity: { kind: 'mesh', target: 'cross-bracing', short: 'Cross-bracing — branch-heavy', colour: 0xb8c2cc, query: 'is:braced' },
   imports: { kind: 'overlay', target: 'import-lines', short: 'Utility lines — imports', colour: LINK_COLOURS.out, query: 'fanout>0' },
-  impact: { kind: 'overlay', target: 'impact-rings', short: 'Flood map — blast radius', colour: IMPACT_COLOURS[0], query: 'impact>0' },
+  impact: { kind: 'overlay', target: 'impact-rings', short: 'Flood map — blast radius (excluding tests and vendored)', colour: IMPACT_COLOURS[0], query: 'impact>0' },
   main_sequence: { kind: null, short: 'Main sequence', colour: 0xc77dff, reason: 'folder inspector and City Hall', query: 'zone:pain OR zone:useless' },
   // The quay is furniture, always built, and now switchable like every other
   // drawn layer. A row that said "always" while its crates and gantries stood
@@ -687,7 +687,7 @@ function disabledReason(id) {
   if (id === 'main_sequence') return 'No folder has both classes and imports in or out, so none can be placed on the main sequence.';
   if (id === 'bugprone') return 'No file has enough commits that say they fix it.';
   if (id === 'delta') return 'No baseline yet: build again after the repository changes, or build with --compare REV.';
-  if (id === 'hubs') return 'No file is both widely imported and a heavy importer.';
+  if (id === 'hubs') return 'No file is both widely imported (including tests and vendored) and a heavy importer.';
   if (id === 'debt') return 'No TODO, FIXME, HACK or XXX comments in this repository\'s own code.';
   if (id === 'clones') return 'No two files share a long copied block.';
   if (id === 'hiddenCoupling' || id === 'hidden_coupling') return 'Every pair that changes together across folders also imports one way or the other.';
@@ -1066,7 +1066,7 @@ function renderOrientation() {
   const heaviest = brief.heaviest || [];
   if (entries.length || heaviest.length) {
     node.append(briefLabel('Where to start'));
-    const rows = entries.slice(0, 6).map((id) => briefItem(id, 'reached by the most files'));
+    const rows = entries.slice(0, 6).map((id) => briefItem(id, 'reached by the most files (including tests and vendored importers)'));
     for (const id of heaviest.slice(0, 4)) {
       if (entries.includes(id)) continue;
       rows.push(briefItem(id, 'the biggest file here'));
@@ -1228,7 +1228,7 @@ const HEALTH_SECTIONS = [
   },
   {
     id: 'orphans', title: 'Possible dead code', colour: HEALTH_COLOURS.orphan, flag: 'imports',
-    text: 'Nothing imports these and they have not changed in six months. Best-effort: verify before deleting.',
+    text: 'Nothing imports these (including tests and vendored) and they have not changed in six months. Best-effort: verify before deleting.',
   },
   {
     id: 'violations', title: 'Layering violations', colour: HEALTH_COLOURS.violation, flag: 'layering',
@@ -1248,7 +1248,7 @@ const HEALTH_SECTIONS = [
   },
   {
     id: 'impact', title: 'Widest blast radius', colour: IMPACT_COLOURS[0], flag: 'imports', column: 'impact', unit: 'files',
-    text: 'A change here reaches the most files: everything that imports it, directly or through others. Select one to see the flood map.',
+    text: 'A change here reaches the most files: everything that imports it, directly or through others (excluding tests and vendored). Select one to see the flood map.',
   },
   {
     id: 'bugprone', title: 'Bug-prone', colour: HEALTH_COLOURS.bugprone, flag: 'defects', column: 'fixes', unit: 'fixes',
@@ -1601,7 +1601,7 @@ const SCOPED_ROWS = [
   ['cycles', 'Import cycles'], ['knowledge', 'Knowledge risk'], ['violations', 'Layering violations'],
   ['untested', 'Untested risk'], ['bugprone', 'Bug-prone'], ['defects', 'Defect-prone'],
   ['rising', 'Rising hotspots'], ['hubs', 'Hubs'], ['codes', 'Code breaches'], ['drift', 'CODEOWNERS drift'],
-  ['reach', 'Reachable by an import'], ['markers', 'Debt markers'], ['fixes', 'Fix commits'],
+  ['reach', 'Reachable by an import (excluding tests and vendored dependents)'], ['markers', 'Debt markers'], ['fixes', 'Fix commits'],
   ['loc', 'Logical lines'], ['rows', 'Data rows'], ['files', 'Files'],
 ];
 
@@ -1908,9 +1908,9 @@ const WORKLIST_TERMS = [
   { id: 'bugprone', label: 'bug-prone', weight: 3, column: 'fixes',
     phrase: (n) => `${files(n, 'fix commit')} say they are fixing it` },
   { id: 'impact', label: 'blast radius', weight: 2, column: 'impact',
-    phrase: (n) => `a change here reaches ${files(n, 'file')}` },
+    phrase: (n) => `a change here reaches ${files(n, 'file')} (excluding tests and vendored)` },
   { id: 'zombie', label: 'zombie', weight: 2, bit2: 'zombie',
-    phrase: () => 'it is dead weight: old, imported by nobody, covered by no test' },
+    phrase: () => 'it is dead weight: old, imported by nobody (excluding tests and vendored), covered by no test' },
   { id: 'reverts', label: 'reverts', weight: 2, column: 'revert', scale: 4,
     phrase: (ratio) => `${Math.round((ratio || 0) * 100)}% of its history was taken back` },
   { id: 'grade', label: 'grade loss', weight: 1, grade: true, phrase: () => 'its folder lost grade points to this' },
@@ -2034,7 +2034,7 @@ function renderWorklistCard(manifest) {
     `${(totals.codes || 0)} code breaches`,
     `${(totals.untested || 0)} untested risk`,
     `${(totals.bugprone || 0)} bug-prone`,
-    `${(totals.impact || 0)} with a blast radius`,
+    `${(totals.impact || 0)} with a blast radius (excluding tests and vendored dependents)`,
     `${(totals.hotspots || 0)} hotspots`,
   ];
   text.textContent =
@@ -2723,6 +2723,18 @@ function disposeGroup(group) {
     // rebuild that did not dispose it here stranded it -- once per mesh, per
     // rebuild, and a tour rebuilds about 1.7 times a second.
     if (node.customDepthMaterial) node.customDepthMaterial.dispose();
+    // An InstancedMesh owns two GL buffers that hang off the mesh, not off its
+    // geometry: `instanceMatrix` (and `instanceColor` when set). Geometry
+    // disposal above frees the shared attributes; these live on the mesh, so
+    // without this call they are stranded once per mesh per rebuild -- the GL
+    // buffers stay live (three r160's WebGLAttributes keys them in a WeakMap
+    // whose only explicit release is this dispose event -> `gl.deleteBuffer`)
+    // until the JS wrappers happen to be collected. `dispose()` only
+    // dispatches that event; it does not touch `node.geometry`, so the
+    // page-lifetime MASSING_CACHE bases are never reached through it (city.js
+    // clones per mesh and disposes the clones via the geometry path above).
+    // Order vs. geometry disposal does not matter: disjoint resources.
+    if (node.isInstancedMesh) node.dispose();
   });
 }
 
@@ -3232,9 +3244,9 @@ const HISTOGRAM_DIMENSIONS = [
   { column: 'loc', label: 'size', group: 'How big' },
   { column: 'depth', label: 'import depth', group: 'How big' },
   { column: 'age', label: 'age', group: 'How old' },
-  { column: 'fanin', label: 'imported by', group: 'How central' },
+  { column: 'fanin', label: 'imported by (including tests and vendored)', group: 'How central' },
   { column: 'fanout', label: 'imports', group: 'How central' },
-  { column: 'impact', label: 'blast radius', group: 'How central' },
+  { column: 'impact', label: 'blast radius (excluding tests and vendored)', group: 'How central' },
   { column: 'fixes', label: 'fix commits', group: 'How much it hurts' },
   { column: 'debt', label: 'debt markers', group: 'How much it hurts' },
   { column: 'cx', label: 'branchiest function', group: 'How much it hurts' },
@@ -3828,11 +3840,11 @@ async function updateSelection(selection) {
 }
 
 const RELATIONSHIP_NAMES = {
-  out: 'imports out',
+  out: 'imports out (building: including tests and vendored; folder: design imports)',
   in: 'imported by',
   violation: 'against the layering',
   cochange: 'changes together',
-  impact: 'blast radius',
+  impact: 'blast radius (flood map: excluding tests; analyzer count excluding tests and vendored)',
   hidden: 'hidden coupling',
   clone: 'copied code',
 };
@@ -3868,7 +3880,9 @@ function renderRelationshipKey() {
   if (!drawn.length) {
     const none = document.createElement('p');
     none.className = 'rel-empty';
-    none.textContent = 'Nothing in this repository reaches it, and it reaches nothing.';
+    none.textContent = summary.kind === 'building'
+      ? 'Nothing in this repository reaches it, and it reaches nothing (resolved imports, including tests and vendored).'
+      : 'Nothing across a folder boundary reaches it, and it reaches nothing across one (design imports between folders, excluding tests and vendored; internal traffic excluded).';
     node.append(none);
   }
   for (const type of drawn) {
@@ -3908,11 +3922,11 @@ function renderRelationshipKey() {
     chip.style.background = hexColour(IMPACT_COLOURS[0]);
     const name = document.createElement('span');
     name.className = 'rel-name';
-    name.textContent = 'blast radius';
+    name.textContent = 'blast radius (excluding tests and vendored)';
     const count = document.createElement('span');
     count.className = 'rel-count';
     count.textContent = `${summary.impact.toLocaleString()} files`;
-    count.title = `The exact transitive-importer count, from the analyzer. The flood map on the ground ` +
+    count.title = `The exact transitive-importer count (excluding tests and vendored dependents), from the analyzer. The flood-map discs on the ground exclude tests only (vendored discs remain), stop at ` +
       `stops at ${summary.impactHops || IMPACT_HOPS} hops and at a draw budget, so on a foundation the ` +
       'picture under-reports this number.';
     row.append(chip, name, count);

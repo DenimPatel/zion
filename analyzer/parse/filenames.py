@@ -2,10 +2,11 @@
 
 Park and non-design classification is a naming question, and the answer belongs
 here rather than in whichever module happened to ask first.  ``metrics.py``
-carries its own, older copy of this list (``TEST_FILE_PATTERNS`` /
-``CONFIG_NAMES``); this module is the wider one, kept beside the parsers so it
-can be imported without pulling in the whole analysis, and it is **not** wired
-into ``metrics.py`` -- see the note at the bottom.
+imports ``TEST_FILE_PATTERNS`` / ``CONFIG_NAMES`` / ``TEST_DIR_SEGMENTS`` from
+here -- this module is the single home of the tables, kept beside the parsers
+so it can be imported without pulling in the whole analysis. The direction is
+acyclic: ``metrics`` already imports the ``parse`` package, while this module
+imports only ``re``.
 
 Every pattern is anchored and ends in a known extension.  Whole path *segments*
 are the other half of the test test and are matched exactly, because the large
@@ -91,12 +92,15 @@ def is_config_name(name: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# Handoff
+# Wiring (#40)
 # --------------------------------------------------------------------------
 #
-# metrics.py still defines its own TEST_FILE_PATTERNS / CONFIG_NAMES and its
-# own is_test_path; nothing here is imported by the pipeline yet.  Migrating it
-# means: delete those two definitions, import this module instead, and keep
-# metrics.is_test_path's directory-segment check -- TEST_DIR_SEGMENTS is
-# exported here for exactly that reason, and is_test_name() is the basename half
-# of the same predicate.
+# metrics.py imports TEST_FILE_PATTERNS, CONFIG_NAMES and TEST_DIR_SEGMENTS
+# from here (the acyclic direction: metrics imports the parse package,
+# filenames imports only `re`).  `is_test_path`'s directory-segment check
+# stays in metrics.py; `is_test_name()` is the basename half of the same
+# predicate, and `is_config_name()` is the basename test the pipeline's
+# `is_config` assignment now shares.
+#
+# #151 exception (recorded for the history): TEST_DIR_SEGMENTS was the first
+# table to move here; #40 completed the move for the other two.

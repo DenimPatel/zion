@@ -178,12 +178,12 @@ function signsFor(b, flags, source) {
     signs.push([`${tier[0].toUpperCase()}${tier.slice(1)} beacon`, `recent activity above ${pct(b.heat - 0.01)} of changed files`, 'beacon']);
   }
   if (flags.age && b.isNew) signs.push(['Scaffolding', 'first committed in the newest slice of the repository’s life', 'new']);
-  if (flags.centrality && b.downtown) signs.push(['Antenna & glass', 'downtown: among the most central 5% of files', 'downtown']);
+  if (flags.centrality && b.downtown) signs.push(['Antenna & glass', 'downtown: among the most central 5% of ranked code files (3-file floor on small repositories)', 'downtown']);
   if (flags.knowledge && b.knowledgeRisk) signs.push(['Red flag', 'its main author has not committed in six months', 'risk']);
   else if (flags.authorship && b.soleTenant) signs.push(['Corner flag', `bus factor 1: ${mainAuthorName(b, source)} wrote ≥ 90% of it`, 'flag', 'bus-factor-1']);
   if (flags.hotspots && b.isHotspot) signs.push(['Hazard barriers', `hotspot #${b.hotspotRank}: big and constantly changing`, 'hot']);
   if (b.oversized) signs.push(['Buttresses', 'oversized: top 5% by lines and 400+ lines', 'heavy']);
-  if (flags.imports && b.orphan) signs.push(['Boarded up', 'nothing imports it and it has sat still for 6+ months', 'vacant']);
+  if (flags.imports && b.orphan) signs.push(['Boarded up', 'nothing imports it (including tests and vendored) and it has sat still for 6+ months', 'vacant']);
   if (flags.imports && b.cycle) signs.push(['Pennant', `part of an import cycle of ${b.cycleSize} files`, 'cycle']);
   if (flags.layering && b.violations) signs.push(['No-entry sign', `${plural(b.violations, 'import')} against the layering`, 'risk']);
   if (flags.tests && b.untestedRisk) signs.push(['Traffic cones', 'risky and no test is linked to it', 'hot']);
@@ -191,7 +191,7 @@ function signsFor(b, flags, source) {
   if (flags.codeowners && b.ownerDrift) signs.push(['Owner notice', 'CODEOWNERS names people who do not write it', 'flag']);
   if (flags.defects && b.bugprone) signs.push(['Smoke', `bug-prone: ${b.fixCommits} of its ${b.commits} commits say they fix it`, 'hot']);
   if (flags.defects && b.isDefect) signs.push(['Warning lamp', `defect-prone: ${pct(b.fixRatio)} of its ${plural(b.commits, 'commit')} are fixes`, 'risk']);
-  if (flags.hubs && b.isHub) signs.push(['Steel collar', 'a hub: widely imported and importing widely', 'heavy']);
+  if (flags.hubs && b.isHub) signs.push(['Steel collar', 'a hub: widely imported (including tests and vendored) and importing widely', 'heavy']);
   if (flags.debt && b.debt) signs.push(['Potholes', `${plural(b.debt, 'debt marker')} (TODO / FIXME / HACK / XXX) in its comments`, 'heavy', 'debt']);
   if (flags.trend && b.risingHotspot) signs.push(['Rising hotspot', 'a hotspot that got busier this quarter', 'hot']);
   if (flags.clones && b.cloneOf && b.cloneOf.length) signs.push(['Twin', `shares copied code with ${plural(b.cloneOf.length, 'other file')}`, 'cycle', 'clones']);
@@ -203,7 +203,7 @@ function signsFor(b, flags, source) {
   // threshold the browser does not carry, so a building just under the
   // analyzer's cut still reads as what it is.
   if (flags.age && flags.imports && flags.tests && b.zombie) {
-    signs.push(['Zombie', 'old, nothing imports it, no test covers it and nothing starts there: kept out of habit', 'vacant', 'zombie']);
+    signs.push(['Zombie', 'old, nothing imports it (excluding tests and vendored), no test covers it and nothing starts there: kept out of habit', 'vacant', 'zombie']);
   }
   // One claim, one sign. `Reverse gear` counts the commits and `Hoarding` rates
   // them, so when both fire they were the same fact with two sentences; the
@@ -299,10 +299,10 @@ const REVIEW_SIGNALS = [
   ['hiddenCoupling', 'hiddenCoupling', 'changing with another folder, no import either way'],
   ['debt', 'debt', 'with TODO / FIXME / HACK comments'],
   ['complexity', 'complexity', 'with a definition of 15+ decision points'],
-  ['impact', 'impact', 'reached by many other files'],
-  ['hubs', 'hubs', 'widely imported and importing widely'],
+  ['impact', 'impact', 'reached by many other files (excluding tests and vendored)'],
+  ['hubs', 'hubs', 'widely imported (including tests and vendored) and importing widely'],
   ['knowledge', 'knowledge', 'whose main author has left'],
-  ['orphans', 'orphans', 'not imported and long untouched'],
+  ['orphans', 'orphans', 'not imported (including tests and vendored) and long untouched'],
   ['codes', 'codes', 'over a limit in .zion/rules.json'],
   ['clones', 'clones', 'sharing a long copied block'],
   ['drift', 'drift', 'whose CODEOWNERS names people who do not write it'],
@@ -433,7 +433,7 @@ export function buildTextDigest(source, options) {
   if (entryPoints.length || heaviest.length) {
     const list = el('ol');
     const seen = new Set();
-    for (const id of entryPoints.slice(0, 6)) { seen.add(id); list.append(el('li', { textContent: `${nameOf(id)} — reached by the most files` })); }
+    for (const id of entryPoints.slice(0, 6)) { seen.add(id); list.append(el('li', { textContent: `${nameOf(id)} — reached by the most files (including tests and vendored importers)` })); }
     for (const id of heaviest.slice(0, 4)) {
       if (seen.has(id)) continue;
       list.append(el('li', { textContent: `${nameOf(id)} — one of the largest files here` }));
@@ -503,7 +503,7 @@ export function buildTextDigest(source, options) {
   table.append(el('caption', { textContent:
     `${plural(districts.length, 'folder')}, largest first. Logical lines are code, not blank lines or comments; data rows are counted apart.` }));
   const head = el('tr');
-  for (const heading of ['Folder', 'Files', 'Logical lines', 'Documented', 'Grade', 'Imports in', 'Imports out', 'Cohesion', 'Tests', 'Debt markers']) {
+  for (const heading of ['Folder', 'Files', 'Logical lines', 'Documented', 'Grade', 'Imports in (design, excluding tests and vendored)', 'Imports out (design, excluding tests and vendored)', 'Cohesion', 'Tests', 'Debt markers']) {
     head.append(el('th', { scope: 'col', textContent: heading }));
   }
   table.append(el('thead', {}, [head]));
@@ -1147,7 +1147,7 @@ export class Inspector {
       items.push(fact(
         'Imports',
         `${plural(b.importsOut || out.length, 'file')} out · ${plural(b.importInDegree || inbound.length, 'file')} in`,
-        'select to see them as utility lines: blue out, amber in'
+        'including tests and vendored importers; select to see them as utility lines: blue out, amber in'
       ));
       if (inst !== undefined && inst >= 0) {
         items.push(fact(
@@ -1164,7 +1164,7 @@ export class Inspector {
         items.push(fact(
           'Blast radius',
           `${plural(b.impact, 'file')} in ${plural(b.impactFolders || 1, 'folder')}`,
-          'everything that imports it, directly or through others (tests left out). Select to see the flood map: deepest violet one hop away'
+          'everything that imports it, directly or through others (excluding tests and vendored). Select to see the flood map: deepest violet one hop away'
         ));
       }
       if (flags.layering && b.violations && edges) {
@@ -1175,7 +1175,7 @@ export class Inspector {
         items.push(item);
       }
       if (inbound.length) {
-        const item = fact('Imported by', plural(inbound.length, 'file'));
+        const item = fact('Imported by', plural(inbound.length, 'file'), 'including tests and vendored');
         const links = fileLinks(inbound, this.pathForId, 6);
         if (links) item.append(links);
         items.push(item);
@@ -1202,7 +1202,7 @@ export class Inspector {
       ));
     }
     if (b.isHub) {
-      items.push(fact('Hub', 'yes', 'top tenth both for importers and for imports: split it along its callers'));
+      items.push(fact('Hub', 'yes', 'top tenth both for importers and for imports (over importable, non-test, non-vendored files; fan-in counts including tests and vendored, needing 3+ importers and 3+ imports): split it along its callers'));
     }
     if (b.hiddenCoupling && b.hiddenCoupling.length) {
       // The sign above already counted these; this row keeps what only it can
@@ -1278,13 +1278,13 @@ export class Inspector {
             'Zombie',
             'Zombie',
             'zombie condition',
-            'all four halves of the rule are true at once -- oldest quarter of the repository’s life, nothing imports it, no test covers it, nothing starts there -- and any one alone is ordinary. Deleting it breaks nothing the analyzer can see'
+            'all four halves of the rule are true at once -- oldest quarter of the repository’s life, nothing imports it (excluding tests and vendored), no test covers it, nothing starts there -- and any one alone is ordinary. Deleting it breaks nothing the analyzer can see'
           )
         : fact(
             'Zombie',
             'dead weight',
             'all four halves of the rule are true at once: it is in the oldest quarter of this repository’s life, ' +
-            'nothing imports it, no test covers it, and nothing starts there. Any one alone is ordinary; all four ' +
+            'nothing imports it (excluding tests and vendored), no test covers it, and nothing starts there. Any one alone is ordinary; all four ' +
             'together is a file the project is keeping out of habit. Deleting it breaks nothing the analyzer can see'
           ));
     }
@@ -1448,7 +1448,7 @@ export class Inspector {
     }
     if (flags.imports && b.orphan) {
       note('mid', 'Possibly dead code.',
-        `Nothing in the repository imports it, it is not an entry point, and it has not changed in ${humanDays(b.recencyDays)}. ` +
+        `Nothing in the repository imports it (including tests and vendored), it is not an entry point, and it has not changed in ${humanDays(b.recencyDays)}. ` +
         'Import resolution is best-effort, so check for dynamic loading before deleting.');
     }
     if (b.lit !== null && b.lit !== undefined && (b.docRatio || 0) < 0.05 && (b.loc || 0) >= 150 && !b.isTest) {
@@ -1483,11 +1483,11 @@ export class Inspector {
     }
     if (b.impact >= 10 && ((b.instability !== undefined && b.instability >= 0 && b.instability > 0.5) || b.isHotspot)) {
       note('high', 'Wide blast radius on moving ground.',
-        `A change here reaches ${plural(b.impact, 'file')} in ${plural(b.impactFolders || 1, 'folder')}, yet it ` +
+        `A change here reaches ${plural(b.impact, 'file')} in ${plural(b.impactFolders || 1, 'folder')} (excluding tests and vendored dependents), yet it ` +
         (b.isHotspot ? 'is a hotspot' : 'depends on more than depends on it') +
         '. Stabilise its interface, or split the part everyone imports from the part that keeps changing.');
     } else if (b.impact >= 25) {
-      note('mid', 'Foundation.', `${plural(b.impact, 'file')} depend on it, directly or not. Change its interface rarely and behind tests.`);
+      note('mid', 'Foundation.', `${plural(b.impact, 'file')} depend on it, directly or not (excluding tests and vendored dependents). Change its interface rarely and behind tests.`);
     }
     if (flags.debt && b.debt >= 5) {
       // The potholes sign counts the markers and the Debt markers section
@@ -1685,7 +1685,7 @@ export class Inspector {
     facts.push(fact('Oversized', String(sum('oversized')), 'files in the top 5% by lines' + row('Oversized')));
     if (flags.imports) {
       facts.push(fact('In import cycles', String(sum('cycles')), 'distinct cycles with a member here' + row('In import cycles')));
-      facts.push(fact('Possible dead code', String(sum('orphans')), 'not imported, untouched 6+ months' + row('Possible dead code')));
+      facts.push(fact('Possible dead code', String(sum('orphans')), 'not imported (including tests and vendored), untouched 6+ months' + row('Possible dead code')));
     }
     if (flags.knowledge) facts.push(fact('Owner gone', String(sum('knowledgeRisks')), 'files whose main author left 6+ months ago' + row('Owner gone')));
     return facts;
@@ -1762,7 +1762,7 @@ export class Inspector {
     }
     if (flags.defects) health.push(fact('Defect-prone', String(district.defects || 0), 'files whose commits are unusually often fixes'));
     if (flags.trend && district.rising) health.push(fact('Rising hotspots', String(district.rising), 'hotspots that got busier this quarter'));
-    if (flags.hubs && district.hubs) health.push(fact('Hubs', String(district.hubs), 'widely imported and importing widely'));
+    if (flags.hubs && district.hubs) health.push(fact('Hubs', String(district.hubs), 'widely imported (including tests and vendored) and importing widely'));
     if (flags.clones && district.clones) health.push(fact('Copied code', String(district.clones), 'files with a clone twin somewhere'));
     if (flags.debt && district.debt) health.push(fact('Potholes', plural(district.debt, 'debt marker'), 'TODO / FIXME / HACK / XXX in its code comments'));
     if (flags.codes && district.codeViolations) health.push(fact('Code breaches', plural(district.codeViolations, 'file'), 'files over a limit in .zion/rules.json'));
@@ -1816,7 +1816,7 @@ export class Inspector {
     items.push(fact(
       'Coupling',
       `Ca ${district.ca} · Ce ${district.ce}`,
-      'Ca: files elsewhere that import something here. Ce: files here that import something elsewhere'
+      'Ca: files elsewhere that import something here. Ce: files here that import something elsewhere (design imports only: tests and vendored excluded)'
     ));
     if (inst !== undefined && inst >= 0) {
       items.push(fact('Instability', inst.toFixed(2), inst < 0.25 ? 'a foundation the rest of the code stands on' : inst > 0.75 ? 'a leaf: free to change, nothing leans on it' : 'both depends and is depended on'));
@@ -1830,7 +1830,7 @@ export class Inspector {
       items.push(fact(
         'Cohesion',
         'an island',
-        'nothing imports this folder and it imports nothing: there is no internal traffic to be cohesive about'
+        'nothing imports this folder and it imports nothing (design imports, excluding tests and vendored): there is no internal traffic to be cohesive about'
       ));
     } else if (district.cohesion >= 0) {
       items.push(fact(
@@ -2148,7 +2148,7 @@ export class Inspector {
       items.push(fact(
         'Cohesion',
         islands.length === districts.length ? 'an island' : 'no import traffic',
-        'no import crosses or stays inside these folders, so there is nothing to be cohesive about. ' +
+        'no design import crosses or stays inside these folders, so there is nothing to be cohesive about. ' +
           this._summedFrom(districts, 'each of which states its own share', 'Cohesion')
       ));
     } else {
@@ -2157,8 +2157,8 @@ export class Inspector {
         'Cohesion',
         pct(cohesion),
         (cohesion < 0.3
-          ? `a split candidate: only ${pct(cohesion)} of the imports touching these folders stay inside them, so the plinth is a shelf rather than a neighbourhood`
-          : `about ${pct(cohesion)} of the imports touching these folders stay inside them${islands.length ? `, with ${plural(islands.length, 'folder')} wired to nothing at all` : ''}`) +
+          ? `a split candidate: only ${pct(cohesion)} of the design imports touching these folders stay inside them (excluding tests and vendored), so the plinth is a shelf rather than a neighbourhood`
+          : `about ${pct(cohesion)} of the design imports touching these folders stay inside them (excluding tests and vendored)${islands.length ? `, with ${plural(islands.length, 'folder')} wired to nothing at all (design imports)` : ''}`) +
           '. Recovered from the districts’ own edge counts rather than averaged, because a mean of ratios is not a ratio. ' +
           this._summedFrom(districts, 'each of which states its own share', 'Cohesion')
       ));

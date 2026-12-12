@@ -240,8 +240,11 @@ class ServeTests(TempRepoCase):
     def test_a_failed_build_stops_before_the_server_binds(self):
         repo = make_repo(self.scratch("tiny"))
         out = self.scratch("city")
-        port = 8931  # high and unlikely; nothing else in the suite binds a port
-        server = ServeProcess(self, [repo, "-o", out, "--compare", "no-such-revision", "--port", str(port)])
+        # --port 0 lets the OS pick a free port, so this test cannot collide with
+        # anything holding a literal port.  The build fails before the bind, so
+        # serve prints no URL to parse; the absent URL (with the exit code
+        # below) is the no-bind proof, as in the --no-rebuild test below.
+        server = ServeProcess(self, [repo, "-o", out, "--compare", "no-such-revision", "--port", "0"])
         try:
             server.proc.wait(timeout=120)
         except subprocess.TimeoutExpired:  # pragma: no cover - only on the old code
@@ -256,8 +259,6 @@ class ServeTests(TempRepoCase):
         self.assertIn("build failed", server.stderr())
         self.assertIn("no-such-revision", server.stderr())
         self.assertFalse(os.path.exists(os.path.join(out, "city.json")))
-        with self.assertRaises(OSError):
-            socket.create_connection(("127.0.0.1", port), timeout=2).close()
 
     def test_no_rebuild_without_a_city_says_so_instead_of_printing_a_url(self):
         repo = make_repo(self.scratch("tiny"))
@@ -460,6 +461,35 @@ class BenchTests(TempRepoCase):
         self.assertIn("invalid choice", ran.stderr)
 
 
+class BenchDefaultTests(TempRepoCase):
+    def test_bare_bench_prints_the_plan_and_writes_nothing(self):
+        cwd = self.scratch("bare-bench-cwd")
+        os.makedirs(cwd, exist_ok=True)
+        proc = run_zion("bench", cwd=cwd, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(cwd), [])
+        self.assertIn("50000 files", proc.stdout)
+        self.assertIn("40 commits", proc.stdout)
+        self.assertIn(os.path.join(cwd, "bench", "tmp", "repo-50000"), proc.stdout)
+
+    def test_bench_generate_with_explicit_files_still_generates(self):
+        target = self.scratch("bench-200")
+        proc = run_zion("bench", "generate", "--files", "200", "--dir", target, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("generated 200 files", proc.stdout)
+        self.assertTrue(os.path.isdir(target))
+        self.assertGreaterEqual(count_files(target), 200)
+
+    def test_bench_help_states_files_and_dir_defaults(self):
+        help_text = run_zion("bench", "--help").stdout
+        self.assertIn("--files", help_text)
+        self.assertIn("number of files to generate", help_text)
+        self.assertIn("50000", help_text)
+        self.assertIn("--dir", help_text)
+        self.assertIn("target directory", help_text)
+        self.assertIn("repo-<files>", help_text)
+
+
 class ReportBaselineTests(TempRepoCase):
     def test_a_baseline_file_produces_a_delta_and_a_foreign_file_exits_two(self):
         repo = make_repo(self.scratch("tiny"))
@@ -641,6 +671,116 @@ class FailOnUnknownConditionTests(TempRepoCase):
                 self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
 
 
+class FailOnHelpCompletenessTests(unittest.TestCase):
+    """`report --help` must name every condition the gate accepts (IMP-010).
+
+    The help used to list 13 hand-typed names while `accepted_conditions()`
+    held far more, so a reader could not discover `oversized`, `orphans`,
+    `knowledge`, `bugprone`, `codes`, `undeclared-dep`, the `<signal>-up` forms
+    or the `new-<signal>` forms without reading the source. The help text is
+    now built from `accepted_conditions()` itself; this test renders the real
+    CLI help (subprocess, as `test_cli` does elsewhere — the rendered text,
+    wraps and all, is what a reader sees) and proves both directions:
+
+    * every accepted name appears, sorted, in the comma-separated segment
+      between `holds (comma-separated):` and the literal prefixes; and
+    * every token split out of that segment is accepted by `evaluate_gates`
+      — never merely skipped as "unknown" — against the same empty stub the
+      `test_every_accepted_condition_is_still_accepted` lane above uses.
+
+    The literal prefixes `<signal>-up` and `new-<signal>` are asserted present
+    as literals beside the segment. They are patterns, not conditions, so they
+    are deliberately outside the segment and never fed to `evaluate_gates`.
+    """
+
+    @classmethod
+    def _help_segment(cls):
+        proc = run_zion("report", "--help")
+        if proc.returncode != 0:
+            raise AssertionError(
+                "report --help exited %d\n%s" % (proc.returncode, proc.stdout + proc.stderr)
+            )
+        # argparse wraps mid-name (`clone-\nup`): rejoin a hyphen-newline
+        # before splitting, or a wrapped name reads as two tokens. The comma
+        # before the literal prefixes may itself sit at a wrap (`...up,\n
+        # <signal>-up`), so the anchor allows the flattened indent there too.
+        flat = re.sub(r"-\s*\n\s*", "-", proc.stdout).replace("\n", " ")
+        match = re.search(
+            r"holds \(comma-separated\):\s*(.*?),\s*<signal>-up, new-<signal>\.", flat
+        )
+        if match is None:
+            raise AssertionError(
+                "the --fail-on help has no `holds (comma-separated): <names>, "
+                "<signal>-up, new-<signal>.` segment; got:\n%s" % proc.stdout
+            )
+        return [token.strip() for token in match.group(1).split(",") if token.strip()]
+
+    def test_help_lists_every_accepted_condition_sorted_and_nothing_else(self):
+        from analyzer.report import accepted_conditions, evaluate_gates
+
+        tokens = self._help_segment()
+        accepted = sorted(accepted_conditions())
+
+        # Every accepted name, once, sorted — and no extra token. Equality of
+        # the ordered lists proves the segment is exactly the accepted set in
+        # sorted order, which is both directions at once: nothing accepted is
+        # missing, and nothing listed is unaccepted (a header, a stray word or
+        # a phantom name would all break the equality).
+        self.assertEqual(
+            tokens, accepted,
+            "help segment != sorted(accepted_conditions())\n"
+            "missing: %r\nextra: %r" % (
+                [n for n in accepted if n not in tokens],
+                [n for n in tokens if n not in accepted],
+            ),
+        )
+        self.assertEqual(len(tokens), len(set(tokens)), "a condition is listed twice")
+
+        # Every listed token runs in the gate: none may come back "unknown".
+        # Same empty-baseline stub as the still-accepted lane above: totals
+        # empty, no budgets, no delta — a real condition is skipped for
+        # needing a baseline or budgets, never for being unknown.
+        stub = {"totals": {}, "budgets": None, "overBudgetCount": 0, "delta": None}
+        for name in tokens:
+            with self.subTest(condition=name):
+                _failures, skipped = evaluate_gates(dict(stub), [name])
+                self.assertEqual([s for s in skipped if "unknown" in s], [])
+
+    def test_help_documents_the_exit_codes_and_the_literal_prefixes(self):
+        from analyzer.report import SIGNAL_ALIASES, TOTAL_KEYS, evaluate_gates
+
+        proc = run_zion("report", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        flat = re.sub(r"-\s*\n\s*", "-", proc.stdout).replace("\n", " ")
+
+        # The literal prefixes the acceptance asks for, as literals.
+        self.assertIn("<signal>-up, new-<signal>.", flat)
+
+        # IMP-004's semantics, documented where a reader looks: exit 2 is
+        # "cannot start" (refused before analysis — unknown name, or an empty
+        # --fail-on '' as distinct from absent), exit 1 alone means the gate
+        # fired. Verified against `cmd_report`'s current behaviour, which this
+        # issue changes nothing about.
+        self.assertIn("Exit 2", flat)
+        self.assertIn("refused before", flat)
+        self.assertIn("cannot start", flat)
+        self.assertIn("an empty --fail-on ''", flat)
+        self.assertIn("not absent", flat)
+        self.assertIn("exit 1 above alone", flat)
+        self.assertIn("the gate fired", flat)
+
+        # The prefixes are patterns over the real tables, not decoration: at
+        # least one expanded form of each is accepted, so the literal cannot
+        # outlive the table it stands for.
+        stub = {"totals": {}, "budgets": None, "overBudgetCount": 0, "delta": None}
+        expanded_up = f"{sorted(TOTAL_KEYS)[0]}-up"
+        expanded_new = f"new-{sorted(SIGNAL_ALIASES)[0]}"
+        for name in (expanded_up, expanded_new):
+            with self.subTest(condition=name):
+                _failures, skipped = evaluate_gates(dict(stub), [name])
+                self.assertEqual([s for s in skipped if "unknown" in s], [])
+
+
 class EncryptFlagTests(TempRepoCase):
     def test_an_empty_passphrase_env_exits_two_and_a_set_one_builds_a_locked_city(self):
         repo = make_repo(self.scratch("tiny"))
@@ -694,6 +834,128 @@ class EncryptFlagTests(TempRepoCase):
         asked_for.assert_called_once()
         self.assertTrue(read_json(os.path.join(asked, "city.json"))["meta"]["encrypted"])
         self.assertEqual(json.loads(read_bytes(os.path.join(asked, "summary.json")))["keying"], "hmac")
+
+
+class PassphraseResolutionTests(TempRepoCase):
+    """#50: the passphrase is an explicit `cmd_build` parameter, resolved once.
+
+    Pre-#50 `cmd_build` read `getattr(args, "passphrase", None)` -- an attribute
+    argparse never sets and only `cmd_serve`'s synthetic Namespace carried --
+    so the key's only real resolution point was hidden behind an attribute
+    nobody's CLI produced.  The pins below hold the shape (no getattr, the
+    parameter exists with a `None` default) and the behaviour (one resolution
+    per entry point: env, prompt, refusal, and serve threading).
+    """
+
+    def _build_namespace(self, repo, out):
+        return argparse.Namespace(
+            repo=repo, output=out, encrypt=True, single_file=False, no_source=False,
+            include_noise=False, district_depth=None, max_buildings=None, compare=None,
+        )
+
+    def test_no_getattr_passphrase_lookup_and_explicit_parameter(self):
+        import inspect
+
+        import zion
+
+        with open(ZION, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertEqual(source.count('getattr(args, "passphrase"'), 0)
+        signature = inspect.signature(zion.cmd_build)
+        self.assertIn("passphrase", signature.parameters)
+        self.assertIsNone(signature.parameters["passphrase"].default)
+
+    def test_cmd_build_encrypt_without_passphrase_resolves_once(self):
+        """No parameter and no env: the prompt is asked once; an env key is
+        used as-is with no prompt at all (#50's guard, now live by parameter)."""
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        without = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+
+        # Prompt half: exactly one getpass call builds the locked city.
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", return_value="typed at the prompt") as asked_for:
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(self._build_namespace(repo, self.scratch("asked")))
+        self.assertEqual(code, 0, spoken.getvalue())
+        self.assertEqual(asked_for.call_count, 1)
+        self.assertTrue(read_json(os.path.join(self.scratch("asked"), "city.json"))["meta"]["encrypted"])
+
+        # Env half: the environment's key builds with no prompt at all.
+        with mock.patch.dict(os.environ, dict(without, ZION_PASSPHRASE="from the environment")):
+            with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")):
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(self._build_namespace(repo, self.scratch("envkey")))
+        self.assertEqual(code, 0, spoken.getvalue())
+        self.assertTrue(read_json(os.path.join(self.scratch("envkey"), "city.json"))["meta"]["encrypted"])
+
+        # Explicit half: a caller-supplied passphrase wins over both, no prompt.
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")):
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(
+                        self._build_namespace(repo, self.scratch("explicit")),
+                        passphrase="supplied by the caller",
+                    )
+        self.assertEqual(code, 0, spoken.getvalue())
+        self.assertTrue(read_json(os.path.join(self.scratch("explicit"), "city.json"))["meta"]["encrypted"])
+
+    def test_cmd_build_encrypt_without_passphrase_or_prompt_refuses_two(self):
+        """Nothing anywhere: exit 2, `error: empty passphrase`, no city."""
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("refused")
+        without = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", side_effect=EOFError):
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(self._build_namespace(repo, out))
+        self.assertEqual(code, 2)
+        self.assertIn("error: empty passphrase", spoken.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(out, "city.json")))
+
+    def test_serve_threads_its_resolved_passphrase_into_the_build(self):
+        """`serve --encrypt` builds with the key it resolved, and serves.
+
+        The regression #50 guards: the build path must use the passphrase
+        `serve` already resolved (now an explicit parameter), not resolve a
+        second key of its own -- and a `--no-rebuild` serve of the encrypted
+        city needs no resolution at all.
+        """
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("served")
+        env = dict(os.environ, ZION_CACHE=os.path.join(self._tmp, "cache"),
+                   ZION_PASSPHRASE="correct horse")
+
+        server = ServeProcess(self, [repo, "-o", out, "--port", "0", "--encrypt"], env=env)
+        try:
+            url = server.wait_for_url()
+            with urllib.request.urlopen(url + "city.json", timeout=60) as response:
+                self.assertEqual(response.status, 200)
+                manifest = json.load(response)
+        finally:
+            server.stop()
+        self.assertTrue(manifest["meta"]["encrypted"])
+        self.assertEqual(json.loads(read_bytes(os.path.join(out, "summary.json")))["keying"], "hmac")
+
+        # `--no-rebuild --encrypt` against the built city serves it as-is,
+        # with no passphrase in the environment and no prompt.
+        bare = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+        server = ServeProcess(
+            self, [repo, "-o", out, "--encrypt", "--no-rebuild", "--port", "0"], env=bare,
+        )
+        try:
+            url = server.wait_for_url()
+            with urllib.request.urlopen(url, timeout=30) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.stop()
 
 
 class SelfTestCountTests(unittest.TestCase):

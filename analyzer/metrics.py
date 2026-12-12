@@ -14,13 +14,19 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from dataclasses import dataclass, field
 
 from . import parse as parse_pkg
 from .gitmeta import GitIndex, days_since
 from .health import CONVENTIONAL_ENTRY_NAMES, _is_code, _rank, is_vendored
 from .parse import Floor
+from .parse.filenames import (
+    CONFIG_NAMES,
+    TEST_DIR_SEGMENTS,
+    TEST_FILE_PATTERNS,
+    is_config_name,
+    is_test_name,
+)
 from .walk import FileEntry
 
 # --------------------------------------------------------------------------
@@ -30,27 +36,16 @@ from .walk import FileEntry
 # Whole path segments that mark test code.  Matching must be exact: the large
 # reference repo contains `hypothesis-testing/`, `test-zoo/` and `testing/`,
 # all of which are real content directories and none of which are parks.
-TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "spec", "specs", "testdata"})
-TEST_FILE_PATTERNS = (
-    re.compile(r"^test_.*\.py$"),
-    re.compile(r"^.*_test\.(py|go|rb|js|ts)$"),
-    re.compile(r"^.*\.(test|spec)\.(js|ts|jsx|tsx|mjs|cjs)$"),
-    re.compile(r"^.*(Test|Tests|Spec)\.(java|kt|scala|cs)$"),
-    re.compile(r"^conftest\.py$"),
-)
-
+# Defined once in `parse/filenames.py` (#151 moved TEST_DIR_SEGMENTS there;
+# #40 completed the move for TEST_FILE_PATTERNS and CONFIG_NAMES -- this
+# module already imports the `parse` package, so `filenames` -> `metrics`
+# would cycle; the reverse is acyclic, and `filenames` imports only `re`).
+#
 # Town Hall means "this folder has its own README".  `index.md` is deliberately
 # NOT here: the large reference repo has 17 `index.md` course pages, and treating
 # them as READMEs would put a Town Hall in most districts and silently invert the
 # single most useful finding the tool reports.
 DOC_NAMES = frozenset({"readme.md", "readme.rst", "readme.txt", "readme", "readme.markdown"})
-CONFIG_NAMES = frozenset(
-    {
-        "pyproject.toml", "setup.py", "setup.cfg", "package.json", "cargo.toml",
-        "go.mod", "gemfile", "makefile", "dockerfile", ".gitignore", ".gitattributes",
-        "requirements.txt", "tsconfig.json", "_config.yml",
-    }
-)
 
 ARCH_TOWER = "tower"
 ARCH_SLAB = "slab"
@@ -89,7 +84,9 @@ def is_test_path(rel: str) -> bool:
     parts = rel.split("/")
     if any(part in TEST_DIR_SEGMENTS for part in parts[:-1]):
         return True
-    return any(pattern.match(parts[-1]) for pattern in TEST_FILE_PATTERNS)
+    # Basename half is `filenames.is_test_name`, used here so the widened
+    # tables (#40) classify on the pipeline path, not just in tests.
+    return is_test_name(parts[-1])
 
 
 def is_doc_path(rel: str) -> bool:
@@ -681,6 +678,29 @@ def analyze(
     signal is off, with the reason in ``flags.notes``, and the rest (size, floors,
     imports, complexity, ownership of nothing) is measured as usual.
     """
+    # Timed here, at the pass every caller runs, so each analyze() is billed
+    # exactly once on every path -- the CLI's `prepare_analysis` (build/serve/
+    # stats/report) and `--compare`'s `history.analyze_revision` alike. The
+    # import is function-local for the same reason the finalizers below are:
+    # `history` imports this module at function level, and a module-level
+    # `from .history import stage_clock` would close the cycle
+    # metrics -> gitmeta -> history -> metrics (see walk.py/gitmeta.py/layout.py,
+    # which can import it at module level because nothing here imports them back).
+    # `measure` bills in its `finally`, so a pass that raises still records the
+    # seconds it spent -- it does not hide that it ran, and the exception
+    # propagates unchanged.
+    from .history import stage_clock
+
+    with stage_clock().measure("metrics"):
+        return _analyze(root, entries, git, include_noise)
+
+
+def _analyze(
+    root: str,
+    entries: list[FileEntry],
+    git: GitIndex | None = None,
+    include_noise: bool = False,
+) -> RepoAnalysis:
     analysis = RepoAnalysis(root=root, git=git)
     # Weathering is measured back from the repo's own newest commit, like age
     # and heat: the same clone must build the same city on any day.
@@ -692,7 +712,7 @@ def analyze(
 
         is_test = is_test_path(entry.rel)
         is_doc = is_doc_path(entry.rel)
-        is_config = entry.name.lower() in CONFIG_NAMES
+        is_config = is_config_name(entry.name)
         is_ruin = include_noise and is_noise_path(entry.rel)
 
         floors = result.floors
@@ -1453,14 +1473,15 @@ def design_edges(files) -> list[tuple[str, str]]:
 # it is applying and which it is not.
 IMPORT_GRAPH_VIEWS = {
     "cycles": "health.finalize_health -- cycle_graph: every file, no re-export hop",
-    "blast radius": "health._finalize_impact -- dependent_graph: design files, no self-edge",
+    "blast radius": "health._finalize_impact -- dependent_graph: design files, no self-edge; dependents excluding tests and vendored, unlike fan-in which counts importers including tests and vendored",
     "folder Ca/Ce and the matrix": "architecture.finalize_architecture -- design_edges: design files, no re-export hop",
     "hidden coupling": "architecture._hidden_coupling -- import_edges: the raw lists, no predicate at all",
 }
 
 IMPORT_GRAPH_NOTE = (
     "Import edges come from one resolved graph: the design views (folder Ca/Ce, the folder matrix, a file's "
-    "blast radius) drop spec files and vendored blobs, and the cycle lens additionally drops a package "
+    "blast radius) drop spec files and vendored blobs, while fan-in counts importers including tests and vendored "
+    "and impact counts dependents excluding tests and vendored, and the cycle lens additionally drops a package "
     "__init__ re-export hop, so a pair the cycle detector calls a cycle can be missing from the fan-in numbers."
 )
 

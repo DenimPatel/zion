@@ -780,12 +780,18 @@ class StageTimingTests(TempRepoCase):
         elapsed = time.perf_counter() - started
 
         stages = history.stage_seconds()
-        for stage in ("walk", "git", "layout"):
+        for stage in ("walk", "git", "metrics", "layout"):
             self.assertIn(stage, stages, stages)
             self.assertGreater(stages[stage], 0.0, stage)
         self.assertLessEqual(sum(stages.values()), elapsed, stages)
         self.assertNotIn("emit", stages, "an unwired stage must not read as an instant one")
         self.assertEqual(set(stages) - set(history.STAGES), set())
+        # The stage set is exactly the pre-emit snapshot: `emit` stays out by
+        # construction (emit.py's manifest write is a pre-emit snapshot), and
+        # `metrics` -- the dominant cost of the pass -- now reports on the main
+        # path too, so the sum accounts for the printed analyze time instead
+        # of leaving a derived subtraction for every reader.
+        self.assertEqual(set(stages), {"walk", "git", "metrics", "layout"}, stages)
 
     def test_the_revision_pass_times_its_own_metrics_stage(self):
         """`analyze_revision` is the whole pipeline again for `--compare`, and
@@ -801,6 +807,50 @@ class StageTimingTests(TempRepoCase):
         self.assertIn("metrics", stages, stages)
         self.assertGreater(stages["metrics"], 0.0, stages)
         self.assertIn("git", stages)
+
+    def test_metrics_is_billed_once_per_pass_on_every_path(self):
+        """One `analyze()` call adds its seconds to `metrics` exactly once --
+        no more, no less -- whether it runs on the main path or inside
+        `analyze_revision`. The clock accumulates (#137), so the count that
+        matters is the delta one call adds: a double wrap in either
+        `metrics.analyze` or `history.analyze_revision` would add twice.
+        """
+        repo = _two_folders(self.scratch())
+        history.stage_clock().reset()
+        from analyzer.gitmeta import read_git_index
+        from analyzer.metrics import analyze
+        from analyzer.walk import FileWalker
+
+        walk = FileWalker(repo).walk()
+        git = read_git_index(os.path.abspath(repo), {e.rel for e in walk.files})
+        before = history.stage_seconds().get("metrics", 0.0)
+        analysis = analyze(os.path.abspath(repo), walk.files, git)
+        self.assertTrue(analysis.files)
+        main_delta = history.stage_seconds()["metrics"] - before
+        self.assertGreater(main_delta, 0.0)
+
+        history.stage_clock().reset()
+        revision, _sha = history.analyze_revision(repo, "HEAD")
+        self.assertTrue(revision.files)
+        compare_delta = history.stage_seconds()["metrics"]
+        self.assertGreater(compare_delta, 0.0)
+        # Same repository, same files: the two passes cost about the same.
+        # A double-wrapped revision pass would read ~2x this, so the band is
+        # generous in both directions -- timing is a machine, not a number.
+        self.assertGreater(compare_delta, main_delta * 0.5, (main_delta, compare_delta))
+        self.assertLess(compare_delta, main_delta * 2.5, (main_delta, compare_delta))
+
+    def test_a_failed_metrics_pass_still_bills_its_seconds(self):
+        """`measure` bills in its `finally`: a pass that raises propagates
+        unchanged, and the seconds it spent are recorded rather than hidden --
+        the clock does not pretend the stage never ran.
+        """
+        from analyzer.metrics import analyze
+
+        history.stage_clock().reset()
+        with self.assertRaises(Exception):
+            analyze("/nonexistent-zion-root", None, None)  # type: ignore[arg-type]
+        self.assertIn("metrics", history.stage_seconds(), history.stage_seconds())
 
     def test_a_stage_clock_sums_and_resets(self):
         clock = history.StageClock()

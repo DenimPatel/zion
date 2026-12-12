@@ -43,7 +43,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (698 tests in 25 modules, stdlib only, no test runner dependency):
+Tests (820 tests in 28 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -192,7 +192,9 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
   fence, so its tail is read as markdown again instead of being thrown away — an unterminated fence once
   cost this repository its own README (2 floors, 101 documentation lines; the recovery read that file
   back at 18 floors, 938, and the stray opener behind it has since been deleted, so the fence-balanced
-  file measures 21 floors, 1,180 documentation lines).
+  file today measures 23 floors, 1,295 documentation lines (`analyzer/parse/markup.py::parse_markdown`
+  on `README.md` — `tests/test_docs.py::FenceExampleFiguresTests` holds that pair to the derivation;
+  a heading or fence edit that moves them fails there, and the fix is to re-measure).
   **Exactly one opener is abandoned** and that second pass is skipped above `MAX_RECOVERY_BYTES` (400,000
   bytes), because re-reading until nothing is open is quadratic — 4× per doubling, 38.5 s on a 19,200-line
   file — and every extra pass invents another fence to report as a fault. The fault is disclosed, never
@@ -209,10 +211,10 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
 - `health.py` — the architect's signals, from numbers `metrics.py` already has: first/last author, bus
   factor, owner-inactive knowledge risk, hotspots (commit frequency × size), oversized files, orphan
   candidates and import cycles (iterative Tarjan), blast radius (`impact`: exact transitive importers via SCC
-  condensation + int bitsets — never a per-file BFS, which is quadratic on a long chain), bug-prone files (fix
+  condensation + int bitsets, excluding tests and vendored as dependents — never a per-file BFS, which is quadratic on a long chain), bug-prone files (fix
   commits) and debt markers (TODO/FIXME/HACK/XXX, counted by the parsers inside comments only). Also the deeper
   signals: defect-prone files (share of commits whose subject matches `gitmeta.FIX_RE`), trend (last quarter vs
-  the one before, rising hotspots), hubs (top decile fan-in *and* fan-out), import depth (longest chain on the
+  the one before, rising hotspots), hubs (top decile fan-in *and* fan-out over importable non-test non-vendored files, 3+ each way; fan-in counts including tests and vendored), import depth (longest import chain below the file following imports out — 0 imports nothing — on the
   cycle-collapsed graph, iterative). Each gated on its own flag (`hotspots`, `knowledge`, `imports`, `defects`,
   `trend`, `hubs`, `debt`); vendored paths are excluded.
 - `clones.py` — clone twins: `parse_text` fingerprints code (normalised lines, winnowed k-grams) into

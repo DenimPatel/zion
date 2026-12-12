@@ -376,7 +376,7 @@ Numbers the analyzer already has enough of to compute but does not, or computes 
 - **Analogy:** Today only "special" filenames become chips, from a hand-kept set in the viewer; the city itself does not know.
 - **Where:** `viewer/js/facets.js:280` `SPECIAL_NAMES` (10 hand-kept names) · `analyzer/metrics.py:48` (the analyser's own filename table)
 - **Contract:** `new index column (append-only)` `kind` — and it is what makes Z-086's civic-infrastructure form reachable.
-- **Size:** M · **Status:** `partial — `analyzer/parse/filenames.py` written; not wired into `metrics.py`, which still carries its own older list`
+- **Size:** M · **Status:** `partial — `analyzer/parse/filenames.py` wired into `metrics.py` (#40: `TEST_FILE_PATTERNS`/`CONFIG_NAMES`/`TEST_DIR_SEGMENTS` single-homed there, widened to 22 patterns / 44 names); the `kind` column and Z-086's civic form remain `todo``
 - **Risk:** adding a *column* is safe; adding a `FLAG_IS_CONFIG` bit is `blocked on Z-082`.
 
 ### Z-036 — Language-mix entropy per district

@@ -1,5 +1,7 @@
 # Zion
 
+[![Tests](https://github.com/DenimPatel/zion/actions/workflows/test.yml/badge.svg)](https://github.com/DenimPatel/zion/actions/workflows/test.yml) [![Live demo](https://github.com/DenimPatel/zion/actions/workflows/pages-vllm.yml/badge.svg)](https://denimpatel.github.io/zion/)
+
 ![Zion flythrough](<sample-zion.gif>)
 
 ![Zion-city-shot](<sample-zion.png>)
@@ -24,8 +26,11 @@ city, serves it and opens a browser at it.** That is step 2. Step 1 is how you
 find out whether the tool works at all, and it writes nothing.
 
 **Where a city is written.** `build` takes `-o DIR`, and with no `-o` it writes to a
-per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`) rather than
-`./out`, and the printed line says so. `serve` uses the same place, so a plain `build` is now
+per-repository cache directory (`$ZION_CACHE`, else `~/.cache/zion/<slug>-<sha10>`, computed by
+`cache_dir_for` in `zion.py`) rather than `./out`, and the printed line says so. The `<sha10>` is a
+hash of the absolute path, not of any commit — `sha256` of the repository's absolute path, first ten
+hex digits — so two clones at different paths get different cache directories, and the same clone
+moved to a new path starts again in a new one. `serve` uses the same place, so a plain `build` is now
 immediately servable and a `build` never drops files into the working directory you happened to
 be standing in. Pass `-o ../out`, or any other path, for a location of your own — but keep `-o`
 *outside* the repository you are analyzing, because a city written inside it becomes part of that
@@ -160,23 +165,33 @@ Everything in the city is one of these, and nothing is decoration.
 | **layering violation**: an import against `.zion/rules.json`, or against the majority direction between two folders | a red no-entry sign at the plot corner |
 | **untested risk**: a hotspot, oversized or downtown file no test is linked to | traffic cones at the kerb |
 | **branch-heavy**: one function with 15+ decision points | steel cross-bracing up the facade |
+| **defect-prone**: an unusually large share of a file's commits read as fixes (`fix`, `bug`, `hotfix`, `revert`, "closes #12"), top decile with at least five commits and two fixes | a **red warning lamp** on the roof |
 | **CODEOWNERS drift**: the declared owners commit, but not to this file | a purple notice board |
+| recency-weighted authorship by lines added, halved for every six months since an author last touched the file | **who to ask**: the file's and folder's experts listed in the inspector, not drawn — a maintainer here today outranks a founder who left |
 | **changed since the baseline** (last build, or `--compare REV`) | a survey stake: green added, blue grown, grey shrunk |
 | the selected building's imports and importers | utility lines: blue out, amber in, red against the layering |
+| share of imports that point outward: instability = fan-out / (fan-in + fan-out), 0 a foundation many files lean on, 1 a leaf nothing depends on | the **instability lens** in the Filter tab paints it per file; each folder's own value is in its inspector |
 | the selected building's co-change partners | teal rings on the ground |
 | the selected folder's imports and co-change with other folders | arcs between districts, as thick as the relationship |
 | first commit dates | the History slider rebuilds the city as it stood on any day |
-| **blast radius**: every file that transitively imports the selected one | a flood map on the ground: deepest violet one hop away, paler per hop |
+| **blast radius**: every file that transitively imports the selected one (excluding tests and vendored) | a flood map on the ground: deepest violet one hop away, paler per hop |
 | **bug-prone**: commits whose subject says they fix it (fix, bug, hotfix, regression), top 5% | smoke rising off the roof |
 | **debt markers**: TODO / FIXME / HACK / XXX in comments | potholes ringed in hazard yellow behind the plot, one per few markers — the canonical form; a yellow tag on the facade per marker (up to five) is the secondary, countable one; a low haze over the whole plot, its spread and height growing with the count, is the form that reads from the air |
 | **building codes**: a limit declared under `codes` in `.zion/rules.json` is broken | an orange code notice at the back corner |
 | **revert-heavy**: a quarter or more of a file's commits took the change back, over at least three of them | a **hook block and counterweight** on the roof, cool iron at a couple of reverts and hot red at a quarter of them. The exact inverse of smoke: churn says a file changes, this says some of that changing was wrong |
+| **hub**: top tenth over importable, non-test, non-vendored files both for how many files import it (including tests and vendored) and for how many it imports, at 3+ each way | a **steel collar** round the building — a change at a hub ripples up and down the import graph at once |
+| how deep a file's own import chain goes: the longest chain of resolved imports below it following imports out, 0 imports nothing, 5 imports something five imports from a way in | the **depth lens** in the Filter tab paints it, its top band the hub collar; a repository that resolves no imports turns the lens off instead of calling every building deep |
+| last quarter's commits against the quarter before: rising, steady or cooling | the **trend lens** and `is:rising` / `is:cooling` in the Filter tab — a hotspot that is rising is the refactor that gets dearer every week |
+| two files in different folders that change in the same commits at least half the time although neither imports the other | **dashed violet arcs** from the selected building to its partners — the dependency is real (a format, a protocol, a copy) but the code does not say so |
+| two files that share a long run of near-identical code, fingerprinted over the normalised source so renames and reformatting still match | **cyan twin links** from the selected building — a fix made in one twin is easily missed in the other |
 | folder abstractness vs instability (Martin's main sequence) | *zone of pain* / *zone of uselessness* in the folder inspector, an A/I plot in the Health tab, and — on the ground — a **hatched kerb ring round the district plate** of a folder in the zone of pain |
 | **cohesion**: the share of a folder's whole import traffic — arriving, leaving, and passing between its own files — that never crosses the district boundary | a **kerb round the district plate whose dashes break up** as that share falls: green and almost continuous for a folder wired to itself, orange and broken for a district of strangers. `-1` (the folder imports nothing at all, so there is no traffic to be a share of) draws no kerb rather than an invented number |
 | third-party packages imported, against `requirements*.txt`, `pyproject.toml`, `package.json` | the harbour: a **crate per package on the quay along the south edge of the plan**, height ∝ the number of files importing it, and a **gantry straddling every undeclared one**; plus the full list per file, per folder and in City Hall |
 | **grades**: weighted share of flagged code per folder, A–F | a **survey mast at the district plate's corner**, height ∝ the score against that district's own tallest building, cap plate coloured on the A–F ramp — beside the letter on the folder's name |
 | the **census**: totals of the last 30 builds, one per commit | a **colonnade on the City Hall plaza** — one column per signal per build, height ∝ that build's total, oldest row at the back and darkest, so the question "when did this get worse" is answered by walking down it |
 | per-folder abstractness A against instability I | the **main sequence as ground beside City Hall**: a raised plane with the two zones shaded, the `A + I = 1` diagonal drawn and **one dot per folder** at (I, A), sized by how many files it holds. A fixed landmark, not a per-file view — it draws no relationship |
+| how many people worked in a folder in the last three 30-day buckets, how much of its work also touched another folder in the same commit, and whether anyone leads it | **coordination cost** in the folder inspector, not drawn — more than five recent authors and nobody above 40% of the recency-weighted lines is **many cooks**: the folder has no owner in practice |
+| the fifteen heaviest folder-to-folder imports | **arrows in the plan view** over the map (and the minimap), thicker for more imports and red for any against the layering — folder level and capped, so it reads as the shape of the architecture |
 | a road the layout gave a class and a name | a **name plate standing on the road it names**, oriented along that road's own long axis and as wide as the carriageway it names — one instanced mesh for the whole network. The name is a string-table index, so a locked city leaves the roads unplated rather than inventing "Street 4" |
 | which floors of a file are risky | the interior's floor list carries, per floor, whether a test is linked to it and whether *that floor* is risky — so "this file is untested" can be answered with "and this definition is the one" |
 
@@ -471,7 +486,7 @@ cluster, whether each part's abstraction fits its role, what the repository
 leans on from outside, and which way it is heading over many builds.
 
 **Blast radius.** Every file carries its *impact*: how many files import it,
-directly or through others (tests left out), and from how many folders. Select
+directly or through others (excluding tests and vendored), and from how many folders. Select
 a building and they are drawn as a flood map on the ground, deepest violet one
 hop away and paler for each further hop. The *impact* lens paints every file at
 once, so foundations light up; `impact>20` finds them. The count is exact: one
@@ -559,11 +574,11 @@ before. A hotspot that is *rising* is the refactor that gets dearer every week,
 and gets its own Health list, filter word (`is:rising`) and lens band.
 `is:warming` / `is:cooling` find the rest.
 
-**Hubs and import depth.** A file in the top tenth both for how many files
-import it and for how many it imports wears a **steel collar**: a change there
-ripples both ways. Every file also gets its **import depth** — the longest chain
-of imports below it, with cycles collapsed to one step — in its inspector, the
-`depth>` filter word and the depth lens.
+**Hubs and import depth.**  A file in the top tenth (over importable, non-test, non-vendored files, at 3+
+each way; fan-in counts including tests and vendored) both for how many files import it and for how many
+it imports wears a **steel collar**: a change there ripples both ways. Every file also gets its **import
+depth** — the longest chain of imports below it following imports out (0 imports nothing), with cycles
+collapsed to one step — in its inspector, the `depth>` filter word and the depth lens.
 
 **Hidden coupling.** Two files in *different* folders that change in the same
 commits at least half the time although neither imports the other. The
@@ -728,14 +743,18 @@ that one is the repository root in each case.
 | Input | Effect |
 |---|---|
 | `W` `A` `S` `D` | move (fly, or walk on foot) |
-| `Q` / `E` | fly down / up |
+| `Q` | fly down |
+| `Shift` / `Alt` | fly faster / slower |
 | mouse | look (click once to capture the pointer; `Esc` releases) |
 | `V` | toggle fly ⇄ walk |
 | `O` | orbit: circle the city (or whatever you clicked) |
 | `P` | plan view: straight down, north up, a long lens; drag or `W` `A` `S` `D` pans, wheel or `Q` `E` zooms, `R` frames the whole city |
 | `M` | fold / unfold the minimap |
+| `R` | re-frame the whole city (the plan, or the orbit) |
 | `Ctrl` `K` or `/` | go to any file or folder by a fuzzy name |
-| `E` | enter the building you are facing, or City Hall when you are standing at it |
+| `E` | up (fly), or enter the building you are facing, or City Hall when you are standing at it |
+| `K` | pause the tour |
+| `Esc` | release the mouse, or close the top layer |
 | `U` | unlock an encrypted city |
 | `[` `]` | change floor while inside a building |
 | `T` | guided tour: one continuous route, holding at each district with a caption |
@@ -860,7 +879,7 @@ The words, in the groups they answer:
 | **how big** | `loc>` `age` `heat` `cx` (`complexity`) `fanin` `fanout` `delta` `impact` `fixes` `trend` `debt` (`todo`) `depth` `zombie` |
 | **how it is written** | `doc` (`docratio`) `own` (`ownership`) `gini` `bus` (`busfactor`) `commits` `churn` `revert` `instab` (`instability`) `cyc` (`cyclesize`) |
 | **what order the answer comes back in** | `sort:` — `sort:loc` biggest first, `sort:loc:asc` smallest first, `sort:score` closest first after `similar:`, `sort:id` index order |
-| **`is:` flags** | `test doc binary ruin data hot new downtown soletenant hotspot oversized orphan cycle knowledge violation untested untestedrisk drift added grown shrunk braced unowned bugprone debt todo codes defect rising hub clone hiddencoupling warming cooling deep zombie revertheavy solefloor` |
+| **`is:` flags** | `test doc binary ruin data hot new downtown soletenant hotspot oversized orphan cycle knowledge violation codeviolation untested untestedrisk drift added grown shrunk braced unowned bugprone debt todo codes defect rising hub clone hiddencoupling warming cooling deep zombie revertheavy solefloor` |
 
 `similar:` answers *which files are shaped like this one* — with a building
 selected, or `similar:analyzer/health.py`. It means **shape, not meaning**: the
@@ -1194,8 +1213,8 @@ the viewer and the ground the analyzer kept clear cannot drift apart.
 
 ## URL parameters
 
-Everything below is read once at load in `viewer/js/main.js`; nothing else in
-the address bar is interpreted, so an unknown parameter is inert rather than an
+Everything below is read once at load in `viewer/js/main.js`; apart from the `?hold=` row below,
+nothing else in the address bar is interpreted, so an unknown parameter is inert rather than an
 error. The reader's own state — camera, filter, lens, selection and History date
 — travels in the **fragment**, not the query, and round-trips through *Copy view
 link*.
@@ -1209,6 +1228,7 @@ link*.
 | `?capture=1` | `preserveDrawingBuffer: true`, so `tests/capture.py` and any other CDP screenshot can read the canvas back |
 | `?rawkey=<base64url>` | install an already-derived AES key and skip PBKDF2. **Developer and CI only**: it is how the headless self-test exercises the whole decryption chain, because a 310,000-iteration PBKDF2 promise never settles under Chrome's virtual clock. Derive the value with `analyzer.crypto.derive_key` and the manifest's salt. Putting a real key in a URL puts it in shell history and in the browser's history |
 | `?pass=<passphrase>` | unlock with a passphrase. This one is legitimate to use by hand on a locked city, and the user-facing flow is the `U` key, which derives the key in the browser |
+| `?hold=<state>` | leave the viewer in a named state for a screenshot: `interior`, `hall`, `tour`, `district`, `hover` or `walk` (`viewer/js/main.js:8628`, at the end of `runSelfTest`) |
 
 ---
 
@@ -1265,7 +1285,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **698 tests across 25 modules** as of this revision, all green.
+The suite is **820 tests across 28 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1562,7 +1582,7 @@ panel and the title bar used to overlap outright there, and a status line ran of
 the right edge. The stylesheet now carries two media queries, the breakpoint and
 `prefers-reduced-motion`; it used to carry only the second.
 
-Six self-test checks hold this down rather than trusting it:
+Eight self-test checks hold this down rather than trusting it:
 `scene-has-accessible-name`, `scene-description-resolves`,
 `every-control-has-an-accessible-name`, `focus-rings-visible`,
 `live-regions-wired`, `hud-has-a-responsive-breakpoint`,
@@ -1618,7 +1638,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   698 stdlib tests + committed fixture repositories
+tests/                   820 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results
@@ -1627,7 +1647,11 @@ bench/                   synthetic repository generator and measured results
 `zion.py bench` takes one action, `generate`. There is no `bench run`: the
 subcommand was once listed in the parser's `choices` while printing *not
 implemented yet*, which is the worst of both — an advertised feature that can
-only fail. `zion.py selftest` is the sixth subcommand and needs neither a browser
+only fail. A bare `python3 zion.py bench` now prints the plan (target path,
+file count, commit count) and writes nothing; generation requires the
+explicit action — `python3 zion.py bench generate --files 50000`. (Before this
+change a bare `bench` generated the default 50,000 files into `./bench/tmp/`.)
+`zion.py selftest` is the sixth subcommand and needs neither a browser
 nor a built city; it derives the viewer's check counts straight from
 `viewer/js/main.js`.
 

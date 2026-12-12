@@ -378,8 +378,8 @@ def finalize_health(analysis, git) -> None:
     _finalize_age_impact(files, flags.age)
     flags.notes.append(
         f"Blast radius is listed over every non-test file ({sum(1 for f in files if not f.is_test)} of them) "
-        f"-- vendored code included, because who imports a vendored library is still a blast radius -- which "
-        f"is the same population report.py's impact list uses."
+        f"-- vendored code included as targets, because who imports a vendored library is still a blast radius -- which "
+        f"is the same population report.py's impact list uses; dependents counted excluding tests and vendored, unlike fan-in, which counts importers including tests and vendored."
     )
     analysis.cycles = strongly_connected(edges)
     for cycle_id, members in enumerate(analysis.cycles, start=1):
@@ -815,7 +815,11 @@ def review(analysis) -> dict:
     while `report.py`'s impact list filtered by `not f.is_test`, so one signal
     had two lists and two populations. It now uses `not f.is_test` -- the
     report's predicate -- because a test's dependents are not a blast radius,
-    while a vendored library's are.
+    while a vendored library's are. That unifies the *lists* (both
+    `not is_test` targets); it does not unify the *counts*: `impact`
+    counts dependents excluding tests and vendored, while fan-in
+    (`import_in_degree`) counts importers including tests and vendored.
+    Both populations are named at every publish site (#133/#166).
 
     `populations` names the set each list above is drawn from, so a caller that
     adds up two numbers can see whether they were counted over the same files.
@@ -863,18 +867,18 @@ def review(analysis) -> dict:
             "hotspots": "code files with commits, ranked by commit frequency x size",
             "oversized": "code files in the top 5% by logical lines and 400+ of them",
             "knowledge": "code files whose main owner has not committed in six months",
-            "orphans": "code files nothing imports, that are not entry points, untouched six months",
+            "orphans": "code files nothing imports (including tests and vendored importers), that are not entry points, untouched six months",
             "cycles": "every import cycle found in the resolved import graph",
             "violations": "files with an import that breaks the layering",
             "untested": "risky files no linked test names, by import or name stem",
             "drift": "files CODEOWNERS names to someone who did not write them",
             "complexity": "code files with a definition of 15+ decision points",
-            "impact": "every non-test file something transitively imports (vendored included)",
+            "impact": "every non-test file something transitively imports (vendored included); dependents counted excluding tests and vendored",
             "bugprone": "code files in the top 5% by fix commits, 2+ and a quarter of their commits",
             "codes": "code files that break a declared building code",
             "defects": "code files with 5+ commits, 2+ fixes and 30% fixes",
             "rising": "hotspots whose last 90 days out-commits the 90 before it",
-            "hubs": "importable, non-test, non-vendored files at 3+ imports in and 3+ out",
+            "hubs": "importable, non-test, non-vendored files at 3+ imports in and 3+ out; that fan-in counts including tests and vendored",
             "debt": "code files only: vendored, binary, documentation and data paths are excluded",
             "clones": "pairs of non-test, non-vendored source files sharing a run of fingerprints",
             "hiddenCoupling": "pairs of files in different folders that change together with no import",

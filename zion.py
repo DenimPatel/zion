@@ -272,7 +272,7 @@ def resolve_passphrase(encrypt: bool) -> tuple[str | None, bool]:
     return passphrase, False
 
 
-def cmd_build(args) -> int:
+def cmd_build(args, passphrase: str | None = None) -> int:
     import time
 
     root = args.repo
@@ -285,7 +285,10 @@ def cmd_build(args) -> int:
     # the cache dir otherwise -- the same directory `serve` reads by default.
     explicit = bool(args.output)
     out_dir = args.output or cache_dir_for(root)
-    passphrase = getattr(args, "passphrase", None)
+    # `passphrase` is the caller's resolved key (today only `serve` supplies
+    # one, from its own `resolve_passphrase` call).  A caller that supplies
+    # none -- the real `build` command, whose argparse namespace never carries
+    # the key -- resolves here, once: `ZION_PASSPHRASE`, else the prompt.
     if args.encrypt and not passphrase:
         passphrase, refused = resolve_passphrase(True)
         if refused:
@@ -445,9 +448,8 @@ def cmd_serve(args) -> int:
             max_buildings=args.max_buildings,
             no_source=bool(getattr(args, "no_source", False)),
             compare=args.compare,
-            passphrase=passphrase,
         )
-        code = cmd_build(build_args)
+        code = cmd_build(build_args, passphrase=passphrase)
         if code != 0:
             print(f"error: build failed (exit {code}); not serving {out_dir}", file=sys.stderr)
             return code
@@ -507,13 +509,17 @@ def cmd_serve(args) -> int:
 def cmd_bench(args) -> int:
     from bench import generate_repo
 
+    target = args.dir or os.path.join(os.getcwd(), "bench", "tmp", f"repo-{args.files}")
     if args.action == "generate":
-        target = args.dir or os.path.join(os.getcwd(), "bench", "tmp", f"repo-{args.files}")
         path = generate_repo.generate(target, args.files)
         print(f"generated {args.files} files at {path}")
         return 0
-    print(f"bench action '{args.action}' is not implemented yet", file=sys.stderr)
-    return 2
+    # Bare `bench` (no action) is a plan, never a generation: printing what
+    # `bench generate` would write, and writing nothing, is the whole point of
+    # requiring the explicit action behind a 50,000-file write.
+    print(f"bench plan: {args.files} files, 40 commits at {target}")
+    print(f"run `python3 zion.py bench generate --files {args.files} --dir {target}` to generate it")
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -793,16 +799,33 @@ def build_parser() -> argparse.ArgumentParser:
                           help="compare against the repository at REV (tag, branch or commit)")
     p_report.add_argument("--baseline", default=None, metavar="FILE",
                           help="compare against a summary.json written by an earlier build")
+    # The condition list is derived from `accepted_conditions()` — the same set
+    # `cmd_report` refuses an unknown name against — never typed here: a second
+    # copy of the vocabulary is how `--help` came to name 13 conditions while
+    # the gate accepted far more. Imported here, like `cmd_report` imports it,
+    # so building the parser stays free of the report's import graph until the
+    # report subcommand is actually built.
+    from analyzer.report import accepted_conditions
+
+    conditions = ", ".join(sorted(accepted_conditions()))
     p_report.add_argument("--fail-on", default=None, metavar="LIST",
-                          help="exit 1 when any condition holds: cycles, violations, hotspots, untested, drift, "
-                               "defects, rising-hotspots, hubs, clones, hidden-coupling, debt, zone-of-pain, "
-                               "budgets (from zion.rules.json), <signal>-up, new-<signal> (comma-separated)")
+                          help="exit 1 when any condition holds (comma-separated): "
+                               f"{conditions}, <signal>-up, new-<signal>. "
+                               "Exit 2, refused before analysis (cannot start), for an unknown "
+                               "condition or an empty --fail-on '' (not absent): exit 1 above "
+                               "alone means the gate fired. The <signal>-up and new-<signal> "
+                               "forms need --baseline or --compare.")
     p_report.set_defaults(func=cmd_report)
 
     p_bench = sub.add_parser("bench", help="synthetic scale benchmark")
-    p_bench.add_argument("action", choices=["generate"], default="generate", nargs="?")
-    p_bench.add_argument("--files", type=int, default=50000)
-    p_bench.add_argument("--dir", default=None)
+    # No default action: a bare `bench` prints the plan and writes nothing;
+    # generation needs the explicit `generate` action.
+    p_bench.add_argument("action", choices=["generate"], default=None, nargs="?",
+                         help="generate a synthetic repository (omit to print the plan only)")
+    p_bench.add_argument("--files", type=int, default=50000,
+                         help="number of files to generate (default: 50000)")
+    p_bench.add_argument("--dir", default=None,
+                         help="target directory (default: <cwd>/bench/tmp/repo-<files>)")
     p_bench.set_defaults(func=cmd_bench)
 
     p_self = sub.add_parser("selftest", help="derive the viewer's self-test total from the tree")

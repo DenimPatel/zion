@@ -22,7 +22,18 @@
      panel's own padding, border and header. */
   --minimap-block: calc(var(--minimap-size) + 44px);
   --accent: #ffb347;
-  --accent-dim: #7c5a2a;
+  /* Dim amber, dark enough to read as the accent's shadow rather than the
+     accent itself. #7c5a2a sat at 2.989:1 on --panel-solid and lower on every
+     translucent surface that carries it (2.24:1 on the chip track); #a07436
+     is the same hue (H35.1 S0.495, lightness 0.325 -> 0.420) at >=3:1 on all
+     of them (#19, WCAG luminance in LegendContrastTests). The binding
+     surface is #tour-pause's border against its own 0.12-alpha fill over the
+     #tour panel (0.90 over a white facade): on that stack #a07436 reads
+     3.055:1 inside and 3.757:1 outside -- the walk stops one step past the
+     3:1 line so the worst side clears it at 3.05, not at 3.00. Lightening an
+     accent that only ever sits on dark panels is safe in the other
+     direction too: every --accent-dim consumer was re-checked after the bump. */
+  --accent-dim: #a07436;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -105,9 +116,18 @@ html, body {
 }
 #city-subtitle {
   margin: 3px 0 0;
+  /* Its own backing, like #panels-toggle's (`var(--panel-solid)` there): the
+     subtitle sits over the 3D scene, and --ink-dim on a white facade is
+     2.094:1 while on --panel-solid it is 8.940:1 (#19). The text colour is
+     unchanged; only the surface behind it is new, padded and rounded like
+     the HUD chips so it reads as one chip, not an underline. */
+  background: var(--panel-solid);
   color: var(--ink-dim);
   font-family: var(--mono);
   font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
 }
 
 /* The legend and the key table are reference material, not context, so they can
@@ -315,7 +335,13 @@ h2 {
 .g-badge {
   grid-column: 1;
   font-family: var(--mono);
-  font-size: 7.5px;
+  /* 7.5px was below legible size for the word that carries the row's state
+     ("always" / "off"); 10px is the floor the issue sets (#19). The badge
+     sits in the guide rows' first 32px column, so the text now wraps the
+     column rather than sitting inside it on one line -- "ALWAYS" at 10px
+     mono is ~36px wide, and the grid centres it, so it overflows its cell
+     symmetrically instead of pushing the name column. */
+  font-size: 10px;
   letter-spacing: 0.02em;
   color: #7c8799;
   text-transform: uppercase;
@@ -323,11 +349,16 @@ h2 {
   line-height: 1.1;
 }
 .key-row .chip { grid-column: 2; }
-.key-row.off .g-name, .key-row.off .g-short { color: #64748b; }
+/* #64748b reached only 3.934:1 on --panel-solid; #8593a7 is the same hue
+   (H215.3 S0.162, lightness 0.469 -> 0.588) at 5.999:1 on --panel-solid and
+   >=4.5:1 on the translucent panel and the guide's hover/open washes (#19). */
+.key-row.off .g-name, .key-row.off .g-short { color: #8593a7; }
 .key-row.off .chip { opacity: 0.35; }
 /* Not drawn for this repository: still readable, because "off" and its reason
-   are information. */
-.key-row.disabled { opacity: 0.66; }
+   are information. At 0.66 the --ink-dim text composited onto --panel-solid
+   fell to ~4.50:1 (4.35:1 on the translucent panel over a white facade);
+   0.85 holds it at 6.73:1 / 6.34:1 (#19). */
+.key-row.disabled { opacity: 0.85; }
 .key-row.disabled .chip { background: #64748b !important; }
 
 #guide-notes {

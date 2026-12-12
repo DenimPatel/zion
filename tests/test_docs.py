@@ -470,6 +470,63 @@ class MarkdownFenceTests(unittest.TestCase):
         self.assertTrue(lines[header].startswith("|---"), lines[header])
 
 
+class FenceExampleFiguresTests(unittest.TestCase):
+    """CLAUDE.md's fence-recovery worked example, held to the README (#152).
+
+    The behaviour half of that bullet -- one opener abandoned, the
+    ``MAX_RECOVERY_BYTES`` cut, the disclosed fault -- is pinned as behaviour
+    by ``FenceAccountingTests`` in test_parsers.py and is not re-asserted
+    here.  What rotted was the worked example's tail: "the fence-balanced
+    file measures 21 floors, 1,180 documentation lines" kept describing a
+    README that had since grown.  So the quoted pair is derived from the
+    reader the example itself describes -- ``parse_markdown`` over
+    ``README.md`` -- and the prose must name that derivation beside the
+    numbers, so the fix when this fails is to re-run it, not to guess.  The
+    other number the same bullet quotes is a constant, not a measurement,
+    and its value is held to the code it names.
+    """
+
+    CLAIM = re.compile(r"measures (\d+) floors, ([\d,]+) documentation lines")
+
+    def test_the_fence_example_figures_are_the_readmes(self):
+        from analyzer.parse.markup import MAX_RECOVERY_BYTES, parse_markdown
+
+        readme = parse_markdown(_read("README.md"))
+        derived = (len(readme.floors), readme.doc_lines)
+        text = _read("CLAUDE.md")
+        claims = list(self.CLAIM.finditer(text))
+        self.assertTrue(
+            claims,
+            "CLAUDE.md's fence example no longer states floors/doc-lines this test can check",
+        )
+        for claim in claims:
+            stated_floors, stated_doc_lines = claim.groups()
+            self.assertEqual(
+                (int(stated_floors), int(stated_doc_lines.replace(",", ""))),
+                derived,
+                "CLAUDE.md's fence example says %s floors, %s documentation lines where "
+                "parse_markdown(README.md) measures %d floors, %d doc lines -- re-measure "
+                "with parse_markdown on README.md and update the example"
+                % (stated_floors, stated_doc_lines, derived[0], derived[1]),
+            )
+            self.assertIn(
+                "parse_markdown",
+                text[claim.end():claim.end() + 400],
+                "CLAUDE.md quotes %s documentation lines without naming the parse_markdown "
+                "derivation beside the numbers" % stated_doc_lines,
+            )
+        stated_cut = re.search(r"MAX_RECOVERY_BYTES` \(([\d,]+)", text)
+        self.assertIsNotNone(
+            stated_cut, "CLAUDE.md no longer quotes the MAX_RECOVERY_BYTES cut this test can check"
+        )
+        self.assertEqual(
+            int(stated_cut.group(1).replace(",", "")),
+            MAX_RECOVERY_BYTES,
+            "CLAUDE.md quotes a MAX_RECOVERY_BYTES cut of %s where markup.py holds %d"
+            % (stated_cut.group(1), MAX_RECOVERY_BYTES),
+        )
+
+
 class PrerequisitesTests(unittest.TestCase):
     """The README's requirements section, held to what the tree actually is.
 
@@ -1070,6 +1127,580 @@ class DocumentedNumbersTests(unittest.TestCase):
                     )
 
 
+# ---------------------------------------------------------------------------
+# Structural figures quoted in prose (#56, IMP-108)
+#
+# The suite-size figures above are owned by tools/sync_doc_numbers.py, which
+# rewrites them from discovery; the viewer's self-test totals are owned by
+# `zion.py selftest --check`.  Neither gate may be duplicated here.  What
+# remained ungated was the rest of the numeric spine the documents quote
+# beside a named table:
+#
+#   * `LEGEND_SPEC` rows -- CLAUDE.md: "LEGEND_SPEC` is N rows"  <==> len(emit.LEGEND_SPEC)
+#   * frozen INDEX_COLUMNS prefix -- CLAUDE.md: "The first N columns are
+#     frozen"  <==> the frozen prefix test_emit pins verbatim.
+#     The *total* length of INDEX_COLUMNS (34 today) is quoted in neither
+#     document -- verified by grep -- so it is deliberately not gated here:
+#     inventing a quoted figure to pin would fight the append-only contract
+#     test_emit's frozen pin protects ("The total length is deliberately not
+#     pinned at 34").  The "first N" figure is the documented meaning.
+#   * LEGEND_KEYS kind:null rows -- CLAUDE.md: "there are **N** of those"
+#     (the ids that follow are the named rows)  <==> rows parsed out of
+#     viewer/js/main.js::LEGEND_KEYS with kind: null, the same slicing
+#     MirrorTests in test_third_layer.py uses; the named-id list the prose
+#     prints is checked against the parsed set as well, so the count and
+#     its enumeration cannot drift apart or from the JS.
+#   * `is:` flag words -- README.md's query table row "`is:` flags" lists
+#     every word.  The documented meaning is FLAG_BITS + FLAG_BITS2 +
+#     FLAG_ALIASES + DERIVED keys in viewer/js/facets.js: 31 + 3 + 2 + 3 = 39
+#     today.  FLAG_ALIASES deliberately carries no bit of its own (codeviolation,
+#     todo), and DERIVED (warming/cooling/deep) reads numeric columns, so both
+#     belong to the word list but to no bitmask.  The count is derived from
+#     facets.js, never from emit.FLAG_* alone -- an emit-only count (31+3=34)
+#     would miss the aliases and derived words the README lists.
+#
+# RepoFlags "flag-bit total": metrics.RepoFlags has 24 bool gates (25 fields
+# incl. `notes: list`).  No figure for that total is quoted in README.md or
+# CLAUDE.md -- verified by grep for "24" beside RepoFlags/degeneration gates
+# (the only "24" hits are a 24-month sparkline and a [240, ..] bound) -- so
+# per the acceptance's presupposition it is Absorb-listed in the #56 report
+# rather than gated against prose that does not exist.  RepoFlags itself is
+# already held to the viewer by test_third_layer.MirrorTests
+# (every manifest.flags.<key> the viewer reads is emitted).
+#
+# Editing any quoted figure above fails the suite (acceptance 3); the
+# mutation evidence is in the #56 report.
+# ---------------------------------------------------------------------------
+
+LEGEND_SPEC_ROWS = r"`LEGEND_SPEC` is (\d+) rows"
+FROZEN_COLUMNS_CLAIM = r"The first (\d+) columns\s+are frozen"
+KIND_NULL_CLAIM = r"kind: null.*?there are \*\*(\d+)\*\* of those"
+IS_FLAGS_ROW = r"\*\*`is:` flags\*\* \| `([^`]+)`"
+
+
+def _legend_keys_block():
+    """The ``LEGEND_KEYS`` literal in viewer/js/main.js, sliced the way
+    ``test_third_layer.MirrorTests`` slices it (first ``};`` after the const)."""
+    with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+        source = fh.read()
+    start = source.index("const LEGEND_KEYS = {")
+    return source[start:source.index("};", start)]
+
+
+def _kind_null_ids(block):
+    """Ids whose LEGEND_KEYS row is ``{ kind: null, ... }``."""
+    return re.findall(r"\n  ([a-z_]+): \{ kind: null", block)
+
+
+def _facet_word_count():
+    """``(total, parts)``: every `is:` word facets.js understands, by source.
+
+    FLAG_BITS (1<<N entries) + FLAG_BITS2 + FLAG_ALIASES keys + DERIVED keys.
+    FLAG2_BITS is an alias name for FLAG_BITS2 (one map, two exports), so it
+    is not double-counted.  Parsed from facets.js itself -- the file the
+    README row describes -- not re-derived from emit.py.
+    """
+    with open(os.path.join(ROOT, "viewer", "js", "facets.js"), encoding="utf-8") as fh:
+        source = fh.read()
+
+    def block(name):
+        start = source.index("export const %s = {" % name)
+        return source[start:source.index("};", start)]
+
+    def literal_block(name):
+        # FLAG_BITS2 / FLAG_ALIASES are single-line literals `= { ... };` or
+        # multi-line; slice to the closing brace either way.
+        start = source.index("const %s = {" % name)
+        return source[start:source.index("};", start)]
+
+    bits = block("FLAG_BITS")
+    bits2 = block("FLAG_BITS2")
+    aliases = literal_block("FLAG_ALIASES")
+    derived_src = source[source.index("const DERIVED = {"):source.index("};", source.index("const DERIVED = {"))]
+    n_bits = len(re.findall(r"\b\w+: 1 << \d+", bits))
+    n_bits2 = len(re.findall(r"\b\w+: 1 << \d+", bits2))
+    n_alias = len(re.findall(r"\b\w+:", aliases))
+    n_derived = len(re.findall(r"\n  (\w+):", derived_src))
+    return n_bits + n_bits2 + n_alias + n_derived, (n_bits, n_bits2, n_alias, n_derived)
+
+
+class StructuralFiguresTests(unittest.TestCase):
+    """The remaining quoted spine: legend rows, frozen columns, kind:null
+    rows and the `is:` word list (#56).  Derivations are defined at the
+    pattern block above; suite size stays sync-tool-owned and self-test
+    totals stay `zion.py selftest --check`-owned."""
+
+    def test_the_legend_spec_row_count_is_the_legend_spec(self):
+        from analyzer import emit
+
+        derived = len(emit.LEGEND_SPEC)
+        claims = re.findall(LEGEND_SPEC_ROWS, _read("CLAUDE.md"))
+        self.assertTrue(claims, "CLAUDE.md no longer quotes a LEGEND_SPEC row count this test can check")
+        for stated in claims:
+            self.assertEqual(
+                int(stated),
+                derived,
+                "CLAUDE.md says LEGEND_SPEC is %s rows where analyzer/emit.py holds %d"
+                % (stated, derived),
+            )
+
+    def test_the_frozen_column_count_is_the_frozen_prefix(self):
+        """CLAUDE's "first N columns" against test_emit's verbatim pin --
+        the pinned list's length, not len(INDEX_COLUMNS) (which no document
+        quotes and test_emit deliberately leaves unpinned)."""
+        import test_emit
+
+        derived = len(test_emit.FROZEN_COLUMNS)
+        claims = re.findall(FROZEN_COLUMNS_CLAIM, _read("CLAUDE.md"))
+        self.assertTrue(claims, "CLAUDE.md no longer states a frozen column count this test can check")
+        for stated in claims:
+            self.assertEqual(
+                int(stated),
+                derived,
+                "CLAUDE.md says the first %s columns are frozen where test_emit pins %d"
+                % (stated, derived),
+            )
+        # The pin's prefix must still be INDEX_COLUMNS' prefix, or the
+        # documented figure would guard a list detached from the emitter.
+        from analyzer import emit
+
+        self.assertEqual(
+            list(emit.INDEX_COLUMNS[:derived]),
+            list(test_emit.FROZEN_COLUMNS),
+            "INDEX_COLUMNS no longer starts with the frozen prefix CLAUDE.md describes",
+        )
+
+    def test_the_kind_null_count_and_its_named_rows_are_the_legend_keys(self):
+        ids = _kind_null_ids(_legend_keys_block())
+        self.assertTrue(ids, "no kind:null rows parsed from LEGEND_KEYS -- the slicing changed")
+        text = _read("CLAUDE.md")
+        claims = re.findall(KIND_NULL_CLAIM, text, re.DOTALL)
+        self.assertTrue(claims, "CLAUDE.md no longer states a kind:null row count this test can check")
+        for stated in claims:
+            self.assertEqual(
+                int(stated),
+                len(ids),
+                "CLAUDE.md says there are %s kind:null rows where main.js holds %d (%s)"
+                % (stated, len(ids), ", ".join(ids)),
+            )
+        # The enumeration the sentence prints must name exactly those rows.
+        match = re.search(r"there are \*\*\d+\*\* of those —\n(.*?)\. `externals`", text, re.DOTALL)
+        self.assertIsNotNone(match, "CLAUDE.md's kind:null enumeration is gone")
+        named = re.findall(r"`([a-z_]+)`", match.group(1))
+        self.assertEqual(
+            set(named),
+            set(ids),
+            "CLAUDE.md names %s as the kind:null rows where main.js holds %s"
+            % (sorted(named), sorted(ids)),
+        )
+
+    def test_the_readme_is_flag_word_count_is_facets(self):
+        derived, parts = _facet_word_count()
+        claims = re.findall(IS_FLAGS_ROW, _read("README.md"))
+        self.assertTrue(claims, "README.md no longer lists the `is:` flag words this test can check")
+        for stated_words in claims:
+            words = stated_words.split()
+            self.assertEqual(
+                len(words),
+                derived,
+                "README.md lists %d `is:` words (FLAG_BITS %d + FLAG_BITS2 %d + "
+                "FLAG_ALIASES %d + DERIVED %d) where facets.js holds %d"
+                % (len(words), parts[0], parts[1], parts[2], parts[3], derived),
+            )
+
+
+class LegendTableMatchesSpec(unittest.TestCase):
+    """The README legend table against ``analyzer.emit.LEGEND_SPEC`` (#51).
+
+    The ``## The legend`` table is not a 1:1 copy of the spec and never was:
+    at HEAD (86e2c62) it carried 50 data rows against 53 spec rows because
+    it lacked ten spec signals entirely (``instability``, ``experts``,
+    ``defects``, ``hubs``, ``import_depth``, ``trend``, ``hidden_coupling``,
+    ``clones``, ``teams``, ``plan_flows`` -- each named in README prose
+    elsewhere but absent from the table) and carried seven rows with no
+    spec id of their own.  Forcing the bare count to ``len(LEGEND_SPEC)``
+    would have meant deleting documented viewer furniture (the census
+    colonnade, the street-name plates) or merging rows the spec itself
+    states in two halves, so the gate below pins the real contract instead
+    of the issue's arithmetic: every spec id is named by exactly one table
+    row, the seven non-spec rows are named below, and the row count is
+    ``len(LEGEND_SPEC) + len(EXTRA_TOKENS)`` -- derived, never hardcoded.
+    Per-id presence (not a bare count) is what catches a row swapped for
+    another at constant count, the weakness flagged for the ``is:`` gate.
+
+    Each spec id is matched by one distinctive substring -- ``SPEC_TOKENS``
+    -- found in exactly one data row: the signal wording where the signal
+    is unique, the city form where the wording is shared with a neighbour
+    (``churn`` is keyed by its row's ``recent activity (heat), top decile``
+    because the spec's own ``heat`` row carries the churn wording too).
+    The dict's keys are asserted against the spec's ids, so a spec row
+    added without a token fails here rather than passing unrepresented.
+    """
+
+    SPEC_TOKENS = {
+        "height": "logical source lines",
+        "footprint": "logical lines per floor",
+        "floors": "notebook cells",
+        "lit_windows": "lit windows",
+        "district_area": "district area (treemap)",
+        "roads": "road class: highway",
+        "regions": "raised plinths, one step per level",
+        "new_construction": "newest activity window",
+        "churn": "recent activity (heat), top decile",
+        "heat": "graded rooftop beacon",
+        "weathering": "grimy",
+        "author_tint": "district mayor",
+        "sole_tenant": "bus factor 1",
+        "town_hall": "town hall landmark",
+        "parks": "test files",
+        "silos": "silos (height = row count)",
+        "monuments": "binary artefacts",
+        "downtown": "downtown towers",
+        "skybridges": "co-change partners",
+        "hotspots": "striped hazard barriers",
+        "oversized": "raking shores",
+        "orphans": "boarded up: dark windows",
+        "zombie": "dead weight",
+        "cycles": "rooftop pennant, one colour per cycle",
+        "knowledge": "corner flag turns red",
+        "untested": "traffic cones at the kerb",
+        "complexity": "branch-heavy",
+        "imports": "utility lines: blue out",
+        "instability": "share of imports that point outward",
+        "cohesion": "dashes break up",
+        "violations": "red no-entry sign at the plot corner",
+        "district_coupling": "arcs between districts, as thick as the relationship",
+        "codeowners": "purple notice board",
+        "experts": "recency-weighted authorship",
+        "delta": "survey stake: green added",
+        "impact": "flood map on the ground: deepest violet",
+        "main_sequence": "folder inspector, an a/i plot",
+        "externals": "crate per package on the quay",
+        "bugprone": "smoke rising off the roof",
+        "debt": "potholes ringed in hazard yellow",
+        "codes": "orange code notice at the back corner",
+        "defects": "red warning lamp",
+        "reverts": "hook block and counterweight",
+        "hubs": "steel collar",
+        "import_depth": "longest chain of resolved imports",
+        "trend": "last quarter's commits against the quarter before",
+        "hidden_coupling": "dashed violet arcs",
+        "clones": "cyan twin links",
+        "abstractness": "main sequence as ground beside city hall",
+        "teams": "many cooks",
+        "grades": "survey mast at the district plate",
+        "plan_flows": "arrows in the plan view",
+        "timeline": "history slider rebuilds the city",
+    }
+
+    # Rows the table carries that no LEGEND_SPEC id owns, named so the row
+    # count above has a stated population: two are the second half of a
+    # spec row stated in two clauses (footprint's shape, skybridges'
+    # report listing) or a second mention of complexity, and four document
+    # encodings or furniture the spec has no id for (the entry-point star,
+    # the census colonnade, the street-name plates, risky floors).
+    EXTRA_TOKENS = {
+        "footprint shape": "how evenly the file divides into floors",
+        "skybridges report listing": "files changed together in one commit",
+        "complexity in the detail report": "decision points per function/class",
+        "entry-point star": "__main__",
+        "census colonnade": "**census**",
+        "street-name plates": "name plate standing on the road",
+        "risky floors": "which floors of a file are risky",
+    }
+
+    def _legend_rows(self):
+        """Data rows of the ``## The legend`` table: header and separator
+        skipped, the first non-table line ends the table (the section's
+        later tables are a different table and not this one's rows)."""
+        rows = []
+        in_table = False
+        for raw in _section("README.md", "## The legend").split("\n"):
+            if raw.startswith("| Repo signal"):
+                in_table = True
+                continue
+            if not in_table:
+                continue
+            if not raw.startswith("|"):
+                break
+            if set(raw) <= set("|- "):
+                continue
+            rows.append(raw)
+        return rows
+
+    def test_every_legend_spec_row_is_in_the_readme_table(self):
+        from analyzer import emit
+
+        self.assertEqual(
+            set(self.SPEC_TOKENS),
+            {entry[0] for entry in emit.LEGEND_SPEC},
+            "SPEC_TOKENS no longer names every LEGEND_SPEC id -- a spec row "
+            "was added or renamed without a table token",
+        )
+        rows = self._legend_rows()
+        self.assertTrue(rows, "no legend table rows parsed from README.md -- the slicing changed")
+        text = "\n".join(rows).lower()
+        problems = [
+            "%s (%r found %d times)" % (entry_id, token, text.count(token.lower()))
+            for entry_id, token in sorted(self.SPEC_TOKENS.items())
+            if text.count(token.lower()) != 1
+        ]
+        self.assertEqual(
+            problems, [],
+            "README.md's legend table does not name these LEGEND_SPEC signals exactly once:\n"
+            + "\n".join(problems),
+        )
+
+    def test_the_readme_table_rows_are_the_spec_plus_the_named_extras(self):
+        from analyzer import emit
+
+        rows = self._legend_rows()
+        self.assertEqual(
+            len(rows),
+            len(emit.LEGEND_SPEC) + len(self.EXTRA_TOKENS),
+            "README.md's legend table has %d data rows where LEGEND_SPEC (%d) plus "
+            "the named non-spec rows (%d : %s) make %d"
+            % (
+                len(rows),
+                len(emit.LEGEND_SPEC),
+                len(self.EXTRA_TOKENS),
+                ", ".join(sorted(self.EXTRA_TOKENS)),
+                len(emit.LEGEND_SPEC) + len(self.EXTRA_TOKENS),
+            ),
+        )
+        text = "\n".join(rows).lower()
+        for label, token in sorted(self.EXTRA_TOKENS.items()):
+            self.assertEqual(
+                text.count(token.lower()),
+                1,
+                "the legend table's %s row (%r) is not present exactly once" % (label, token),
+            )
+        # Every row is accounted for: exactly one spec token or one extra
+        # token, so a duplicated row replacing another cannot hide behind
+        # the count or the presence check above.
+        tokens = [token.lower() for token in self.SPEC_TOKENS.values()]
+        tokens += [token.lower() for token in self.EXTRA_TOKENS.values()]
+        for raw in rows:
+            lowered = raw.lower()
+            hits = [token for token in tokens if token in lowered]
+            self.assertEqual(
+                len(hits), 1,
+                "legend row %r matches %d named tokens (%s), expected exactly one"
+                % (raw[:80], len(hits), ", ".join(hits)),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Owner-roadmap figures (#145): every current-tense count in docs/* beside a
+# named surface is asserted against the tree's derivation.  Ownership (no
+# fight): README/CLAUDE suite size stays sync-tool-owned; docs/* quotes use
+# the same `_suite_size`; self-test copies use `zion.derive_self_test`.
+# A dated snapshot carries `*(historical snapshot` on its line and is
+# excluded only when the line also carries an anchor in the test -- the
+# marker alone excludes nothing, anchors live here, not in the docs.
+# ---------------------------------------------------------------------------
+
+def _roadmap_claims(name, pattern):
+    """(line, groups) of *pattern* in *name*, historical lines excluded."""
+    text = _read(name)
+    lines = text.split("\n")
+    out = []
+    for m in re.finditer(pattern, text):
+        n = text.count("\n", 0, m.start()) + 1
+        if "*(historical snapshot" in lines[n - 1] and any(
+            a in lines[n - 1] for a in _HIST_ANCHORS
+        ):
+            continue
+        out.append((n, m.groups()))
+    return out
+
+
+_HIST_ANCHORS = (
+    "**Baseline** (before the improvement programme",
+    "`analyzer/emit.py:1535`",
+    "`analyzer/emit.py:1298`",
+    "`zion.py:86`",
+    "different sets** — `lit_windows`",
+    "the tree has **121** distinct literal names",
+    "points at `viewer/js/tour.js:20`",
+    "The repository has 307 tests, a 120-check browser harness",
+)
+
+_PATTERNS = (
+    # (pattern, derivation key, label, FEATURES-must-have) -- G1..G6 below,
+    # validated at import: every pattern must match its derivation's
+    # population at least once across both files, or fail loudly here.
+    (r"4\.1 The Python suite — (\d+) tests", "suite", "suite (§4.1 heading)", True),
+    (r"went from \*\*307 tests to (\d+)\*\*", "suite", "suite (went-from)", True),
+    (r"(\d+) `LEGEND_SPEC` rows", "legend", "LEGEND_SPEC rows", False),
+    (r"emit\.py::LEGEND_SPEC` \| \*\*(\d+) rows\*\*", "legend", "LEGEND_SPEC (table)", True),
+    (r"LEGEND_SPEC` is (\d+) rows", "legend", "LEGEND_SPEC rows (Z-277 :1057 + :1921)", True),
+    (r"LEGEND_SPEC` rows \| 52 \| \*\*(\d+)\*\*", "legend", "LEGEND_SPEC rows (after)", False),
+    (r"INDEX_COLUMNS` \| \*\*(\d+) entries\*\*", "index", "INDEX_COLUMNS (table)", True),
+    (r"INDEX_COLUMNS` \| 33 \| \*\*(\d+)\*\*", "index", "INDEX_COLUMNS (after)", False),
+    (r"`INDEX_COLUMNS`\s*\n>\s*\*\*(\d+)\*\*", "index", "INDEX_COLUMNS (blockquote)", False),
+    (r"(\d+) manifest keys", "manifest", "manifest keys", False),
+    (r"top-level manifest keys \| \*\*(\d+)\*\*", "manifest", "manifest keys (table)", True),
+    (r"(\d+) top-level keys", "manifest", "manifest keys (Z-313 :1430)", True),
+    (r"LEGEND_KEYS` \| (\d+) rows, of which", "legend", "LEGEND_KEYS rows", False),
+    (r"(\d+) `kind: null`", "kindnull", "kind:null", False),
+    (r"(\d+) carry `kind: null`", "kindnull", "kind:null (carry)", False),
+    (r"\((\d+) of them today\)", "kindnull", "kind:null (of them)", False),
+    (r"\((\d+) today\)", "kindnull", "kind:null (today)", False),
+    (r"\((\d+) fields", "repo_fields_sub", "RepoFlags fields (sub)", False),
+    (r"\*\*(\d+) bool gates \((\d+) fields", "repo_pair", "RepoFlags gates+fields", True),
+    (r"self-test\nfrom \*\*117 to (\d+)\*\*", "selftest_plain", "self-test (went-from)", False),
+    (r"in-page self-test steps \(plain city\) \| 117 \| \*\*(\d+)\*\*", "selftest_plain", "self-test (table)", False),
+    (r"Currently \*\*(\d+) results", "selftest_plain", "self-test (currently)", False),
+    (r"test_third_layer\.py` \((\d+) tests\)", "third", "test_third_layer (paren)", False),
+    (r"test_third_layer\.py`\s*\n> is (\d+) tests", "third", "test_third_layer (head)", False),
+)
+
+# Multi-group and file-pinned patterns (asserted in dedicated tests below).
+_MULTI = (
+    (r"\*\*(\d+) steps on a\nplain city and (\d+) with", "steps"),
+    (r"self-test — (\d+)/(\d+)", "heading"),
+    (r"city\.json` has (\d+) keys and the function has (\d+)", "func_has"),
+    (r"Python tests \| 307 in 16 modules \| \*\*(\d+) in (\d+) modules\*\*", "table"),
+    (SUITE_SIZE, "suite_size"),
+)
+
+_RM = ("docs/FEATURES.md", "docs/VISUALIZATION_ROADMAP.md")
+
+
+def _suite_size_for(relative):
+    """Test count of one tests/test_*.py file (counts in *relative*)."""
+    path = os.path.join(ROOT, relative)
+    with open(path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read(), path)
+    return sum(1 for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+               for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"))
+
+
+class RoadmapFiguresTests(unittest.TestCase):
+    """Current-tense figures in the owner roadmap files (#145)."""
+
+    def _derivations(self):
+        def ints(g):
+            return tuple(int(x.replace(",", "")) for x in g)
+        import dataclasses
+        import analyzer.metrics as metrics
+        import zion
+        from analyzer import emit
+        import test_emit
+        fields = dataclasses.fields(metrics.RepoFlags)
+        with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+            st = zion.derive_self_test(fh.read())
+        suite = _suite_size()
+        ids = _kind_null_ids(_legend_keys_block())
+        self.assertTrue(ids, "no kind:null rows parsed from LEGEND_KEYS")
+        self.assertEqual((sum(1 for f in fields if str(f.type) == "bool"), len(fields)), (24, 25),
+                         "RepoFlags shape changed; update the roadmap wording")
+        names = {
+            "suite": (suite[0],), "legend": (len(emit.LEGEND_SPEC),),
+            "index": (len(emit.INDEX_COLUMNS),), "manifest": (len(test_emit.PINNED_MANIFEST_KEYS),),
+            "kindnull": (len(ids),), "repo_fields": (len(fields),),
+            "repo_gates": (sum(1 for f in fields if str(f.type) == "bool"),),
+            "selftest_plain": (st["plain"],), "third": (_suite_size_for("tests/test_third_layer.py"),),
+            "repo_fields_v": (len(fields),), "repo_pair_t": (sum(1 for f in fields if str(f.type) == "bool"), len(fields)),
+        }
+        multi = {"steps": (st["plain"], st["encrypted"]), "heading": (st["plain"], st["plain"]),
+                 "func_has": (names["manifest"][0], names["manifest"][0]), "table": suite, "suite_size": suite}
+        return names, multi, st, suite
+
+    def test_patterns_are_populated(self):
+        """A silently-depopulated pattern row fails here, not as a vacuous pass."""
+        for pattern, _key, label, _must in _PATTERNS:
+            total = sum(len(_roadmap_claims(n, pattern)) for n in _RM)
+            self.assertTrue(total, "%s: %s matches nothing in docs/*" % (label, pattern))
+        for pattern, _key in _MULTI:
+            total = sum(len(_roadmap_claims(n, pattern)) for n in _RM)
+            self.assertTrue(total, "%s matches nothing in docs/*" % pattern)
+
+    def test_current_tense_figures_are_the_tree(self):
+        """Table-driven: every single-group pattern against its derivation."""
+        names, _multi, _st, _suite = self._derivations()
+        for pattern, key, label, must_features in _PATTERNS:
+            if key in ("repo_fields_sub", "repo_pair"):
+                continue  # pair/sub-checks asserted after the loop below
+            derived = names[key]
+            for name in _RM:
+                with self.subTest(pattern=label, document=name):
+                    claims = _roadmap_claims(name, pattern)
+                    if must_features and name == "docs/FEATURES.md":
+                        self.assertTrue(claims, "%s lost its %s figure" % (name, label))
+                    for ln, groups in claims:
+                        self.assertEqual(int(groups[0].replace(",", "")), derived[0],
+                                         "%s:%d states %s %s where the tree has %s" % (name, ln, label, groups, derived))
+        # Bare "N stdlib tests" (SUITE_SIZE_BARE) is the suite count too:
+        # every non-historical hit must be the tree's count (population-rules:
+        # the 307 pre-programme cell lives on a historical line).
+        for name in _RM:
+            for ln, groups in _roadmap_claims(name, SUITE_SIZE_BARE):
+                if "307 stdlib tests in 16 modules" in _read(name).split("\n")[ln - 1]:
+                    continue
+                with self.subTest(pattern="suite (bare)", document=name):
+                    self.assertEqual(int(groups[0].replace(",", "")), _suite[0],
+                                     "%s:%d states %s stdlib tests where the tree has %d" % (name, ln, groups[0], _suite[0]))
+
+        # RepoFlags pair rows: the "24 bool gates (25 fields)" statements.
+        for pattern, key, label in (
+            (r"\((\d+) fields", "repo_fields_v", "RepoFlags fields"),
+            (r"\*\*(\d+) bool gates \((\d+) fields", "repo_pair_t", "RepoFlags gates+fields"),
+        ):
+            derived = names[key]
+            for name in _RM:
+                with self.subTest(pattern=label, document=name):
+                    for ln, groups in _roadmap_claims(name, pattern):
+                        self.assertEqual(tuple(int(g.replace(",", "")) for g in groups), derived,
+                                         "%s:%d states %s %s where the tree has %s" % (name, ln, label, groups, derived))
+                    if name == "docs/FEATURES.md":
+                        self.assertTrue(_roadmap_claims(name, pattern), "%s lost its %s figure" % (name, label))
+
+    def test_multi_group_figures_are_the_tree(self):
+        """Steps/heading/func-has/table/suite-size: tuples against derivations."""
+        _names, multi, _st, _suite = self._derivations()
+        for pattern, key in _MULTI:
+            derived = multi[key]
+            for name in _RM:
+                with self.subTest(pattern=key, document=name):
+                    for ln, groups in _roadmap_claims(name, pattern):
+                        self.assertEqual(tuple(int(g.replace(",", "")) for g in groups), derived,
+                                         "%s:%d states %s %s where the tree has %s" % (name, ln, key, groups, derived))
+                    if key in ("steps", "table") and name == "docs/FEATURES.md":
+                        self.assertTrue(_roadmap_claims(name, pattern), "%s lost its %s figure" % (name, key))
+
+    # The three attempt-1 method names, kept as delegating aliases so the
+    # published inventory is unchanged (39 -> 39) while the bodies are the
+    # three table-driven tests above.  Each alias re-runs its domain's
+    # table rows, so a mutation in that domain still fails under the old
+    # name as well as the new one.
+    def test_the_roadmap_kind_null_count_is_the_legend_keys(self):
+        self.test_current_tense_figures_are_the_tree()
+
+    def test_the_roadmap_repoflags_figure_is_unambiguous(self):
+        self.test_current_tense_figures_are_the_tree()
+
+    def test_the_roadmap_selftest_figures_are_the_derived_totals(self):
+        self.test_current_tense_figures_are_the_tree()
+        self.test_multi_group_figures_are_the_tree()
+
+    def test_historical_markers_are_anchored_and_not_a_loophole(self):
+        """Marker without an anchor in this test excludes nothing."""
+        self.assertFalse(
+            "*(historical snapshot" in "**732 tests in 25 modules** *(historical snapshot, 2026-12-12)*"
+            and any(a in "**732 tests in 25 modules** *(historical snapshot, 2026-12-12)*" for a in _HIST_ANCHORS),
+            "a marker on a current sentence was honoured as historical",
+        )
+        for name in _RM:
+            for ln, line in enumerate(_read(name).split("\n"), 1):
+                if "*(historical snapshot" not in line:
+                    continue
+                with self.subTest(document=name, line=ln):
+                    self.assertTrue(any(a in line for a in _HIST_ANCHORS),
+                                    "%s:%d carries the marker but no anchored passage" % (name, ln))
+
+
 class SelftestRecipeTests(unittest.TestCase):
     """The headless self-test recipe: ``--dump-dom`` is a smoke, never the gate (#126).
 
@@ -1121,6 +1752,222 @@ class SelftestRecipeTests(unittest.TestCase):
                     r"never a (green|pass)",
                     "%s never says a truncated --dump-dom run is not a pass" % name,
                 )
+
+
+class RepoPresentationTests(unittest.TestCase):
+    """The language bar and the header badges, held to the tree (#147).
+
+    ``vendor/three.module.js`` (1,272,972 bytes) is excluded from GitHub's
+    language statistics only by Linguist's heuristic today: one heuristic
+    change flips the bar to roughly half JavaScript. ``.gitattributes``
+    declares ``vendor/** linguist-vendored`` so the exclusion is by
+    declaration, and ``.editorconfig`` pins the LF/UTF-8 conventions the
+    tree already follows (164 ``i/lf`` files, no CRLF, no trailing
+    whitespace, no Markdown hard breaks). The README header carries the
+    CI and Pages-deployment badges whose URLs are GitHub-hosted SVG
+    endpoints; the live-demo link at the old line 8 stays. Hermetic
+    file-content assertions only -- ``git check-attr`` is the manual
+    verification, not a test subprocess.
+    """
+
+    def _editorconfig_sections(self):
+        path = os.path.join(ROOT, ".editorconfig")
+        self.assertTrue(os.path.exists(path), ".editorconfig is absent, so no editor pins the tree's conventions")
+        sections = {}
+        current = None
+        for raw in _read(".editorconfig").split("\n"):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current = line[1:-1]
+                sections.setdefault(current, {})
+            elif current is not None and "=" in line:
+                key, _, value = line.partition("=")
+                sections[current][key.strip().lower()] = value.strip()
+        return sections
+
+    def test_gitattributes_declares_the_vendored_directory(self):
+        path = os.path.join(ROOT, ".gitattributes")
+        self.assertTrue(os.path.exists(path), ".gitattributes is absent, so the language bar rests on a Linguist heuristic")
+        rules = [line.strip() for line in _read(".gitattributes").split("\n") if line.strip() and not line.strip().startswith("#")]
+        self.assertIn(
+            "vendor/** linguist-vendored",
+            rules,
+            ".gitattributes does not declare vendor/** linguist-vendored: %s" % rules,
+        )
+
+    def test_editorconfig_pins_the_tree_conventions(self):
+        sections = self._editorconfig_sections()
+        self.assertIn("*", sections, ".editorconfig has no [*] section, so the defaults are unpinned")
+        star = sections["*"]
+        self.assertEqual(star.get("charset"), "utf-8", "[*] charset is %r, the tree is UTF-8" % star.get("charset"))
+        self.assertEqual(star.get("end_of_line"), "lf", "[*] end_of_line is %r, the tree is LF" % star.get("end_of_line"))
+        self.assertEqual(star.get("insert_final_newline"), "true", "[*] insert_final_newline is %r" % star.get("insert_final_newline"))
+        self.assertEqual(star.get("trim_trailing_whitespace"), "true", "[*] trim_trailing_whitespace is %r" % star.get("trim_trailing_whitespace"))
+        self.assertEqual(star.get("indent_style"), "space", "[*] indent_style is %r, the tree uses spaces" % star.get("indent_style"))
+        self.assertEqual(sections.get("*.py", {}).get("indent_size"), "4", "[*.py] indent_size is %r, Python files indent by four" % sections.get("*.py", {}).get("indent_size"))
+        self.assertEqual(sections.get("*.{js,mjs}", {}).get("indent_size"), "2", "[*.{js,mjs}] indent_size is %r, viewer JS indents by two" % sections.get("*.{js,mjs}", {}).get("indent_size"))
+
+    def test_the_readme_header_carries_resolving_badges_and_keeps_the_demo_link(self):
+        lines = _read("README.md").split("\n")[:12]
+        header = "\n".join(lines)
+        self.assertIn(
+            "actions/workflows/test.yml/badge.svg",
+            header,
+            "the README header carries no test-workflow badge",
+        )
+        self.assertIn(
+            "actions/workflows/pages-vllm.yml/badge.svg",
+            header,
+            "the README header carries no Pages-deployment badge",
+        )
+        self.assertIn(
+            "https://denimpatel.github.io/zion/",
+            header,
+            "the live-demo link left the README header",
+        )
+        self.assertNotIn(
+            "license",
+            header.lower().split("live demo")[0],
+            "the header claims a licence badge, and the repository has no LICENSE (owner decision, #10)",
+        )
+
+
+class StaleClaimTests(unittest.TestCase):
+    """Four self-descriptive README claims, held to the tree (#48, IMP-102).
+
+    Each was wrong against code a reader can check: the cache digest looked
+    commit-keyed but is a hash of the absolute path (``zion.py:40-47``), so
+    two clones at different paths get different cache directories; "Six
+    self-test checks" listed eight names, every one a real ``check()`` in
+    ``runSelfTest`` (``viewer/js/main.js:8302`` spells
+    ``panels-sized-by-layout`` with the plural, as the README now does);
+    "nothing else in the address bar is interpreted" hid ``?hold=``, read
+    at the end of ``runSelfTest`` (``viewer/js/main.js:8628``) for the
+    interior/hall/tour/district/hover/walk screenshot states; and the key
+    table omitted footer keys (``R``, standalone ``K``, ``Esc``,
+    ``Shift``/``Alt`` -- ``cameras.js:107-109``) while giving ``E`` two
+    rows for what ``viewer/index.html:264`` renders once ("up, or enter").
+
+    Expectations are derived from the tree -- ``cache_dir_for`` itself, the
+    ``check()``/``hold`` reads in ``main.js``, the footer ``<kbd>`` block --
+    and every region is found by heading, never by line number, so the pins
+    survive the doc edits they exist to force.  The ``main.js`` line cited
+    in the README row is documentation, not an assertion: lines drift, the
+    table region does not.
+    """
+
+    WORD_NUMBERS = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+        "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    }
+
+    def _main_js(self):
+        with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_cache_digest_is_the_hash_of_the_absolute_path(self):
+        """Path-keyed, undisclosed before: the digest names where, not what."""
+        import hashlib
+
+        import zion
+
+        norm = re.sub(r"\s+", " ", _section("README.md", "## Quickstart"))
+        for token in ("absolute path", "two clones", "different cache directories", "cache_dir_for"):
+            with self.subTest(claim=token):
+                self.assertIn(token, norm, "the cache paragraph never says %r" % token)
+        one = zion.cache_dir_for("/clone-one/zion-repo")
+        two = zion.cache_dir_for("/clone-two/zion-repo")
+        self.assertNotEqual(
+            one, two, "two paths share one cache directory, so the README could not claim they differ"
+        )
+        digest = hashlib.sha256(
+            os.path.abspath("/clone-one/zion-repo").encode("utf-8")
+        ).hexdigest()[:10]
+        self.assertTrue(one.endswith("-" + digest), "cache_dir_for no longer hashes the absolute path: %s" % one)
+        self.assertTrue(
+            os.path.basename(one).startswith("zion-repo-"),
+            "the slug is no longer the directory's base name: %s" % one,
+        )
+
+    def test_the_self_test_count_word_matches_the_listed_checks(self):
+        """The count word, the backticked list and the tree must agree."""
+        text = _read("README.md")
+        match = re.search(r"\b([A-Z][a-z]+) self-test checks hold", text)
+        self.assertIsNotNone(match, "README no longer states how many self-test checks hold the a11y claims down")
+        stated = self.WORD_NUMBERS.get(match.group(1).lower())
+        self.assertIsNotNone(stated, "%r is not a count word this test can check" % match.group(1))
+        listed = []
+        for line in text[match.end():].split("\n")[1:]:
+            if not line.strip():
+                break
+            listed += re.findall(r"`([^`\n]+)`", line)
+        self.assertTrue(listed, "the self-test sentence lists no check names for the count word to match")
+        self.assertEqual(
+            stated, len(listed),
+            "README says %s (%d) but lists %d checks: %s" % (match.group(1), stated, len(listed), ", ".join(listed)),
+        )
+        main = self._main_js()
+        for name in listed:
+            with self.subTest(check=name):
+                self.assertTrue(
+                    "check('%s'" % name in main or 'check("%s"' % name in main,
+                    "README lists %r, which is not a check() name in runSelfTest" % name,
+                )
+
+    def test_hold_is_a_row_in_the_url_parameter_table(self):
+        """``?hold=`` lives in the table region, with its code values."""
+        section = _section("README.md", "## URL parameters")
+        self.assertIn("| Parameter |", section, "the URL section lost its parameter table")
+        rows = [line for line in section.split("\n") if line.startswith("|") and "?hold=" in line]
+        self.assertTrue(rows, "the URL-parameter table has no ?hold= row, so a live parameter reads as inert")
+        row = rows[0]
+        self.assertIn("main.js", row, "the ?hold= row does not cite where the viewer reads it: %s" % row)
+        values = set(re.findall(r"hold === '([^']+)'", self._main_js()))
+        self.assertTrue(values, "main.js reads no hold state this test can check")
+        for value in sorted(values):
+            with self.subTest(hold=value):
+                self.assertIn(
+                    "`%s`" % value, row,
+                    "the ?hold= row omits %r, which runSelfTest still handles" % value,
+                )
+        norm = re.sub(r"\s+", " ", section)
+        self.assertNotRegex(
+            norm,
+            r"main\.js`;\s*nothing else in the address bar is interpreted",
+            "the URL section still claims absolutely that nothing else is interpreted -- ?hold= is",
+        )
+
+    def test_key_table_matches_the_footer_keys(self):
+        """First-column set equality with the rendered <kbd> set; E once."""
+        block = re.search(r'<div class="keys">(.*?)</div>', _read(os.path.join("viewer", "index.html")), re.S)
+        self.assertIsNotNone(block, "viewer/index.html lost its .keys footer block")
+        rendered = set(re.findall(r"<kbd>([^<]+)</kbd>", block.group(1)))
+        self.assertGreater(len(rendered), 10, "the footer renders %d keys; the block moved or emptied" % len(rendered))
+        documented = set()
+        e_rows = 0
+        in_table = False
+        for line in _section("README.md", "## Using the city").split("\n"):
+            if line.startswith("| Input"):
+                in_table = True
+                continue
+            if in_table and not line.startswith("|"):
+                break
+            if not in_table or "Input" in line or "---" in line:
+                continue
+            tokens = set(re.findall(r"`([^`\n]+)`", line.split("|")[1]))
+            documented |= tokens
+            if "E" in tokens:
+                e_rows += 1
+        self.assertTrue(documented, "the key table names no keys for the footer set to match")
+        self.assertEqual(
+            documented, rendered,
+            "key table and footer disagree: missing from README %s, on no footer key %s"
+            % (", ".join(sorted(rendered - documented)) or "none",
+               ", ".join(sorted(documented - rendered)) or "none"),
+        )
+        self.assertEqual(e_rows, 1, "`E` has %d rows in the key table; index.html renders it once" % e_rows)
 
 
 if __name__ == "__main__":

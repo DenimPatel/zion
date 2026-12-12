@@ -338,6 +338,28 @@ class ReportTests(TempRepoCase):
         self.assertEqual(len(failures), 1)
         self.assertTrue(any("bogus" in s for s in skipped))
 
+    def test_district_keys_carry_abstractness_and_distance_once(self):
+        """#151: collapsing report.py's duplicate district dict keys
+        (`abstractness`/`distance` written twice, identical values)
+        leaves the JSON key set unchanged -- each key present exactly
+        once in the built dict (a dict cannot hold a key twice, so
+        this pins the *set*, the output contract)."""
+        analysis, layout, _result = self.build_city(_layered_repo(self.scratch()), district_depth=1)
+        report = build_report(analysis, layout)
+        table = report["districtTable"]
+        self.assertTrue(table)
+        for district in table:
+            self.assertIn("abstractness", district)
+            self.assertIn("distance", district)
+            self.assertIn("zone", district)
+        # And the JSON rendering parses back with the same key set.
+        round_tripped = json.loads(json.dumps(report))
+        for district in round_tripped["districtTable"]:
+            self.assertEqual(
+                set(district) & {"abstractness", "distance", "zone"},
+                {"abstractness", "distance", "zone"},
+            )
+
     def test_review_reports_what_each_limit_dropped(self):
         """Every list this report cuts says what it showed and what it dropped.
 

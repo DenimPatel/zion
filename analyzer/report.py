@@ -373,7 +373,7 @@ def populations(files: list) -> dict:
         requirement=f"at least {BUGPRONE_MIN_FIXES} fix commits and "
                     f"{_pct(BUGPRONE_MIN_RATIO)} of all its commits")
     row("oversized", population, "code files", "in the top 5% by logical lines", floor=OVERSIZED_MIN_LOC)
-    row("hubs", len(hub_population), "files that import, or are imported", "the top tenth each way",
+    row("hubs", len(hub_population), "importable, non-test, non-vendored files that import, or are imported; fan-in counts including tests and vendored", "the top tenth each way",
         fraction=1 - HUB_PERCENTILE,
         requirement=f"at least {HUB_MIN_DEGREE} imports in and {HUB_MIN_DEGREE} out")
     return rows
@@ -539,9 +539,6 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
             "hotspots": district.hotspots,
             "tested": f"{sum(1 for f in code if f.is_tested)}/{len(code)}" if code else "",
             "experts": experts,
-            "abstractness": deps.abstractness if deps else None,
-            "distance": deps.distance if deps else None,
-            "zone": deps.zone if deps else "",
             "recentAuthors": deps.recent_authors if deps else 0,
             "crossShare": deps.cross_share if deps else 0.0,
             "manyCooks": bool(deps and deps.many_cooks),
@@ -677,6 +674,10 @@ def build_report(analysis, layout, delta: dict | None = None) -> dict:
         signal: count_population(sizes, signal, len(report[signal]))
         for signal in ("hotspots", "oversized", "bugprone", "hubs")
     }
+    # #133/#166: the two import counts publish over different populations, so
+    # each is named where its list is read, not three sections away.
+    report["populations"]["fanin"] = "importers including tests and vendored"
+    report["populations"]["impact"] = "transitive dependents excluding tests and vendored"
     if externals:
         # The declared total is the count of imported packages; the list beside
         # it is the cap. Naming only the total is a harbour sign reading
@@ -724,7 +725,9 @@ def accepted_conditions() -> set[str]:
     set is what the CLI rejects an unrecognised condition against, so a fourth
     copy of the vocabulary typed anywhere would be a gate refusing a name it
     supports, which is the same drift that left ``--help`` naming 13 conditions
-    while this set holds 79.
+    while this set held far more (85 at the time of writing, derived — not
+    typed — in `zion.py`'s parser and pinned by
+    `tests/test_cli.py::FailOnHelpCompletenessTests`).
     """
     names = set(TOTAL_KEYS)
     names.update(f"{name}-up" for name in TOTAL_KEYS)
@@ -976,8 +979,8 @@ def render_markdown(report: dict) -> str:
                 cap="drift", noun="file")
     section("Possible dead code", report["orphans"], lambda p: f"`{p}`",
             cap="orphans", noun="file")
-    section("Blast radius (files that transitively import it)", report["impact"],
-            lambda i: f"`{i['path']}` — {i['files']:,} file(s) in {i['folders']} folder(s)",
+    section("Blast radius (excluding tests and vendored): files that transitively import it", report["impact"],
+            lambda i: f"`{i['path']}` — {i['files']:,} file(s) in {i['folders']} folder(s) (excluding tests and vendored dependents)",
             "No imports resolved." if not flags.get("imports") else "None found.",
             cap="impact", noun="file")
     # The vocabulary the two lists below are counted with, read out of the
@@ -1008,8 +1011,8 @@ def render_markdown(report: dict) -> str:
             lambda r: f"#{r['rank']} `{r['path']}`",
             "Disabled: needs 10+ commits over five months." if not flags.get("trend") else "None found.",
             cap="rising", noun="file")
-    section("Hubs (top tenth of both importers and imports)", report["hubs"],
-            lambda h: f"`{h['path']}` — imported by {h['fanIn']}, imports {h['fanOut']}, depth {h['depth']}",
+    section("Hubs (top tenth of both importers and imports; fan-in including tests and vendored)", report["hubs"],
+            lambda h: f"`{h['path']}` — imported by {h['fanIn']} (including tests and vendored), imports {h['fanOut']}, depth {h['depth']}",
             cap="hubs", noun="file", population=sizes.get("hubs"))
     section("Copied code (clone twins)", report["clones"],
             lambda c: f"`{c['a']}` ≈ `{c['b']}` — {_pct(c['shared'])} of the smaller file's fingerprints shared",
