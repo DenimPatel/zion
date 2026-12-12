@@ -470,6 +470,63 @@ class MarkdownFenceTests(unittest.TestCase):
         self.assertTrue(lines[header].startswith("|---"), lines[header])
 
 
+class FenceExampleFiguresTests(unittest.TestCase):
+    """CLAUDE.md's fence-recovery worked example, held to the README (#152).
+
+    The behaviour half of that bullet -- one opener abandoned, the
+    ``MAX_RECOVERY_BYTES`` cut, the disclosed fault -- is pinned as behaviour
+    by ``FenceAccountingTests`` in test_parsers.py and is not re-asserted
+    here.  What rotted was the worked example's tail: "the fence-balanced
+    file measures 21 floors, 1,180 documentation lines" kept describing a
+    README that had since grown.  So the quoted pair is derived from the
+    reader the example itself describes -- ``parse_markdown`` over
+    ``README.md`` -- and the prose must name that derivation beside the
+    numbers, so the fix when this fails is to re-run it, not to guess.  The
+    other number the same bullet quotes is a constant, not a measurement,
+    and its value is held to the code it names.
+    """
+
+    CLAIM = re.compile(r"measures (\d+) floors, ([\d,]+) documentation lines")
+
+    def test_the_fence_example_figures_are_the_readmes(self):
+        from analyzer.parse.markup import MAX_RECOVERY_BYTES, parse_markdown
+
+        readme = parse_markdown(_read("README.md"))
+        derived = (len(readme.floors), readme.doc_lines)
+        text = _read("CLAUDE.md")
+        claims = list(self.CLAIM.finditer(text))
+        self.assertTrue(
+            claims,
+            "CLAUDE.md's fence example no longer states floors/doc-lines this test can check",
+        )
+        for claim in claims:
+            stated_floors, stated_doc_lines = claim.groups()
+            self.assertEqual(
+                (int(stated_floors), int(stated_doc_lines.replace(",", ""))),
+                derived,
+                "CLAUDE.md's fence example says %s floors, %s documentation lines where "
+                "parse_markdown(README.md) measures %d floors, %d doc lines -- re-measure "
+                "with parse_markdown on README.md and update the example"
+                % (stated_floors, stated_doc_lines, derived[0], derived[1]),
+            )
+            self.assertIn(
+                "parse_markdown",
+                text[claim.end():claim.end() + 400],
+                "CLAUDE.md quotes %s documentation lines without naming the parse_markdown "
+                "derivation beside the numbers" % stated_doc_lines,
+            )
+        stated_cut = re.search(r"MAX_RECOVERY_BYTES` \(([\d,]+)", text)
+        self.assertIsNotNone(
+            stated_cut, "CLAUDE.md no longer quotes the MAX_RECOVERY_BYTES cut this test can check"
+        )
+        self.assertEqual(
+            int(stated_cut.group(1).replace(",", "")),
+            MAX_RECOVERY_BYTES,
+            "CLAUDE.md quotes a MAX_RECOVERY_BYTES cut of %s where markup.py holds %d"
+            % (stated_cut.group(1), MAX_RECOVERY_BYTES),
+        )
+
+
 class PrerequisitesTests(unittest.TestCase):
     """The README's requirements section, held to what the tree actually is.
 

@@ -37,7 +37,7 @@
 > Two numbers in the body of this file are stale on purpose and are not
 > restated: the in-page self-test total (derive it with `python3 zion.py selftest`
 > — never `grep -c "check('" viewer/js/main.js`, which lies) and the test-module
-> counts. The suite is now 739 tests in 25 modules; `tests/test_third_layer.py`
+> counts. The suite is now 740 tests in 25 modules; `tests/test_third_layer.py`
 > is 31 tests — the third-layer section below states the same 31.
 
 ## Third layer: impact, conformance, trade and trend (tracks F–K)
@@ -841,7 +841,7 @@ immediately.)*
 **Process rule for whoever builds this**: one PR per item (S1, S2, … not "Phase 1" as one PR), each
 with its own tests, and each PR updates the README's legend table and CLAUDE.md's test count in the
 same PR — both already document the current legend/test count and must stay in sync per the existing
-convention (`README.md`'s "The legend" section, `CLAUDE.md`'s "739 tests" line).
+convention (`README.md`'s "The legend" section, `CLAUDE.md`'s "740 tests" line).
 
 ---
 
