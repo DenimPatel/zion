@@ -37,8 +37,8 @@
 > Two numbers in the body of this file are stale on purpose and are not
 > restated: the in-page self-test total (derive it with `python3 zion.py selftest`
 > — never `grep -c "check('" viewer/js/main.js`, which lies) and the test-module
-> counts. The suite is now 458 tests in 20 modules; `tests/test_third_layer.py`
-> is 15 tests, not the 13 the third-layer section claims.
+> counts. The suite is now 739 tests in 25 modules; `tests/test_third_layer.py`
+> is 31 tests — the third-layer section below states the same 31.
 
 ## Third layer: impact, conformance, trade and trend (tracks F–K)
 
@@ -65,7 +65,7 @@ degeneration flag (`RepoFlags.defects`, `debt`, `externals`, `codes`; impact rid
 | I1 census: totals of the last 30 builds into the output directory (counts only, one per commit) | sparklines per signal in the Health tab | `history.py::census` |
 | R ground overlays lifted clear of the district plate with polygon offset — the co-change rings had been z-fighting into the pavement at range | co-change rings and flood discs visible from the air | `selection.js::GROUND_LIFT` |
 
-Verification: `tests/test_third_layer.py` (15 tests) pins each signal on a hand-built history -- parser counts,
+Verification: `tests/test_third_layer.py` (31 tests) pins each signal on a hand-built history -- parser counts,
 transitive impact without tests, fix/revert counting and the bug-prone cut, both main-sequence zones, per-path
 codes, codes-only rules keeping the majority rule, packages / undeclared / unused, no package name in any
 encrypted artefact, census rotation, and that `facets.js` and `LEGEND_KEYS` mirror the emitter. The headless
@@ -841,7 +841,7 @@ immediately.)*
 **Process rule for whoever builds this**: one PR per item (S1, S2, … not "Phase 1" as one PR), each
 with its own tests, and each PR updates the README's legend table and CLAUDE.md's test count in the
 same PR — both already document the current legend/test count and must stay in sync per the existing
-convention (`README.md`'s "The legend" section, `CLAUDE.md`'s "74 tests" line).
+convention (`README.md`'s "The legend" section, `CLAUDE.md`'s "739 tests" line).
 
 ---
 

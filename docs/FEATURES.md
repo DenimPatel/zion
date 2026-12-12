@@ -1,10 +1,10 @@
 # Zion — the feature backlog (generation two)
 
-**Date:** 2026-09-30 · **Supersedes:** `docs/FEATURE_IMPROVEMENTS.md` for everything that is not already shipped · **Baseline** (before the improvement programme, and still the right description of generation one): `python3 -m unittest discover -s tests -p 'test_*.py'` = **307 tests, all green, ~89 s**; the in-page self-test = **117/117, `complete=true`, `ok=true`** on a plain build of this repository; `LEGEND_SPEC` = 52 rows, `FLAG_*` = 31 bits, `FLAG2_*` = 3 bits, `INDEX_COLUMNS` = 33 of which the first 21 are frozen.
+**Date:** 2026-09-30 · **Supersedes:** `docs/FEATURE_IMPROVEMENTS.md` for everything that is not already shipped · **Baseline** (before the improvement programme, and still the right description of generation one): `python3 -m unittest discover -s tests -p 'test_*.py'` = **307 tests, all green, ~89 s**; the in-page self-test = **117/117, `complete=true`, `ok=true`** on a plain build of this repository; `LEGEND_SPEC` = 52 rows, `FLAG_*` = 31 bits, `FLAG2_*` = 3 bits, `INDEX_COLUMNS` = 33 of which the first 21 are frozen. *(historical snapshot, 2026-09-30, generation one)*
 
 **As of this revision** (the programme's own outcome, re-derived from the tree):
-**458 tests in 20 modules**, all green; the in-page self-test = **153 steps on a
-plain city and 161 with `&rawkey=`**, `complete=true`, `ok=true`; `LEGEND_SPEC` =
+**739 tests in 25 modules**, all green; the in-page self-test = **157 steps on a
+plain city and 166 with `&rawkey=`**, `complete=true`, `ok=true`; `LEGEND_SPEC` =
 **53** rows (the `import_depth` row landed), `FLAG_*` = 31 bits, `FLAG2_*` =
 3 bits, `INDEX_COLUMNS` = **34** of which the first 21 are frozen (`zombie` and
 `ageImpact` were appended). The self-test figures are gated by
@@ -44,8 +44,8 @@ Acceptance fields predicted. So the real number of items that have been worked o
 I have left the rest at `todo` rather than claim work I cannot point at by name. **A `todo` here means
 "this item's stated acceptance is not in the tree", which is not the same as "not attempted".**
 
-Two measured numbers behind it. The suite went from **307 tests to 458**, and the in-page self-test
-from **117 to 153** steps, both green — 151 and 36 more checks than the baseline, which is the honest
+Two measured numbers behind it. The suite went from **307 tests to 739**, and the in-page self-test
+from **117 to 157** steps, both green — 432 and 40 more checks than the baseline, which is the honest
 measure of how much of this landed. And of the self-test checks and Python tests this file names as
 acceptance across all 133 items, a large majority **do not exist yet**.
 
@@ -69,8 +69,8 @@ Nothing here was committed. Every change is in the working tree.
 
 | | before | after |
 |---|---|---|
-| Python tests | 307 in 16 modules | **458 in 20 modules**, all green |
-| in-page self-test steps (plain city) | 117 | **153** (`complete=true`, `ok=true`) |
+| Python tests | 307 in 16 modules | **739 in 25 modules**, all green |
+| in-page self-test steps (plain city) | 117 | **157** (`complete=true`, `ok=true`) |
 | `LEGEND_SPEC` rows | 52 | **53** (`import_depth`) |
 | `INDEX_COLUMNS` | 33 | **34** (`zombie`, `ageImpact` appended; the first 21 still frozen) |
 | files changed | — | **48**, +13,606 / −1,032 |
@@ -209,7 +209,7 @@ Every item below is judged against that sentence.
 > job is "what is weak here" reads wrong the moment half of it is fixed. The
 > contract numbers in it have moved and the current ones are: `LEGEND_SPEC`
 > **53** rows, `FLAG_*` **31** bits, `FLAG2_*` **3** bits, `INDEX_COLUMNS`
-> **34**, `RepoFlags` **25** fields. Read them from `analyzer/emit.py` and
+> **34**, `RepoFlags` **24 bool gates (25 fields incl. `notes: list`)**. Read them from `analyzer/emit.py` and
 > `analyzer/metrics.py`; only the self-test totals are gated, by
 > `python3 zion.py selftest --check`.
 
@@ -222,7 +222,7 @@ Every item below is judged against that sentence.
 | gitmeta | 3 | one `git log --numstat` pass → authorship, churn, recency, co-change coupling, fix/revert subjects | an `ls-tree` that fails is reported as "no tracked files", and seven caps cut with no count — Z-212, Z-201 |
 | parse (`analyzer/parse/`) | 2 | real Python AST, notebook cells, brace-depth heuristic, markup headings, streamed tabular rows | ten registered code languages and eleven tree-shaped formats reach no parser at all; the brace scanner loses every floor after one unmasked brace — Z-241, Z-242, Z-246 |
 | metrics | 2 | per-file metrics, parse confidence, content weight (`log2(bytes)`) | two debt counters with two sort keys and one vendored filter — Z-207 |
-| degeneration rules | 3 | 24 `RepoFlags` + human-readable notes; legend entries removed with a reason, never faked | six of the thirty-eight "why is this row blind" keywords can never match any note the analyzer writes — Z-216, Z-316 |
+| degeneration rules | 3 | 24 bool gates (25 fields) `RepoFlags` + human-readable notes; legend entries removed with a reason, never faked | six of the thirty-eight "why is this row blind" keywords can never match any note the analyzer writes — Z-216, Z-316 |
 | health signals | 3 | bus factor, knowledge risk, hotspots, oversized, orphans, cycles (iterative Tarjan), exact blast radius (SCC + int bitsets), bug-prone, defect-prone, trend, hubs, import depth | "top 5 %" is computed three ways against three populations; the red `sole_tenant` flag can fire with nothing beneath it — Z-210, Z-225, Z-229 |
 | architecture (Ca/Ce/I, A/D, zones, coupling, codes) | 3 | per-folder fan-in/out, instability, abstractness, distance, zone of pain, folder matrix, layering violations, `.zion/rules.json` codes, hidden coupling, coordination cost | four import graphs, four eligibility filters, one word "imports" — Z-209 |
 | owners / CODEOWNERS | 3 | recency-weighted experts (180-day half-life), gitignore-semantics rules, drift = named people who did not write the file | the folder-level Gini is computed and read by nobody, and the author-share list is capped at five with no remainder — Z-205, Z-232, Z-223 |
@@ -232,7 +232,7 @@ Every item below is judged against that sentence.
 | history / delta | 3 | `summary.json` per build (HMAC-keyed under `--encrypt`), delta against the last build, `--compare REV` via `git archive` | a corrupt baseline is indistinguishable from an absent one, and the delta reads `SIGNALS` with a `list.index` scan — Z-213, Z-260 |
 | crypto | 3 | AES-256-GCM + PBKDF2 310k, `ZIONENC1` framing, hand-written cipher pinned to NIST vectors | the reader is told "every name, path and source body is ciphertext", which the always-plaintext `ext.bin` makes false — Z-312 |
 | layout | 3 | district depth by in-band count; nested treemap over the folder tree; City Hall plaza reserved before placement | `region.level` is a `plinthTop` contract, so a district's risk cannot be expressed on the ground — Z-292 |
-| emit contract | 3 | 52 `LEGEND_SPEC` rows, 31 `FLAG_*` bits + 3 `FLAG2_*`, 33 `INDEX_COLUMNS`, 34 manifest keys | `manifest.caps` is written on every build and read by nobody; eight further lists cut with no word at all — Z-200, Z-201 |
+| emit contract | 3 | 53 `LEGEND_SPEC` rows, 31 `FLAG_*` bits + 3 `FLAG2_*`, 34 `INDEX_COLUMNS`, 35 manifest keys | `manifest.caps` is written on every build and read by nobody; eight further lists cut with no word at all — Z-200, Z-201 |
 | viewer instancing | 3 | one `InstancedMesh` per archetype per LOD tier; draw calls bounded by the feature set, not the building count | any one switch rebuilds the whole city — 390 lines, 32 prop clusters, both tiers — Z-265 |
 | LOD | 3 | near tier painted massing, far tier a plain box, `refreshResident` re-ranks on camera travel | one global `MAX_DETAILED = 6000` and one global radius, with no on-screen sign that a neighbourhood was demoted — Z-290, Z-272, Z-291 |
 | facades | 3 | windows per fragment from the building's own parsed floor count; grime, weathering, lit windows documented | one `storeys` float per building, so a row cannot say tested or branchy — Z-281 |
@@ -249,7 +249,7 @@ Every item below is judged against that sentence.
 | HUD / accessibility | 2 | tablist, four modal surfaces, `aria-live`, `prefers-reduced-motion`, focus-visible, minimap keyboard | the whole report lives in one `<canvas>` with no role, no accessible name and no text digest, so assistive technology reaches the guide, the inspector and the palette but never the city — Z-311. **Since fixed:** the canvas has `role="img"`, an `aria-label` and a visually-hidden description, the focus ring is blanket, there is a `max-width: 900px` breakpoint, and six checks pin it |
 | self-test harness | 3 | `check()` steps, `ZION_SELFTEST {…}` in `<pre id="selftest">`, `bounded()`, `selfTestProgress.complete`, `stoppedAt` | the harness's own failure modes are untested, and the documented total is stated four times in three incompatible ways — Z-327, Z-211, Z-331 |
 | CLI | 2 | `stats`, `build`, `serve`, `report`, `bench generate`; `--fail-on` | `bench run` is advertised and does not exist; `build` and `serve` default to two different directories; `serve` ignores the build's exit code — Z-325, Z-319, Z-318, Z-321. **Since fixed:** `bench` takes `generate` only, `build` and `serve` share `cache_dir_for`, and `selftest` is a sixth subcommand |
-| tests | 3 | 307 stdlib tests in 16 modules, ~89 s, all green | `stats`, `serve`, `bench`, `--baseline FILE` and the `--encrypt` branches have no test at all — Z-324, Z-325, Z-326. **Since fixed:** 458 tests in 20 modules |
+| tests | 3 | 307 stdlib tests in 16 modules, ~89 s, all green | `stats`, `serve`, `bench`, `--baseline FILE` and the `--encrypt` branches have no test at all — Z-324, Z-325, Z-326. **Since fixed:** 739 tests in 25 modules |
 | docs | 2 | README, CLAUDE.md, `docs/FEATURE_IMPROVEMENTS.md`, `docs/VISUALIZATION_ROADMAP.md`, `bench/results.md`, `vendor/PROVENANCE.md` | the published counts and line references do not match the tree, and nothing checks them — Z-211, Z-331, Z-332. **Partly fixed:** the self-test figures are now gated by `zion.py selftest --check`; the rest of the counts are not |
 | CI | 1 | one workflow, `pages-vllm.yml`, which builds a demo city and deploys it | no test job, no self-test job, no mirror job, no lint, no matrix — Z-330 |
 
@@ -1054,7 +1054,7 @@ Numbers that ship on every record and reach no form. This is the track that turn
 ### Z-277 — The road names, as plates standing on the road
 - **Deepens:** Which two folders does this road divide?
 - **Analogy:** The name the analyzer already paired with every street, painted on a low plate laid along the carriageway, so four thousand anonymous grey strips become a map you can read from street level rather than from a DOM overlay.
-- **Where:** `analyzer/emit.py:1535` `"streetNames": _street_names(layout, strings)` — a `[[streetIndex, nameIdx]]` list built at `emit.py:1263` from the districts on either side of each street · `viewer/js/labels.js:61` `streetLabelItems` resolves it and produces nothing but DOM items (`labels.js:79` pushes them into `MapLabels`) · `viewer/js/city.js:2633` `_addStreets` builds every road surface, marking and class from `streets[i]`'s five numbers and reads no name · `analyzer/emit.py:48 LEGEND_SPEC` is 52 rows and none of them is `street_names`, and `viewer/js/main.js:182 LEGEND_KEYS` has no such key either
+- **Where:** `analyzer/emit.py:1535` `"streetNames": _street_names(layout, strings)` — a `[[streetIndex, nameIdx]]` list built at `emit.py:1263` from the districts on either side of each street · `viewer/js/labels.js:61` `streetLabelItems` resolves it and produces nothing but DOM items (`labels.js:79` pushes them into `MapLabels`) · `viewer/js/city.js:2633` `_addStreets` builds every road surface, marking and class from `streets[i]`'s five numbers and reads no name · `analyzer/emit.py:48 LEGEND_SPEC` is 53 rows and none of them is `street_names`, and `viewer/js/main.js:182 LEGEND_KEYS` has no such key either
 - **Contract:** new `LEGEND_SPEC` row `street_names` (group Ground, `unit: 'streets'`) **and** the matching `viewer/js/main.js::LEGEND_KEYS.street_names` row with `kind: 'mesh'`, `target: 'street-plates'` — the pair Z-066 promised and never landed. `manifest.streetNames` is unchanged; the id is always on, so it goes in `emit.py:945 ALWAYS_ON_LEGEND` and needs no `ENABLE_MAP_FLAGS` entry.
 - **Size:** M
 - **Risk:** the plinth-top rule and `GROUND_LIFT` — a plate laid on a road must sit on `roadLevel(regions, cls, …)` (`city.js:3034`), not on `plinthTop(0)`, or it floats over a nested folder; and the names are interned, so a locked city must show an unnamed plate rather than invent "Street 4".
@@ -1427,7 +1427,7 @@ The shape of the contract and the machinery around it: the manifest's own key se
 ### Z-313 — Make `build_manifest` return the manifest `emit_city` writes
 - **Deepens:** "Why does the manifest a caller gets from `build_manifest` differ from the one on disk?"
 - **Analogy:** the surveyor signs two plans of the same city; only one has the surveyor's stamp on it.
-- **Where:** `analyzer/emit.py:1298` `build_manifest` is declared a pure function over `(analysis, layout, strings, options, crypto_meta, measured_caps)` · `analyzer/emit.py:1577` it `return manifest` with 34 top-level keys · `analyzer/emit.py:2248` the first, discarded call during `emit_city` · `analyzer/emit.py:2417` the second call after the string table is complete · `analyzer/emit.py:2418` `manifest["stringTable"] = {...}` is bolted on afterwards, so `city.json` has 35 keys and the function has 34 · `tests/test_emit.py:792` is the only test-module mention of `build_manifest`, and it is a comment.
+- **Where:** `analyzer/emit.py:1298` `build_manifest` is declared a pure function over `(analysis, layout, strings, options, crypto_meta, measured_caps)` · `analyzer/emit.py:1577` it `return manifest` with 35 top-level keys · `analyzer/emit.py:2248` the first, discarded call during `emit_city` · `analyzer/emit.py:2417` the second call after the string table is complete · `analyzer/emit.py:2418` `manifest["stringTable"] = {...}` is bolted on afterwards, so `city.json` has 35 keys and the function has 35 · `tests/test_emit.py:792` is the only test-module mention of `build_manifest`, and it is a comment.
 - **Contract:** manifest key `stringTable{count, bytes, encrypted}` — it moves from a post-hoc assignment into the function's own return (or a named `finalize_manifest` the emitter calls).
 - **Size:** S
 - **Risk:** `none`
@@ -1584,7 +1584,7 @@ The shape of the contract and the machinery around it: the manifest's own key se
 ### Z-328 — Mirror the second bitmask, the alias table, `EXTRA_TERMS` and the two "always" sets
 - **Deepens:** "We mirrored `FLAG_BITS` by position. What keeps `FLAG_BITS2`, `is:codeviolation`, `grade:` and the two sets of "always" rows honest?"
 - **Analogy:** one gate has a turnstile and a lock; the second door, the side entrance and the staff-only list have no one checking them.
-- **Where:** `viewer/js/facets.js:58-62` `FLAG_BITS2` mirrors `analyzer/emit.py:1683-1693`'s three `FLAG2_*` bits and **nothing** checks it — `tests/test_deeper.py:89` reads only the `FLAG_BITS` block · `viewer/js/facets.js:73` `FLAG_ALIASES = { codeviolation: 'codes' }` resolved at `viewer/js/facets.js:217` is never exercised by any test, so a typo is an accepted spelling that matches nothing · `viewer/js/main.js:2632` `EXTRA_TERMS` (`grade:`, `under:`) and `viewer/js/main.js:2638` `extraClauses` live outside `facets.js` by design and are covered only by the browser · `analyzer/emit.py:945` `ALWAYS_ON_LEGEND` (13 ids) and the 13 `kind: null` rows at `viewer/js/main.js:183` onward are **different sets** — `lit_windows`, `town_hall`, `parks`, `silos`, `monuments`, `oversized`, `grades` are always-on but have switches; `main_sequence`, `instability`, `experts`, `timeline`, `trend`, `abstractness`, `teams` have no switch but are gated by flags — and `CLAUDE.md:176-179` warns not to conflate them while nothing reconciles them.
+- **Where:** `viewer/js/facets.js:58-62` `FLAG_BITS2` mirrors `analyzer/emit.py:1683-1693`'s three `FLAG2_*` bits and **nothing** checks it — `tests/test_deeper.py:89` reads only the `FLAG_BITS` block · `viewer/js/facets.js:73` `FLAG_ALIASES = { codeviolation: 'codes' }` resolved at `viewer/js/facets.js:217` is never exercised by any test, so a typo is an accepted spelling that matches nothing · `viewer/js/main.js:2632` `EXTRA_TERMS` (`grade:`, `under:`) and `viewer/js/main.js:2638` `extraClauses` live outside `facets.js` by design and are covered only by the browser · `analyzer/emit.py:945` `ALWAYS_ON_LEGEND` (13 ids) and the 14 `kind: null` rows at `viewer/js/main.js:183` onward are **different sets** — `lit_windows`, `town_hall`, `parks`, `silos`, `monuments`, `oversized`, `grades` are always-on but have switches; `main_sequence`, `instability`, `experts`, `timeline`, `trend`, `abstractness`, `teams` have no switch but are gated by flags — and `CLAUDE.md:176-179` warns not to conflate them while nothing reconciles them.
 - **Contract:** `FLAG2_*` bit names and the `is:` alias table; no new bits, no new columns.
 - **Size:** M
 - **Risk:** the CLAUDE.md invariant that `INDEX_COLUMNS` and `FLAG_*` are append-only with two bitmasks
@@ -1808,13 +1808,13 @@ Verification: `python3 -m unittest discover -s tests -p 'test_*.py'` then `node 
 
 Three gates, in this order. A wave is not done until all three are green.
 
-### 4.1 The Python suite — 307 tests, ~89 s, currently all green
+### 4.1 The Python suite — 739 tests, currently all green
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-That is the whole suite: **307 tests across 16 modules, ~89 s, all green on the unmodified tree at the date in the header.**
+That is the whole suite: **739 tests across 25 modules, all green on the unmodified tree at the date in the header.**
 
 Single module:
 
@@ -1832,7 +1832,7 @@ python3 -m unittest tests.test_deeper.ContractTests.test_viewer_flag_bits_mirror
 
 `python3 -m unittest` exits non-zero on the first failure it reports, so it is the gate a wave must pass before the browser gates are attempted. Do not run it in parallel against a shared `out/` directory: several tests build cities into the same path.
 
-### 4.2 The in-page self-test — 117/117, `complete=true`, `ok=true`
+### 4.2 The in-page self-test — 157/157, `complete=true`, `ok=true`
 
 ```sh
 python3 zion.py build <repo> -o <dir>
@@ -1841,7 +1841,7 @@ python3 -m http.server --directory <dir> 8799
 
 Then open `http://127.0.0.1:8799/?selftest=1` in Chrome and read the JSON out of `<pre id="selftest">`, which begins `ZION_SELFTEST `.
 
-- Currently **117 results, `complete=true`, `ok=true`** on a plain build of this repository.
+- Currently **157 results, `complete=true`, `ok=true`** on a plain build of this repository.
 - **Read `total`.** `ok: true` alone is not a verdict on coverage: `ok` is `passed === results.length && complete`, so a harness that ran three checks and stopped is *red*, but a harness that ran three checks out of a suite that should have had thirty is *green*. `total` is the number to read, and per CLAUDE.md every bare `await` added to `runSelfTest` is a check deleted after it — every new promise goes through `bounded()` or it is not a check.
 - **`--enable-unsafe-swiftshader` is required.** Without it Chrome reports `NO_WEBGL` on a headless machine, the self-test cannot open a canvas, and every check that draws anything fails for one reason that has nothing to do with the city.
 - **An encrypted city needs `&rawkey=<base64url key>`.** `&pass=` will not settle: the passphrase flow uses WebCrypto's PBKDF2 and under `--virtual-time-budget` the clock never advances far enough for the key derivation to resolve, so the page hangs at the vault rather than opening.
@@ -1872,13 +1872,13 @@ Playwright resolves from the global `@playwright/mcp` install, so the `export PA
 
 | surface | value |
 |---|---|
-| `analyzer/emit.py::LEGEND_SPEC` | **52 rows** |
+| `analyzer/emit.py::LEGEND_SPEC` | **53 rows** |
 | `analyzer/emit.py::LEGEND_SPEC_NO_LAYER` | an **empty frozenset** — every legend id has a real layer or a `LEGEND_KEYS` row |
 | `FLAG_*` | **31 bits, 0–30** |
 | `FLAG2_*` | **3 bits, 0–2** (`FLAG2_ZOMBIE` 0, `FLAG2_REVERT_HEAVY` 1, `FLAG2_SOLE_FLOOR` 2) — because `1 << 31` is `-2147483648` in JavaScript |
-| `INDEX_COLUMNS` | **33 entries**, of which the **first 21 are frozen** (`id district archetype language ext name flags loc age heat path owner cx fanin fanout delta impact fixes trend debt depth`) |
-| top-level manifest keys | **34** in `city.json`: 33 returned by `build_manifest` plus `stringTable`, added after the second pass. Z-313 states 34/35 against the same two lines; the tree measures 33 and 34, and reconciling that number is Z-313's own work |
-| `viewer/js/main.js::LEGEND_KEYS` | 52 rows, of which **13 carry `kind: null`** and none is in `LEGEND_SPEC_NO_LAYER` |
+| `INDEX_COLUMNS` | **34 entries**, of which the **first 21 are frozen** (`id district archetype language ext name flags loc age heat path owner cx fanin fanout delta impact fixes trend debt depth`) |
+| top-level manifest keys | **35** in `city.json`: 35 returned by `build_manifest` (incl. `stringTable`). Z-313 states 34/35 against the same two lines; the tree measures 35 and 35, and reconciling that number is Z-313's own work |
+| `viewer/js/main.js::LEGEND_KEYS` | 53 rows, of which **14 carry `kind: null`** and none is in `LEGEND_SPEC_NO_LAYER` |
 | `viewer/js/facets.js::FLAG_BITS` / `FLAG_BITS2` | 31 names / 3 names |
 | `history.SIGNALS` | 15 named signals |
 
@@ -1890,7 +1890,7 @@ Always written: `city.json`, `d/<districtId>.json`, `f/<id>.json`, `index.json`,
 
 1. **Columns and bits are append-only.** Add to the end of `INDEX_COLUMNS`; never reorder or renumber. The first 21 entries are frozen and `tests/test_emit.py` pins them. `history.SIGNALS` is append-only for the same reason — a stored `summary.json` is re-read by name — and a signal a baseline never recorded is reported as *not evaluated*, never as *gained*.
 2. **A new flag goes in the `FLAG2_*` block**, starting again at **bit 0**, with a matching entry in `viewer/js/facets.js::FLAG_BITS2`. **Never into bit 31**: JavaScript reads `1 << 31` as `-2147483648`, and a `&` against it sign-extends and every other bit in the column reads wrong. Python is authoritative — a bit the analyzer adds is legal in the browser before `facets.js` catches up, and a word with no bit matches nothing.
-3. **A new legend id needs exactly one of two things**: an `analyzer/emit.py::LEGEND_SPEC` row *and* a `viewer/js/main.js::LEGEND_KEYS` row, **or** a `LEGEND_SPEC_NO_LAYER` declaration — never both, never neither. `tests/test_third_layer.py::MirrorTests` asserts the closure. A `LEGEND_KEYS` row with `kind: null` is a *third* thing and must not be confused with either: it is a row that exists and offers no switch (13 of them today).
+3. **A new legend id needs exactly one of two things**: an `analyzer/emit.py::LEGEND_SPEC` row *and* a `viewer/js/main.js::LEGEND_KEYS` row, **or** a `LEGEND_SPEC_NO_LAYER` declaration — never both, never neither. `tests/test_third_layer.py::MirrorTests` asserts the closure. A `LEGEND_KEYS` row with `kind: null` is a *third* thing and must not be confused with either: it is a row that exists and offers no switch (14 of them today).
 4. **A new query word is registered in `viewer/js/facets.js`**, and its help text comes from `facets.js::HELP` — `#filter-help` is generated from `HELP` plus every key in `FLAG_BITS`, `FLAG_BITS2` and `FLAG_ALIASES` (`main.js::renderFilterHelp`), and the `filter-help-complete` self-test reads the rendered list back out of the DOM and fails on drift. The one exception is `grade:` and `under:`, which resolve against the manifest rather than an index column and are intercepted by `main.js::EXTRA_TERMS`; they must be added to `HELP` by hand.
 5. **`history.SIGNALS` is append-only**, as in (1). Insert, never reorder.
 6. **Names go through the string table.** A new name, label or caption is a string-table index, never a path or a literal, or it leaks under `--encrypt`. `out/ext.bin` is the one deliberate plaintext exception.
@@ -1908,7 +1908,7 @@ The list from `CLAUDE.md` — "Key invariants to preserve" — in its own order,
 4. Vertex colours are only valid on the detailed tier; `farGeometry` is a plain box with no colour attribute, so enable `vertexColors` as `detailed && …`, and paint every near form.
 5. Drawn size is not measured size: `LANDMARK_SCALE` enlarges a civic form's massing, so props on it are positioned from the scaled dimensions while collision, hover and the detail report keep the real footprint.
 6. The City Guide (`#guide`) is the legend made switchable: `viewer/js/main.js::LEGEND_KEYS` maps each manifest legend id to its layer, colour and filter query. A new legend entry needs a row there and a `(id, label, unit, group, description)` entry in `emit.py::LEGEND_SPEC`; an entry with no separate layer is shown with an "always" badge, never as a dead switch.
-7. A legend entry with no geometry layer of its own is declared in `emit.py::LEGEND_SPEC_NO_LAYER` and given an "always" badge; `tests/test_third_layer.py::MirrorTests` asserts exactly one of the two, on purpose. The set is currently empty. A `LEGEND_KEYS` row with `kind: null` is a different thing — a row that exists and offers no switch (13 today) — and the two must not be conflated.
+7. A legend entry with no geometry layer of its own is declared in `emit.py::LEGEND_SPEC_NO_LAYER` and given an "always" badge; `tests/test_third_layer.py::MirrorTests` asserts exactly one of the two, on purpose. The set is currently empty. A `LEGEND_KEYS` row with `kind: null` is a different thing — a row that exists and offers no switch (14 today) — and the two must not be conflated.
 8. A new query word is registered in `viewer/js/facets.js` and its help text comes from `facets.js::HELP`, because `#filter-help` is generated from it; `grade:` and `under:` are the deliberate exception.
 9. `manifest.orientation`, `manifest.harbour` and `manifest.streetNames` are additive manifest keys and the analyzer owns their geometry; the viewer draws `manifest.harbour` and resolves `manifest.streetNames` and must never re-derive placement from bounds or the district list. `manifest.orientation` is ids and string-table indices only, never paths.
 10. The viewer's self-test must fail loudly and completely: `reportSelfTest` sets `ok: passed === results.length && complete`, with `stoppedAt` naming the step a truncated run died on, and every promise goes through `bounded()`. `total` is the number to read; `ok` alone is not a verdict on coverage.
@@ -1918,7 +1918,7 @@ The list from `CLAUDE.md` — "Key invariants to preserve" — in its own order,
 14. `is:codeviolation` is an accepted spelling of `is:codes`, resolved through `facets.js::FLAG_ALIASES` before the bit is looked up — not a second bit, and deliberately kept out of `FLAG_BITS`. If the two ever disagree, the Python name wins.
 15. The analyzer's thresholds are constants with a reason. Do not tidy them: `health.REPO_DEFECT_MIN_COMMITS` / `REPO_DEFECT_MIN_FIXES` / `REPO_DEFECT_MIN_RATIO`, `clones.MAX_PAIRS`, `clones.MAX_SOURCE_BYTES`, `parse/brace.py::FLOOR_SPAN_CAP`, `grades.FILE_CAP`. The two ownership denominators in `owners.py` differ by design — `ownership_share` over `sum(authors.values())` unfiltered, `author_shares` over the entries with `v > 0` — they are the same number whenever every entry is positive, and `tests/test_people.py` pins the relationship. Do not "fix" one to match the other.
 16. `history.SIGNALS` is append-only too, and a signal a baseline never recorded is never reported as newly gained.
-17. `LEGEND_SPEC` is 52 rows, and the legend-to-layer description is `viewer/js/main.js::LEGEND_KEYS` — that table, not any prose, is the map.
+17. `LEGEND_SPEC` is 53 rows, and the legend-to-layer description is `viewer/js/main.js::LEGEND_KEYS` — that table, not any prose, is the map.
 18. The City Guide's `#guide-lens` and the Filter tab's `#lens-select` are one lens; `main.js::applyLens` keeps them, the key and the city in step. A fresh page opens on the reader's saved lens or language; `?selftest=1` always opens on `archetype`.
 19. The city and the minimap colour through one function, `city.js::lensColour`. A new lens is added there, never copied into `minimap.js`.
 20. Relationships are drawn for the selection only (`viewer/js/selection.js`). Never draw every import or co-change edge at once — that is the tangle the original skybridges were removed for.

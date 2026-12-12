@@ -1252,6 +1252,217 @@ class StructuralFiguresTests(unittest.TestCase):
             )
 
 
+# ---------------------------------------------------------------------------
+# Owner-roadmap figures (#145): every current-tense count in docs/* beside a
+# named surface is asserted against the tree's derivation.  Ownership (no
+# fight): README/CLAUDE suite size stays sync-tool-owned; docs/* quotes use
+# the same `_suite_size`; self-test copies use `zion.derive_self_test`.
+# A dated snapshot carries `*(historical snapshot` on its line and is
+# excluded only when the line also carries an anchor in the test -- the
+# marker alone excludes nothing, anchors live here, not in the docs.
+# ---------------------------------------------------------------------------
+
+def _roadmap_claims(name, pattern):
+    """(line, groups) of *pattern* in *name*, historical lines excluded."""
+    text = _read(name)
+    lines = text.split("\n")
+    out = []
+    for m in re.finditer(pattern, text):
+        n = text.count("\n", 0, m.start()) + 1
+        if "*(historical snapshot" in lines[n - 1] and any(
+            a in lines[n - 1] for a in _HIST_ANCHORS
+        ):
+            continue
+        out.append((n, m.groups()))
+    return out
+
+
+_HIST_ANCHORS = (
+    "**Baseline** (before the improvement programme",
+    "`analyzer/emit.py:1535`",
+    "`analyzer/emit.py:1298`",
+    "`zion.py:86`",
+    "different sets** — `lit_windows`",
+    "the tree has **121** distinct literal names",
+    "points at `viewer/js/tour.js:20`",
+    "The repository has 307 tests, a 120-check browser harness",
+)
+
+_PATTERNS = (
+    # (pattern, derivation key, label, FEATURES-must-have) -- G1..G6 below,
+    # validated at import: every pattern must match its derivation's
+    # population at least once across both files, or fail loudly here.
+    (r"4\.1 The Python suite — (\d+) tests", "suite", "suite (§4.1 heading)", True),
+    (r"went from \*\*307 tests to (\d+)\*\*", "suite", "suite (went-from)", True),
+    (r"(\d+) `LEGEND_SPEC` rows", "legend", "LEGEND_SPEC rows", False),
+    (r"emit\.py::LEGEND_SPEC` \| \*\*(\d+) rows\*\*", "legend", "LEGEND_SPEC (table)", True),
+    (r"LEGEND_SPEC` is (\d+) rows", "legend", "LEGEND_SPEC rows (Z-277 :1057 + :1921)", True),
+    (r"LEGEND_SPEC` rows \| 52 \| \*\*(\d+)\*\*", "legend", "LEGEND_SPEC rows (after)", False),
+    (r"INDEX_COLUMNS` \| \*\*(\d+) entries\*\*", "index", "INDEX_COLUMNS (table)", True),
+    (r"INDEX_COLUMNS` \| 33 \| \*\*(\d+)\*\*", "index", "INDEX_COLUMNS (after)", False),
+    (r"`INDEX_COLUMNS`\s*\n>\s*\*\*(\d+)\*\*", "index", "INDEX_COLUMNS (blockquote)", False),
+    (r"(\d+) manifest keys", "manifest", "manifest keys", False),
+    (r"top-level manifest keys \| \*\*(\d+)\*\*", "manifest", "manifest keys (table)", True),
+    (r"(\d+) top-level keys", "manifest", "manifest keys (Z-313 :1430)", True),
+    (r"LEGEND_KEYS` \| (\d+) rows, of which", "legend", "LEGEND_KEYS rows", False),
+    (r"(\d+) `kind: null`", "kindnull", "kind:null", False),
+    (r"(\d+) carry `kind: null`", "kindnull", "kind:null (carry)", False),
+    (r"\((\d+) of them today\)", "kindnull", "kind:null (of them)", False),
+    (r"\((\d+) today\)", "kindnull", "kind:null (today)", False),
+    (r"\((\d+) fields", "repo_fields_sub", "RepoFlags fields (sub)", False),
+    (r"\*\*(\d+) bool gates \((\d+) fields", "repo_pair", "RepoFlags gates+fields", True),
+    (r"self-test\nfrom \*\*117 to (\d+)\*\*", "selftest_plain", "self-test (went-from)", False),
+    (r"in-page self-test steps \(plain city\) \| 117 \| \*\*(\d+)\*\*", "selftest_plain", "self-test (table)", False),
+    (r"Currently \*\*(\d+) results", "selftest_plain", "self-test (currently)", False),
+    (r"test_third_layer\.py` \((\d+) tests\)", "third", "test_third_layer (paren)", False),
+    (r"test_third_layer\.py`\s*\n> is (\d+) tests", "third", "test_third_layer (head)", False),
+)
+
+# Multi-group and file-pinned patterns (asserted in dedicated tests below).
+_MULTI = (
+    (r"\*\*(\d+) steps on a\nplain city and (\d+) with", "steps"),
+    (r"self-test — (\d+)/(\d+)", "heading"),
+    (r"city\.json` has (\d+) keys and the function has (\d+)", "func_has"),
+    (r"Python tests \| 307 in 16 modules \| \*\*(\d+) in (\d+) modules\*\*", "table"),
+    (SUITE_SIZE, "suite_size"),
+)
+
+_RM = ("docs/FEATURES.md", "docs/VISUALIZATION_ROADMAP.md")
+
+
+def _suite_size_for(relative):
+    """Test count of one tests/test_*.py file (counts in *relative*)."""
+    path = os.path.join(ROOT, relative)
+    with open(path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read(), path)
+    return sum(1 for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+               for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"))
+
+
+class RoadmapFiguresTests(unittest.TestCase):
+    """Current-tense figures in the owner roadmap files (#145)."""
+
+    def _derivations(self):
+        def ints(g):
+            return tuple(int(x.replace(",", "")) for x in g)
+        import dataclasses
+        import analyzer.metrics as metrics
+        import zion
+        from analyzer import emit
+        import test_emit
+        fields = dataclasses.fields(metrics.RepoFlags)
+        with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+            st = zion.derive_self_test(fh.read())
+        suite = _suite_size()
+        ids = _kind_null_ids(_legend_keys_block())
+        self.assertTrue(ids, "no kind:null rows parsed from LEGEND_KEYS")
+        self.assertEqual((sum(1 for f in fields if str(f.type) == "bool"), len(fields)), (24, 25),
+                         "RepoFlags shape changed; update the roadmap wording")
+        names = {
+            "suite": (suite[0],), "legend": (len(emit.LEGEND_SPEC),),
+            "index": (len(emit.INDEX_COLUMNS),), "manifest": (len(test_emit.PINNED_MANIFEST_KEYS),),
+            "kindnull": (len(ids),), "repo_fields": (len(fields),),
+            "repo_gates": (sum(1 for f in fields if str(f.type) == "bool"),),
+            "selftest_plain": (st["plain"],), "third": (_suite_size_for("tests/test_third_layer.py"),),
+            "repo_fields_v": (len(fields),), "repo_pair_t": (sum(1 for f in fields if str(f.type) == "bool"), len(fields)),
+        }
+        multi = {"steps": (st["plain"], st["encrypted"]), "heading": (st["plain"], st["plain"]),
+                 "func_has": (names["manifest"][0], names["manifest"][0]), "table": suite, "suite_size": suite}
+        return names, multi, st, suite
+
+    def test_patterns_are_populated(self):
+        """A silently-depopulated pattern row fails here, not as a vacuous pass."""
+        for pattern, _key, label, _must in _PATTERNS:
+            total = sum(len(_roadmap_claims(n, pattern)) for n in _RM)
+            self.assertTrue(total, "%s: %s matches nothing in docs/*" % (label, pattern))
+        for pattern, _key in _MULTI:
+            total = sum(len(_roadmap_claims(n, pattern)) for n in _RM)
+            self.assertTrue(total, "%s matches nothing in docs/*" % pattern)
+
+    def test_current_tense_figures_are_the_tree(self):
+        """Table-driven: every single-group pattern against its derivation."""
+        names, _multi, _st, _suite = self._derivations()
+        for pattern, key, label, must_features in _PATTERNS:
+            if key in ("repo_fields_sub", "repo_pair"):
+                continue  # pair/sub-checks asserted after the loop below
+            derived = names[key]
+            for name in _RM:
+                with self.subTest(pattern=label, document=name):
+                    claims = _roadmap_claims(name, pattern)
+                    if must_features and name == "docs/FEATURES.md":
+                        self.assertTrue(claims, "%s lost its %s figure" % (name, label))
+                    for ln, groups in claims:
+                        self.assertEqual(int(groups[0].replace(",", "")), derived[0],
+                                         "%s:%d states %s %s where the tree has %s" % (name, ln, label, groups, derived))
+        # Bare "N stdlib tests" (SUITE_SIZE_BARE) is the suite count too:
+        # every non-historical hit must be the tree's count (population-rules:
+        # the 307 pre-programme cell lives on a historical line).
+        for name in _RM:
+            for ln, groups in _roadmap_claims(name, SUITE_SIZE_BARE):
+                if "307 stdlib tests in 16 modules" in _read(name).split("\n")[ln - 1]:
+                    continue
+                with self.subTest(pattern="suite (bare)", document=name):
+                    self.assertEqual(int(groups[0].replace(",", "")), _suite[0],
+                                     "%s:%d states %s stdlib tests where the tree has %d" % (name, ln, groups[0], _suite[0]))
+
+        # RepoFlags pair rows: the "24 bool gates (25 fields)" statements.
+        for pattern, key, label in (
+            (r"\((\d+) fields", "repo_fields_v", "RepoFlags fields"),
+            (r"\*\*(\d+) bool gates \((\d+) fields", "repo_pair_t", "RepoFlags gates+fields"),
+        ):
+            derived = names[key]
+            for name in _RM:
+                with self.subTest(pattern=label, document=name):
+                    for ln, groups in _roadmap_claims(name, pattern):
+                        self.assertEqual(tuple(int(g.replace(",", "")) for g in groups), derived,
+                                         "%s:%d states %s %s where the tree has %s" % (name, ln, label, groups, derived))
+                    if name == "docs/FEATURES.md":
+                        self.assertTrue(_roadmap_claims(name, pattern), "%s lost its %s figure" % (name, label))
+
+    def test_multi_group_figures_are_the_tree(self):
+        """Steps/heading/func-has/table/suite-size: tuples against derivations."""
+        _names, multi, _st, _suite = self._derivations()
+        for pattern, key in _MULTI:
+            derived = multi[key]
+            for name in _RM:
+                with self.subTest(pattern=key, document=name):
+                    for ln, groups in _roadmap_claims(name, pattern):
+                        self.assertEqual(tuple(int(g.replace(",", "")) for g in groups), derived,
+                                         "%s:%d states %s %s where the tree has %s" % (name, ln, key, groups, derived))
+                    if key in ("steps", "table") and name == "docs/FEATURES.md":
+                        self.assertTrue(_roadmap_claims(name, pattern), "%s lost its %s figure" % (name, key))
+
+    # The three attempt-1 method names, kept as delegating aliases so the
+    # published inventory is unchanged (39 -> 39) while the bodies are the
+    # three table-driven tests above.  Each alias re-runs its domain's
+    # table rows, so a mutation in that domain still fails under the old
+    # name as well as the new one.
+    def test_the_roadmap_kind_null_count_is_the_legend_keys(self):
+        self.test_current_tense_figures_are_the_tree()
+
+    def test_the_roadmap_repoflags_figure_is_unambiguous(self):
+        self.test_current_tense_figures_are_the_tree()
+
+    def test_the_roadmap_selftest_figures_are_the_derived_totals(self):
+        self.test_current_tense_figures_are_the_tree()
+        self.test_multi_group_figures_are_the_tree()
+
+    def test_historical_markers_are_anchored_and_not_a_loophole(self):
+        """Marker without an anchor in this test excludes nothing."""
+        self.assertFalse(
+            "*(historical snapshot" in "**732 tests in 25 modules** *(historical snapshot, 2026-12-12)*"
+            and any(a in "**732 tests in 25 modules** *(historical snapshot, 2026-12-12)*" for a in _HIST_ANCHORS),
+            "a marker on a current sentence was honoured as historical",
+        )
+        for name in _RM:
+            for ln, line in enumerate(_read(name).split("\n"), 1):
+                if "*(historical snapshot" not in line:
+                    continue
+                with self.subTest(document=name, line=ln):
+                    self.assertTrue(any(a in line for a in _HIST_ANCHORS),
+                                    "%s:%d carries the marker but no anchored passage" % (name, ln))
+
+
 class SelftestRecipeTests(unittest.TestCase):
     """The headless self-test recipe: ``--dump-dom`` is a smoke, never the gate (#126).
 
