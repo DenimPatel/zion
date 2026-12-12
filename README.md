@@ -1265,7 +1265,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **715 tests across 25 modules** as of this revision, all green.
+The suite is **719 tests across 25 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1618,7 +1618,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   715 stdlib tests + committed fixture repositories
+tests/                   719 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results

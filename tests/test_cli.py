@@ -725,6 +725,128 @@ class EncryptFlagTests(TempRepoCase):
         self.assertEqual(json.loads(read_bytes(os.path.join(asked, "summary.json")))["keying"], "hmac")
 
 
+class PassphraseResolutionTests(TempRepoCase):
+    """#50: the passphrase is an explicit `cmd_build` parameter, resolved once.
+
+    Pre-#50 `cmd_build` read `getattr(args, "passphrase", None)` -- an attribute
+    argparse never sets and only `cmd_serve`'s synthetic Namespace carried --
+    so the key's only real resolution point was hidden behind an attribute
+    nobody's CLI produced.  The pins below hold the shape (no getattr, the
+    parameter exists with a `None` default) and the behaviour (one resolution
+    per entry point: env, prompt, refusal, and serve threading).
+    """
+
+    def _build_namespace(self, repo, out):
+        return argparse.Namespace(
+            repo=repo, output=out, encrypt=True, single_file=False, no_source=False,
+            include_noise=False, district_depth=None, max_buildings=None, compare=None,
+        )
+
+    def test_no_getattr_passphrase_lookup_and_explicit_parameter(self):
+        import inspect
+
+        import zion
+
+        with open(ZION, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertEqual(source.count('getattr(args, "passphrase"'), 0)
+        signature = inspect.signature(zion.cmd_build)
+        self.assertIn("passphrase", signature.parameters)
+        self.assertIsNone(signature.parameters["passphrase"].default)
+
+    def test_cmd_build_encrypt_without_passphrase_resolves_once(self):
+        """No parameter and no env: the prompt is asked once; an env key is
+        used as-is with no prompt at all (#50's guard, now live by parameter)."""
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        without = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+
+        # Prompt half: exactly one getpass call builds the locked city.
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", return_value="typed at the prompt") as asked_for:
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(self._build_namespace(repo, self.scratch("asked")))
+        self.assertEqual(code, 0, spoken.getvalue())
+        self.assertEqual(asked_for.call_count, 1)
+        self.assertTrue(read_json(os.path.join(self.scratch("asked"), "city.json"))["meta"]["encrypted"])
+
+        # Env half: the environment's key builds with no prompt at all.
+        with mock.patch.dict(os.environ, dict(without, ZION_PASSPHRASE="from the environment")):
+            with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")):
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(self._build_namespace(repo, self.scratch("envkey")))
+        self.assertEqual(code, 0, spoken.getvalue())
+        self.assertTrue(read_json(os.path.join(self.scratch("envkey"), "city.json"))["meta"]["encrypted"])
+
+        # Explicit half: a caller-supplied passphrase wins over both, no prompt.
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")):
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(
+                        self._build_namespace(repo, self.scratch("explicit")),
+                        passphrase="supplied by the caller",
+                    )
+        self.assertEqual(code, 0, spoken.getvalue())
+        self.assertTrue(read_json(os.path.join(self.scratch("explicit"), "city.json"))["meta"]["encrypted"])
+
+    def test_cmd_build_encrypt_without_passphrase_or_prompt_refuses_two(self):
+        """Nothing anywhere: exit 2, `error: empty passphrase`, no city."""
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("refused")
+        without = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+        with mock.patch.dict(os.environ, without, clear=True):
+            with mock.patch("getpass.getpass", side_effect=EOFError):
+                spoken = io.StringIO()
+                with contextlib.redirect_stdout(spoken), contextlib.redirect_stderr(spoken):
+                    code = zion.cmd_build(self._build_namespace(repo, out))
+        self.assertEqual(code, 2)
+        self.assertIn("error: empty passphrase", spoken.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(out, "city.json")))
+
+    def test_serve_threads_its_resolved_passphrase_into_the_build(self):
+        """`serve --encrypt` builds with the key it resolved, and serves.
+
+        The regression #50 guards: the build path must use the passphrase
+        `serve` already resolved (now an explicit parameter), not resolve a
+        second key of its own -- and a `--no-rebuild` serve of the encrypted
+        city needs no resolution at all.
+        """
+        repo = make_repo(self.scratch("tiny"))
+        out = self.scratch("served")
+        env = dict(os.environ, ZION_CACHE=os.path.join(self._tmp, "cache"),
+                   ZION_PASSPHRASE="correct horse")
+
+        server = ServeProcess(self, [repo, "-o", out, "--port", "0", "--encrypt"], env=env)
+        try:
+            url = server.wait_for_url()
+            with urllib.request.urlopen(url + "city.json", timeout=60) as response:
+                self.assertEqual(response.status, 200)
+                manifest = json.load(response)
+        finally:
+            server.stop()
+        self.assertTrue(manifest["meta"]["encrypted"])
+        self.assertEqual(json.loads(read_bytes(os.path.join(out, "summary.json")))["keying"], "hmac")
+
+        # `--no-rebuild --encrypt` against the built city serves it as-is,
+        # with no passphrase in the environment and no prompt.
+        bare = {k: v for k, v in os.environ.items() if k != "ZION_PASSPHRASE"}
+        server = ServeProcess(
+            self, [repo, "-o", out, "--encrypt", "--no-rebuild", "--port", "0"], env=bare,
+        )
+        try:
+            url = server.wait_for_url()
+            with urllib.request.urlopen(url, timeout=30) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.stop()
+
+
 class SelfTestCountTests(unittest.TestCase):
     """Z-211: the viewer's self-test total is derived from the tree, not retyped."""
 

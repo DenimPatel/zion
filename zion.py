@@ -272,7 +272,7 @@ def resolve_passphrase(encrypt: bool) -> tuple[str | None, bool]:
     return passphrase, False
 
 
-def cmd_build(args) -> int:
+def cmd_build(args, passphrase: str | None = None) -> int:
     import time
 
     root = args.repo
@@ -285,7 +285,10 @@ def cmd_build(args) -> int:
     # the cache dir otherwise -- the same directory `serve` reads by default.
     explicit = bool(args.output)
     out_dir = args.output or cache_dir_for(root)
-    passphrase = getattr(args, "passphrase", None)
+    # `passphrase` is the caller's resolved key (today only `serve` supplies
+    # one, from its own `resolve_passphrase` call).  A caller that supplies
+    # none -- the real `build` command, whose argparse namespace never carries
+    # the key -- resolves here, once: `ZION_PASSPHRASE`, else the prompt.
     if args.encrypt and not passphrase:
         passphrase, refused = resolve_passphrase(True)
         if refused:
@@ -445,9 +448,8 @@ def cmd_serve(args) -> int:
             max_buildings=args.max_buildings,
             no_source=bool(getattr(args, "no_source", False)),
             compare=args.compare,
-            passphrase=passphrase,
         )
-        code = cmd_build(build_args)
+        code = cmd_build(build_args, passphrase=passphrase)
         if code != 0:
             print(f"error: build failed (exit {code}); not serving {out_dir}", file=sys.stderr)
             return code
