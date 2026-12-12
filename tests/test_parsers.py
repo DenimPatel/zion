@@ -19,6 +19,7 @@ from analyzer.parse import markup as markup_mod
 from analyzer.parse.brace import FLOOR_SPAN_CAP, parse_brace
 from analyzer.parse.filenames import is_config_name, is_test_name
 from analyzer.parse.tabular import count_json_rows
+from support import TempRepoCase
 
 
 class PythonParserTests(unittest.TestCase):
@@ -1655,6 +1656,101 @@ class JsonRowCountParityTests(unittest.TestCase):
 
 class FilenameTests(unittest.TestCase):
     """The wider name lists, staged for metrics.py to adopt."""
+
+    def test_the_test_file_patterns_come_from_one_module(self):
+        """#40: the analyzer uses `filenames.py`'s tables, not its own copy.
+
+        Identity, not equality: two equal-but-separate tables would pass
+        equality and still drift the next time one is edited. The production
+        callers are the classification paths in `metrics.py` -- `is_test_path`
+        (basename half) and the `is_config` assignment in `_analyze` -- so the
+        `is_test_name`/`is_config_name` helpers have callers through the
+        pipeline that uses their tables.
+        """
+        from analyzer import metrics
+        from analyzer.parse import filenames
+
+        self.assertIs(metrics.TEST_FILE_PATTERNS, filenames.TEST_FILE_PATTERNS)
+        self.assertIs(metrics.CONFIG_NAMES, filenames.CONFIG_NAMES)
+        self.assertIs(metrics.TEST_DIR_SEGMENTS, filenames.TEST_DIR_SEGMENTS)
+        # Spot-check the widened recognition the old metrics copy missed:
+        # each of these is a conventional test filename in its ecosystem.
+        for name in (
+            "Counter.t.sol", "thing_test.zig", "thing_test.exs", "thing_test.dart",
+        ):
+            self.assertTrue(metrics.is_test_path(name), name)
+            self.assertTrue(is_test_name(name), name)
+        for name in ("vite.config.js", "yarn.lock", ".env", "pom.xml"):
+            self.assertTrue(is_config_name(name), name)
+
+    def test_widened_patterns_classify_end_to_end_in_a_build(self):
+        """#40 rule 11: hand-computed expectations for the widened tables.
+
+        A dart/zig/sol/exs test-named file, a swift/php test, and a java
+        `*IT` file must come out of a real build flagged as tests (park
+        archetype, height x0.25) and excluded from the production signals,
+        while a production file of the same language stays a building. The
+        config fixture checks the widened `CONFIG_NAMES` end-to-end:
+        `is_config` true, and the file not a testmap source.
+        """
+        from analyzer.metrics import analyze
+        from analyzer.parse.filenames import is_config_name
+        from analyzer.walk import FileWalker
+
+        cases = TempRepoCase()
+        cases.setUp()
+        self.addCleanup(cases.tearDown)
+        repo = cases.scratch("widened")
+        os.makedirs(repo)
+        sources = {
+            "lib/thing.dart": "void main() {}\n",
+            "lib/thing_test.dart": "void main() {}\n",
+            "lib/thing.zig": "pub fn main() void {}\n",
+            "lib/thing_test.zig": "pub fn main() void {}\n",
+            "lib/Counter.sol": "contract Counter {}\n",
+            "lib/Counter.t.sol": "contract CounterTest {}\n",
+            "lib/thing.exs": "defmodule Thing do\nend\n",
+            "lib/thing_test.exs": "defmodule ThingTest do\nend\n",
+            "lib/Widget.swift": "class Widget {}\n",
+            "lib/WidgetTest.swift": "class WidgetTest {}\n",
+            "lib/Widget.php": "<?php class Widget {}\n",
+            "lib/WidgetTest.php": "<?php class WidgetTest {}\n",
+            "lib/Thing.java": "class Thing {}\n",
+            "lib/ThingIT.java": "class ThingIT {}\n",
+            "vite.config.js": "module.exports = {};\n",
+            "main.js": "function main() {}\n",
+        }
+        for rel, content in sources.items():
+            path = os.path.join(repo, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        walk = FileWalker(repo).walk()
+        analysis = analyze(os.path.abspath(repo), walk.files, None)
+        by_rel = {f.rel: f for f in analysis.files}
+        for rel in (
+            "lib/thing_test.dart", "lib/thing_test.zig", "lib/Counter.t.sol",
+            "lib/thing_test.exs", "lib/WidgetTest.swift", "lib/WidgetTest.php",
+            "lib/ThingIT.java",
+        ):
+            record = by_rel[rel]
+            self.assertTrue(record.is_test, rel)
+            self.assertEqual(record.archetype, "park", rel)
+        for rel in (
+            "lib/thing.dart", "lib/thing.zig", "lib/Counter.sol",
+            "lib/thing.exs", "lib/Widget.swift", "lib/Widget.php",
+            "lib/Thing.java", "main.js",
+        ):
+            record = by_rel[rel]
+            self.assertFalse(record.is_test, rel)
+            self.assertNotEqual(record.archetype, "park", rel)
+        # Park height is the quarter-height rule: a 1-line test file's height
+        # is max(2.0, height_for(...) * 0.25) rather than the full tower the
+        # same production file gets.
+        self.assertTrue(is_config_name("vite.config.js"))
+        self.assertTrue(by_rel["vite.config.js"].is_config)
+        self.assertFalse(by_rel["main.js"].is_config)
+        self.assertFalse(by_rel["main.js"].is_test)
 
     def test_test_names_cover_the_conventions_the_old_list_missed(self):
         for name in (

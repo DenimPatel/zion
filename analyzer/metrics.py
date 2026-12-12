@@ -14,14 +14,19 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from dataclasses import dataclass, field
 
 from . import parse as parse_pkg
 from .gitmeta import GitIndex, days_since
 from .health import CONVENTIONAL_ENTRY_NAMES, _is_code, _rank, is_vendored
 from .parse import Floor
-from .parse.filenames import TEST_DIR_SEGMENTS
+from .parse.filenames import (
+    CONFIG_NAMES,
+    TEST_DIR_SEGMENTS,
+    TEST_FILE_PATTERNS,
+    is_config_name,
+    is_test_name,
+)
 from .walk import FileEntry
 
 # --------------------------------------------------------------------------
@@ -31,30 +36,16 @@ from .walk import FileEntry
 # Whole path segments that mark test code.  Matching must be exact: the large
 # reference repo contains `hypothesis-testing/`, `test-zoo/` and `testing/`,
 # all of which are real content directories and none of which are parks.
-# Defined once in `parse/filenames.py` (#151: this module already imports the
-# `parse` package, so `filenames` -> `metrics` would cycle; the reverse is
-# acyclic). #40 owns `filenames.py`'s finish/remove decision -- when it
-# lands, this import is the only thing to repoint.
-TEST_FILE_PATTERNS = (
-    re.compile(r"^test_.*\.py$"),
-    re.compile(r"^.*_test\.(py|go|rb|js|ts)$"),
-    re.compile(r"^.*\.(test|spec)\.(js|ts|jsx|tsx|mjs|cjs)$"),
-    re.compile(r"^.*(Test|Tests|Spec)\.(java|kt|scala|cs)$"),
-    re.compile(r"^conftest\.py$"),
-)
-
+# Defined once in `parse/filenames.py` (#151 moved TEST_DIR_SEGMENTS there;
+# #40 completed the move for TEST_FILE_PATTERNS and CONFIG_NAMES -- this
+# module already imports the `parse` package, so `filenames` -> `metrics`
+# would cycle; the reverse is acyclic, and `filenames` imports only `re`).
+#
 # Town Hall means "this folder has its own README".  `index.md` is deliberately
 # NOT here: the large reference repo has 17 `index.md` course pages, and treating
 # them as READMEs would put a Town Hall in most districts and silently invert the
 # single most useful finding the tool reports.
 DOC_NAMES = frozenset({"readme.md", "readme.rst", "readme.txt", "readme", "readme.markdown"})
-CONFIG_NAMES = frozenset(
-    {
-        "pyproject.toml", "setup.py", "setup.cfg", "package.json", "cargo.toml",
-        "go.mod", "gemfile", "makefile", "dockerfile", ".gitignore", ".gitattributes",
-        "requirements.txt", "tsconfig.json", "_config.yml",
-    }
-)
 
 ARCH_TOWER = "tower"
 ARCH_SLAB = "slab"
@@ -93,7 +84,9 @@ def is_test_path(rel: str) -> bool:
     parts = rel.split("/")
     if any(part in TEST_DIR_SEGMENTS for part in parts[:-1]):
         return True
-    return any(pattern.match(parts[-1]) for pattern in TEST_FILE_PATTERNS)
+    # Basename half is `filenames.is_test_name`, used here so the widened
+    # tables (#40) classify on the pipeline path, not just in tests.
+    return is_test_name(parts[-1])
 
 
 def is_doc_path(rel: str) -> bool:
@@ -719,7 +712,7 @@ def _analyze(
 
         is_test = is_test_path(entry.rel)
         is_doc = is_doc_path(entry.rel)
-        is_config = entry.name.lower() in CONFIG_NAMES
+        is_config = is_config_name(entry.name)
         is_ruin = include_noise and is_noise_path(entry.rel)
 
         floors = result.floors
