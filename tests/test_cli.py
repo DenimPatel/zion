@@ -460,6 +460,35 @@ class BenchTests(TempRepoCase):
         self.assertIn("invalid choice", ran.stderr)
 
 
+class BenchDefaultTests(TempRepoCase):
+    def test_bare_bench_prints_the_plan_and_writes_nothing(self):
+        cwd = self.scratch("bare-bench-cwd")
+        os.makedirs(cwd, exist_ok=True)
+        proc = run_zion("bench", cwd=cwd, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(cwd), [])
+        self.assertIn("50000 files", proc.stdout)
+        self.assertIn("40 commits", proc.stdout)
+        self.assertIn(os.path.join(cwd, "bench", "tmp", "repo-50000"), proc.stdout)
+
+    def test_bench_generate_with_explicit_files_still_generates(self):
+        target = self.scratch("bench-200")
+        proc = run_zion("bench", "generate", "--files", "200", "--dir", target, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("generated 200 files", proc.stdout)
+        self.assertTrue(os.path.isdir(target))
+        self.assertGreaterEqual(count_files(target), 200)
+
+    def test_bench_help_states_files_and_dir_defaults(self):
+        help_text = run_zion("bench", "--help").stdout
+        self.assertIn("--files", help_text)
+        self.assertIn("number of files to generate", help_text)
+        self.assertIn("50000", help_text)
+        self.assertIn("--dir", help_text)
+        self.assertIn("target directory", help_text)
+        self.assertIn("repo-<files>", help_text)
+
+
 class ReportBaselineTests(TempRepoCase):
     def test_a_baseline_file_produces_a_delta_and_a_foreign_file_exits_two(self):
         repo = make_repo(self.scratch("tiny"))

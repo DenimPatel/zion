@@ -507,13 +507,17 @@ def cmd_serve(args) -> int:
 def cmd_bench(args) -> int:
     from bench import generate_repo
 
+    target = args.dir or os.path.join(os.getcwd(), "bench", "tmp", f"repo-{args.files}")
     if args.action == "generate":
-        target = args.dir or os.path.join(os.getcwd(), "bench", "tmp", f"repo-{args.files}")
         path = generate_repo.generate(target, args.files)
         print(f"generated {args.files} files at {path}")
         return 0
-    print(f"bench action '{args.action}' is not implemented yet", file=sys.stderr)
-    return 2
+    # Bare `bench` (no action) is a plan, never a generation: printing what
+    # `bench generate` would write, and writing nothing, is the whole point of
+    # requiring the explicit action behind a 50,000-file write.
+    print(f"bench plan: {args.files} files, 40 commits at {target}")
+    print(f"run `python3 zion.py bench generate --files {args.files} --dir {target}` to generate it")
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -800,9 +804,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.set_defaults(func=cmd_report)
 
     p_bench = sub.add_parser("bench", help="synthetic scale benchmark")
-    p_bench.add_argument("action", choices=["generate"], default="generate", nargs="?")
-    p_bench.add_argument("--files", type=int, default=50000)
-    p_bench.add_argument("--dir", default=None)
+    # No default action: a bare `bench` prints the plan and writes nothing;
+    # generation needs the explicit `generate` action.
+    p_bench.add_argument("action", choices=["generate"], default=None, nargs="?",
+                         help="generate a synthetic repository (omit to print the plan only)")
+    p_bench.add_argument("--files", type=int, default=50000,
+                         help="number of files to generate (default: 50000)")
+    p_bench.add_argument("--dir", default=None,
+                         help="target directory (default: <cwd>/bench/tmp/repo-<files>)")
     p_bench.set_defaults(func=cmd_bench)
 
     p_self = sub.add_parser("selftest", help="derive the viewer's self-test total from the tree")

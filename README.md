@@ -1265,7 +1265,7 @@ is the working form, and `-k` is how you run one test:
 `tests/capture.py` and `tests/capture_hall.py` are developer tools, not tests —
 the `test_*.py` pattern never collects them.
 
-The suite is **712 tests across 25 modules** as of this revision, all green.
+The suite is **715 tests across 25 modules** as of this revision, all green.
 That is the `Ran N tests` line of discovery. `grep -c "^    def test_"`
 tests/test_*.py` happens to agree today, but it counts method *definitions*
 rather than executed tests, so it is a cross-check and not the number to quote.
@@ -1618,7 +1618,7 @@ viewer/
        parts/ massing · civic · construction · parks · beacons · health
              · structure
 vendor/                  three.module.js (pinned, with provenance) · aes_gcm.py
-tests/                   712 stdlib tests + committed fixture repositories
+tests/                   715 stdlib tests + committed fixture repositories
 tools/                   verify_city.mjs — the Playwright harness (node, optional) ·
                          check.py — every gate in one command (suite, selftest --check, builds, leak)
 bench/                   synthetic repository generator and measured results
@@ -1627,7 +1627,11 @@ bench/                   synthetic repository generator and measured results
 `zion.py bench` takes one action, `generate`. There is no `bench run`: the
 subcommand was once listed in the parser's `choices` while printing *not
 implemented yet*, which is the worst of both — an advertised feature that can
-only fail. `zion.py selftest` is the sixth subcommand and needs neither a browser
+only fail. A bare `python3 zion.py bench` now prints the plan (target path,
+file count, commit count) and writes nothing; generation requires the
+explicit action — `python3 zion.py bench generate --files 50000`. (Before this
+change a bare `bench` generated the default 50,000 files into `./bench/tmp/`.)
+`zion.py selftest` is the sixth subcommand and needs neither a browser
 nor a built city; it derives the viewer's check counts straight from
 `viewer/js/main.js`.
 
