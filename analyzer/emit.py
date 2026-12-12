@@ -1656,8 +1656,9 @@ def _orientation(analysis: RepoAnalysis, layout: CityLayout, strings: StringTabl
     heaviest = sorted(
         (f for f in analysis.files if f.rel in order), key=lambda f: (-f.logical_loc, f.rel)
     )[:ORIENTATION_HEAVIEST]
+    purpose = _readme_purpose(analysis, layout)
     return {
-        "purpose": strings.add(_readme_purpose(analysis, layout)) if _readme_purpose(analysis, layout) else -1,
+        "purpose": strings.add(purpose) if purpose else -1,
         "entryPoints": [building_id(f) for f in entries[:ORIENTATION_ENTRY_POINTS]],
         "topRisks": risks,
         "whoToAsk": [[e["name"], e["share"]] for e in _experts(analysis.files, strings) if flags.authorship],
@@ -2132,13 +2133,11 @@ def build_manifest(
         # the file on disk -- a shape difference nobody would notice until a
         # viewer read a key that was not there.
         #
-        # The two numbers are read off the table that was handed in, so they are
-        # the same numbers `emit_city` writes for the table it has finished
-        # building. The discarded first call inside `emit_city` interns the
-        # district and orientation names this manifest depends on, and it
-        # therefore computes these from a table that is not complete yet; its
-        # result is thrown away, so the only manifest anyone sees is the second
-        # one, and that one is the one on disk.
+        # The two numbers are read off the table that was handed in. `emit_city`
+        # calls this once, tracks the two measured caps a standalone caller
+        # cannot know yet, and then patches `caps` and these two numbers onto
+        # the returned dict (#78) — the table is finished by then, and the
+        # patched numbers are the finished table's.
         "stringTable": {
             "count": len(strings),
             "bytes": strings.byte_size(),
@@ -3078,20 +3077,31 @@ def emit_city(
     for path, data, _needs, _record_id in writes:
         bytes_written += _write(os.path.join(out_dir, path), data)
 
-    # ---- rebuild manifest with the complete string table ----
+    # ---- finish the manifest: measured caps + finished string table ----
     #
-    # `measured_caps` is passed only here: the two caps the emitter can measure
-    # are the two it applies while writing, and the manifest that records them
-    # is built after those writes. The first, discarded call above runs with
-    # none, so the geometry it produces is unaffected by the disclosure.
-    #
-    # It is not entirely discarded, though, and that is why the shape of what it
-    # returns matters: it interns every district, region, orientation and stats
-    # name the chunks and `index.json` written below point at. Only its dict is
-    # thrown away. So `build_manifest` now returns the same key set either way
-    # -- `stringTable` included -- and this second call is the one that reaches
-    # disk, with the finished table's numbers in it.
-    manifest = build_manifest(analysis, layout, strings, options, crypto_meta, measured_caps)
+    # `measured_caps` is patched in only here (`build_manifest(..., measured_caps)`
+    # would recompute the whole manifest for two rows): the two caps the emitter
+    # measures (bridges, imports) are the two it applies while writing, so they
+    # cannot be known at the first call, and everything else in the dict is
+    # already final -- districts, legend, orientation, stats and the interned
+    # names the chunks/index/floors point at were all settled by the one call
+    # above, which is also what put those names first in the string table.
+    # Patching therefore touches exactly the two id-sensitive fields the second
+    # call used to rebuild: `caps` (via the same `_caps` the first call ran, so
+    # ordering and validation are identical) and `stringTable`'s counts (read
+    # off the finished table, as the second call read them). `meta.generated`
+    # and `stages` keep the first call's snapshot: `generated` is a build stamp
+    # either way, and no stage is recorded during emit, so the snapshot cannot
+    # have gone stale between the two calls. The dict is returned by reference
+    # in `EmitResult.manifest` and serialised below; nothing read it between
+    # the first call and here except `manifest["meta"]` for `_source_pointer`,
+    # which the patch does not touch.
+    manifest["caps"] = _caps(analysis, measured_caps)
+    manifest["stringTable"] = {
+        "count": len(strings),
+        "bytes": strings.byte_size(),
+        "encrypted": bool(options.encrypt),
+    }
     bytes_written += _write(os.path.join(out_dir, "city.json"), _json(manifest))
     if options.track_history:
         bytes_written += history.write_summaries(out_dir, current_summary)

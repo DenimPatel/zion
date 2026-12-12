@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import copy
+import hashlib
 import json
 import os
 import random
@@ -147,6 +149,153 @@ PINNED_MANIFEST_KEYS = (
     "cityHall", "camera", "districts", "stats", "grade", "bridges", "imports",
     "index", "indexColumns", "extTable", "stringTable",
 )
+
+
+class SingleBuildTests(TempRepoCase):
+    """One manifest per build (#78, IMP-027).
+
+    `emit_city` used to call `build_manifest` twice: once before the chunks
+    (whose dict was thrown away after interning every manifest name into the
+    string table) and once after (to carry `measured_caps` and the finished
+    table's counts), recomputing districts, legend, orientation and stats for
+    a second dict. It now calls it once and patches `caps` + `stringTable`
+    onto the returned dict — the only two fields that could not be known at
+    the first call. Intering order is unchanged (the single call still runs
+    first), so the written `city.json`, `strings.bin`, chunks and index are
+    byte-identical; the digest pin below is that claim, made checkable.
+
+    Comparator (stated because acceptance 3 says "byte-identical" and two
+    fields are not): the canonical digest is sha256 of the manifest as JSON
+    with keys sorted, minus `stages` (per-stage wall times) and
+    `meta.generated` (the build timestamp). Those differ run-to-run by
+    design on any build, changed or not; everything else — districts,
+    legend, caps, index columns, string-table counts — must not move.
+    `crypto` stays in the plain-build digest (it is `None` there); an
+    encrypted build's salt is random per build, so encrypted byte-identity
+    is asserted as geometry parity instead, not as a digest.
+    """
+
+    # sha256 of the canonical form above, for the `_carry_repo` fixture at
+    # district_depth=1. Pinned at a083852 (pre-change) and unchanged after.
+    FIXTURE_MANIFEST_DIGEST = (
+        "e013927f2e6b2b01f72d2894d70f63a861ae2b13d4d4a213465c3aacaa4741a1"
+    )
+
+    @staticmethod
+    def _canonical_digest(manifest) -> str:
+        m = copy.deepcopy(manifest)
+        m.pop("stages", None)
+        meta = m.get("meta") or {}
+        meta.pop("generated", None)
+        canon = json.dumps(
+            m, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(canon).hexdigest()
+
+    def _instrumented_build(self, repo: str, **kwargs):
+        """Build with counting wrappers on the two functions #78 names.
+
+        Follows this module's existing monkeypatch pattern (`_Capped` saves
+        and restores module attributes): save, wrap, restore in `finally`.
+        """
+        from analyzer import emit as emit_mod
+
+        counts = {"build_manifest": 0, "_readme_purpose": 0}
+        originals = {
+            "build_manifest": emit_mod.build_manifest,
+            "_readme_purpose": emit_mod._readme_purpose,
+        }
+
+        def counted(name):
+            original = originals[name]
+
+            def wrapper(*args, **kw):
+                counts[name] += 1
+                return original(*args, **kw)
+
+            return wrapper
+
+        emit_mod.build_manifest = counted("build_manifest")
+        emit_mod._readme_purpose = counted("_readme_purpose")
+        try:
+            result = self.build_city(repo, **kwargs)
+        finally:
+            emit_mod.build_manifest = originals["build_manifest"]
+            emit_mod._readme_purpose = originals["_readme_purpose"]
+        return counts, result
+
+    def test_the_manifest_is_built_once_per_build(self):
+        """The counter pin (#78): one `build_manifest`, one `_readme_purpose`.
+
+        RED at base a083852 (2 / 4), GREEN after. `_readme_purpose` is bound
+        to a local in `_orientation`, so the second call an uncached
+        expression made is gone as well as the second manifest.
+        """
+        counts, (_analysis, _layout, result) = self._instrumented_build(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        self.assertEqual(counts["build_manifest"], 1)
+        self.assertEqual(counts["_readme_purpose"], 1)
+        # The one call's result is still the one that reaches `BuildResult`
+        # and disk: same shape, same caps, same string-table counts.
+        written = load_manifest(result.out_dir)
+        self.assertEqual(set(result.manifest), set(written))
+        self.assertEqual(result.manifest["caps"], written["caps"])
+        self.assertEqual(result.manifest["stringTable"], written["stringTable"])
+
+    def test_the_written_manifest_matches_the_pinned_digest(self):
+        """Acceptance 3: byte-identity, as a pinned canonical digest.
+
+        The digest is over the manifest *as written*, minus the two fields
+        that differ run-to-run by design (`stages`, `meta.generated`). A
+        change to any district, legend row, caps row or index column in the
+        fixture moves it and fails here.
+        """
+        _analysis, _layout, result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        written = load_manifest(result.out_dir)
+        self.assertEqual(_manifest_key_drift(written), "")
+        self.assertEqual(
+            self._canonical_digest(written), self.FIXTURE_MANIFEST_DIGEST
+        )
+        # And the result object carries the same canonical content.
+        self.assertEqual(
+            self._canonical_digest(result.manifest), self.FIXTURE_MANIFEST_DIGEST
+        )
+
+    def test_the_digest_pin_rejects_a_mutated_manifest(self):
+        """Mutation proof for the pin: a one-field change must move the digest.
+
+        The equality half alone is trivially green on any tree that produces
+        the pinned bytes; this proves the comparator actually reads the field
+        it claims (a legend row, a district) rather than ignoring it.
+        """
+        _analysis, _layout, result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        written = load_manifest(result.out_dir)
+        self.assertEqual(
+            self._canonical_digest(written), self.FIXTURE_MANIFEST_DIGEST
+        )
+        mutated = copy.deepcopy(written)
+        mutated["legend"][0]["label"] = "mutated"
+        self.assertNotEqual(
+            self._canonical_digest(mutated), self.FIXTURE_MANIFEST_DIGEST
+        )
+        mutated2 = copy.deepcopy(written)
+        mutated2["districts"][0]["buildings"] += 1
+        self.assertNotEqual(
+            self._canonical_digest(mutated2), self.FIXTURE_MANIFEST_DIGEST
+        )
+        # ... and the two excluded fields really are excluded: changing them
+        # alone must not move the digest, or every run would fail on timings.
+        volatile = copy.deepcopy(written)
+        volatile["stages"] = {"emit": 999.0}
+        volatile["meta"]["generated"] = "1970-01-01T00:00:00+00:00"
+        self.assertEqual(
+            self._canonical_digest(volatile), self.FIXTURE_MANIFEST_DIGEST
+        )
 
 
 def _manifest_key_drift(actual_keys) -> str:
