@@ -3,7 +3,7 @@
 **Date:** 2026-09-30 · **Supersedes:** `docs/FEATURE_IMPROVEMENTS.md` for everything that is not already shipped · **Baseline** (before the improvement programme, and still the right description of generation one): `python3 -m unittest discover -s tests -p 'test_*.py'` = **307 tests, all green, ~89 s**; the in-page self-test = **117/117, `complete=true`, `ok=true`** on a plain build of this repository; `LEGEND_SPEC` = 52 rows, `FLAG_*` = 31 bits, `FLAG2_*` = 3 bits, `INDEX_COLUMNS` = 33 of which the first 21 are frozen. *(historical snapshot, 2026-09-30, generation one)*
 
 **As of this revision** (the programme's own outcome, re-derived from the tree):
-**814 tests in 28 modules**, all green; the in-page self-test = **157 steps on a
+**820 tests in 28 modules**, all green; the in-page self-test = **157 steps on a
 plain city and 166 with `&rawkey=`**, `complete=true`, `ok=true`; `LEGEND_SPEC` =
 **53** rows (the `import_depth` row landed), `FLAG_*` = 31 bits, `FLAG2_*` =
 3 bits, `INDEX_COLUMNS` = **34** of which the first 21 are frozen (`zombie` and
@@ -44,7 +44,7 @@ Acceptance fields predicted. So the real number of items that have been worked o
 I have left the rest at `todo` rather than claim work I cannot point at by name. **A `todo` here means
 "this item's stated acceptance is not in the tree", which is not the same as "not attempted".**
 
-Two measured numbers behind it. The suite went from **307 tests to 814**, and the in-page self-test
+Two measured numbers behind it. The suite went from **307 tests to 820**, and the in-page self-test
 from **117 to 157** steps, both green — 439 and 40 more checks than the baseline, which is the honest
 measure of how much of this landed. And of the self-test checks and Python tests this file names as
 acceptance across all 133 items, a large majority **do not exist yet**.
@@ -69,7 +69,7 @@ Nothing here was committed. Every change is in the working tree.
 
 | | before | after |
 |---|---|---|
-| Python tests | 307 in 16 modules | **814 in 28 modules**, all green |
+| Python tests | 307 in 16 modules | **820 in 28 modules**, all green |
 | in-page self-test steps (plain city) | 117 | **157** (`complete=true`, `ok=true`) |
 | `LEGEND_SPEC` rows | 52 | **53** (`import_depth`) |
 | `INDEX_COLUMNS` | 33 | **34** (`zombie`, `ageImpact` appended; the first 21 still frozen) |
@@ -249,7 +249,7 @@ Every item below is judged against that sentence.
 | HUD / accessibility | 2 | tablist, four modal surfaces, `aria-live`, `prefers-reduced-motion`, focus-visible, minimap keyboard | the whole report lives in one `<canvas>` with no role, no accessible name and no text digest, so assistive technology reaches the guide, the inspector and the palette but never the city — Z-311. **Since fixed:** the canvas has `role="img"`, an `aria-label` and a visually-hidden description, the focus ring is blanket, there is a `max-width: 900px` breakpoint, and six checks pin it |
 | self-test harness | 3 | `check()` steps, `ZION_SELFTEST {…}` in `<pre id="selftest">`, `bounded()`, `selfTestProgress.complete`, `stoppedAt` | the harness's own failure modes are untested, and the documented total is stated four times in three incompatible ways — Z-327, Z-211, Z-331 |
 | CLI | 2 | `stats`, `build`, `serve`, `report`, `bench generate`; `--fail-on` | `bench run` is advertised and does not exist; `build` and `serve` default to two different directories; `serve` ignores the build's exit code — Z-325, Z-319, Z-318, Z-321. **Since fixed:** `bench` takes `generate` only, `build` and `serve` share `cache_dir_for`, and `selftest` is a sixth subcommand |
-| tests | 3 | 307 stdlib tests in 16 modules, ~89 s, all green | `stats`, `serve`, `bench`, `--baseline FILE` and the `--encrypt` branches have no test at all — Z-324, Z-325, Z-326. **Since fixed:** 814 tests in 28 modules |
+| tests | 3 | 307 stdlib tests in 16 modules, ~89 s, all green | `stats`, `serve`, `bench`, `--baseline FILE` and the `--encrypt` branches have no test at all — Z-324, Z-325, Z-326. **Since fixed:** 820 tests in 28 modules |
 | docs | 2 | README, CLAUDE.md, `docs/FEATURE_IMPROVEMENTS.md`, `docs/VISUALIZATION_ROADMAP.md`, `bench/results.md`, `vendor/PROVENANCE.md` | the published counts and line references do not match the tree, and nothing checks them — Z-211, Z-331, Z-332. **Partly fixed:** the self-test figures are now gated by `zion.py selftest --check`; the rest of the counts are not |
 | CI | 1 | one workflow, `pages-vllm.yml`, which builds a demo city and deploys it | no test job, no self-test job, no mirror job, no lint, no matrix — Z-330 |
 
@@ -1808,13 +1808,13 @@ Verification: `python3 -m unittest discover -s tests -p 'test_*.py'` then `node 
 
 Three gates, in this order. A wave is not done until all three are green.
 
-### 4.1 The Python suite — 814 tests, currently all green
+### 4.1 The Python suite — 820 tests, currently all green
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-That is the whole suite: **814 tests across 28 modules, all green on the unmodified tree at the date in the header.**
+That is the whole suite: **820 tests across 28 modules, all green on the unmodified tree at the date in the header.**
 
 Single module:
 

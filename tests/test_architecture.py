@@ -2303,5 +2303,216 @@ class ReducedMotionFlightTests(unittest.TestCase):
                       "the blanket rule must neutralise transitions (#21)")
 
 
+class LegendContrastTests(unittest.TestCase):
+    """#19 (IMP-070): the legend's off/disabled text, the badge size, the
+    dim accent and the subtitle backing, each asserted as a computed WCAG
+    contrast ratio -- not by eyeballing a hex.
+
+    Surfaces measured (every consumer's actual background, worst case):
+    --panel-solid (#0b1220); the translucent --panel (rgba(10,14,24,0.95))
+    composited over a white facade (the panels sit on the lit city, per the
+    root comment); the guide hover/open amber washes over that; and for
+    --accent-dim the chip track (rgba(148,163,184,0.18) over panel-solid),
+    the palette input and tour-pause backgrounds. The prescription's own
+    asserts (badge >=10px, old off colour gone, disabled opacity string,
+    subtitle `background:`) are kept, and the ratios are computed from the
+    hexes parsed out of the sheet so a future hex edit is judged by its
+    measured contrast, not by whether the old string survived.
+
+    The tour-pause surfaces are the composited stack, not a single wash:
+    the button's `rgba(148,163,184,0.12)` fill, then `#tour`'s
+    `rgba(8,11,19,0.9)`, then the scene. WCAG 1.4.11 measures a boundary
+    against BOTH adjacent colours -- inside (the button's own fill over
+    #tour over the scene) and outside (#tour over the scene) -- and the
+    scene is built at both extremes (white, black). Alpha compositing is
+    associative, so each side is one composited surface; the inside-over-
+    white side is the brightest and therefore the binding one. Alphas are
+    parsed from hud.css where the rule names them (#tour, #tour-pause) so
+    a future alpha edit is judged against the stack it actually creates;
+    the surfaces the sheet does not name a variable for keep their
+    literals, cited in the block they came from.
+    """
+
+    def setUp(self) -> None:
+        self.hud = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+
+    @staticmethod
+    def _hex(h: str) -> tuple:
+        h = h.lstrip("#")
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+    @staticmethod
+    def _lum(rgb) -> float:
+        def f(c: float) -> float:
+            c = c / 255.0
+            return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        r, g, b = rgb
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+
+    def _ratio(self, fg, bg) -> float:
+        a, b = self._lum(fg), self._lum(bg)
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+    @staticmethod
+    def _comp(fg, bg, a: float):
+        return tuple(fg[i] * a + bg[i] * (1 - a) for i in range(3))
+
+    def _prop(self, name: str) -> str:
+        m = re.search(re.escape(name) + r"\s*:\s*(#[0-9a-fA-F]{6})\s*;", self.hud)
+        self.assertIsNotNone(m, f"{name} must be declared as a hex in hud.css (#19)")
+        return m.group(1)
+
+    def _block(self, selector: str) -> str:
+        m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", self.hud)
+        self.assertIsNotNone(m, f"{selector} block must exist in hud.css (#19)")
+        return m.group(1)
+
+    _RGBA_RE = re.compile(
+        r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)")
+
+    def _rgba(self, block: str, prop: str):
+        """(rgb, alpha) of `prop: rgba(...)` in a block -- the alphas the
+        sheet actually declares, so the tour stack is measured as written."""
+        m = re.search(re.escape(prop) + r"\s*:\s*" + self._RGBA_RE.pattern, block)
+        self.assertIsNotNone(m, f"{prop}: rgba(...) must be declared (#19)")
+        return tuple(int(m.group(i)) for i in (1, 2, 3)), float(m.group(4))
+
+    def _tour_stack_surfaces(self):
+        """#tour-pause's border against both adjacent colours, both scene
+        extremes: inside = button fill over #tour over scene, outside =
+        #tour over scene. Alphas parsed from the two rules."""
+        tour_rgb, tour_a = self._rgba(self._block("#tour"), "background")
+        btn_rgb, btn_a = self._rgba(self._block("#tour-pause"), "background")
+        out = {}
+        for scene_name, scene in (("white", (255, 255, 255)),
+                                  ("black", (0, 0, 0))):
+            tour = self._comp(tour_rgb, scene, tour_a)
+            out[f"tour-pause border inside, {scene_name} scene"] = (
+                self._comp(btn_rgb, tour, btn_a))
+            out[f"tour-pause border outside, {scene_name} scene"] = tour
+        return out
+
+    def test_badge_is_at_least_10px(self):
+        block = self._block(".g-badge")
+        m = re.search(r"font-size\s*:\s*([0-9.]+)px", block)
+        self.assertIsNotNone(m, ".g-badge must declare a font-size (#19)")
+        self.assertGreaterEqual(float(m.group(1)), 10.0,
+                                ".g-badge font-size must be at least 10px (#19)")
+
+    def test_off_text_reaches_4_5_on_panel_solid_and_panel(self):
+        # The issue's text pin: the old declaration is gone.
+        self.assertNotRegex(
+            self.hud,
+            r"\.key-row\.off[^{]*\{[^}]*#64748b",
+            "the old .key-row.off #64748b declaration must be gone (#19)",
+        )
+        block = self._block(".key-row.off .g-name, .key-row.off .g-short")
+        m = re.search(r"color\s*:\s*(#[0-9a-fA-F]{6})", block)
+        self.assertIsNotNone(m, ".key-row.off must declare a text colour (#19)")
+        fg = self._hex(m.group(1))
+        solid = self._hex(self._prop("--panel-solid"))
+        white = (255, 255, 255)
+        panel_over_white = self._comp((10, 14, 24), white, 0.95)
+        hover = self._comp((255, 179, 71), panel_over_white, 0.07)
+        opened = self._comp((255, 179, 71), panel_over_white, 0.09)
+        for label, bg in (("--panel-solid", solid),
+                          ("translucent panel over white", panel_over_white),
+                          ("guide hover wash", hover),
+                          ("guide open wash", opened)):
+            self.assertGreaterEqual(
+                self._ratio(fg, bg), 4.5,
+                f".key-row.off text must reach 4.5:1 on {label} (#19)",
+            )
+
+    def test_disabled_opacity_at_least_0_85(self):
+        block = self._block(".key-row.disabled")
+        m = re.search(r"opacity\s*:\s*([0-9.]+)", block)
+        self.assertIsNotNone(m, ".key-row.disabled must declare opacity (#19)")
+        self.assertGreaterEqual(float(m.group(1)), 0.85,
+                                ".key-row.disabled opacity must be at least 0.85 (#19)")
+        # The computed consequence: --ink-dim text at that opacity over
+        # --panel-solid still clears 4.5:1 (at 0.66 it composited to ~4.50:1
+        # on solid and ~4.35:1 on the translucent panel).
+        ink_dim = self._hex(self._prop("--ink-dim"))
+        solid = self._hex(self._prop("--panel-solid"))
+        effective = self._comp(ink_dim, solid, float(m.group(1)))
+        self.assertGreaterEqual(
+            self._ratio(effective, solid), 4.5,
+            "--ink-dim at the disabled opacity must stay at 4.5:1 on --panel-solid (#19)",
+        )
+
+    def test_accent_dim_reaches_3_on_every_surface(self):
+        fg = self._hex(self._prop("--accent-dim"))
+        solid = self._hex(self._prop("--panel-solid"))
+        white = (255, 255, 255)
+        panel_over_white = self._comp((10, 14, 24), white, 0.95)
+        surfaces = {
+            "--panel-solid": solid,
+            "translucent panel over white": panel_over_white,
+            "tooltip (0.93) over white": self._comp((8, 11, 19), white, 0.93),
+            "prompt (0.92) over white": self._comp((8, 11, 19), white, 0.92),
+            "chip track over panel-solid": self._comp((148, 163, 184), solid, 0.18),
+            "palette input over panel": self._comp((148, 163, 184), panel_over_white, 0.08),
+            "guide hover wash": self._comp((255, 179, 71), panel_over_white, 0.07),
+            "guide open wash": self._comp((255, 179, 71), panel_over_white, 0.09),
+        }
+        # `.g-more` (border-left plus its own 0.03 white wash) inside the
+        # guide rows it appears in: plain, hovered and opened -- the row
+        # washes are its actual backgrounds, not the panel alone.
+        hover = self._comp((255, 179, 71), panel_over_white, 0.07)
+        opened = self._comp((255, 179, 71), panel_over_white, 0.09)
+        surfaces["g-more in hover row"] = self._comp((255, 255, 255), hover, 0.03)
+        surfaces["g-more in open row"] = self._comp((255, 255, 255), opened, 0.03)
+        surfaces["g-more plain"] = self._comp((255, 255, 255), panel_over_white, 0.03)
+        # The composited tour stack (#19 retry): the attempt-1 value
+        # #9a7034 cleared every surface above but read 2.871:1 on the
+        # inside-over-white side, because the attempt-1 test stacked the
+        # button fill directly over --panel and skipped the #tour layer.
+        surfaces.update(self._tour_stack_surfaces())
+        for label, bg in surfaces.items():
+            self.assertGreaterEqual(
+                self._ratio(fg, bg), 3.0,
+                f"--accent-dim must reach 3:1 on {label} (#19)",
+            )
+        # The binding side carries margin, not a rounding-edge pass: the
+        # inside-over-white composite is the brightest surface #tour-pause
+        # can sit on, and the walk that clears it was required to land at
+        # >= 3.05 there, so a future one-step darkening that still clears
+        # 3:1 everywhere else fails here first.
+        inside_white = surfaces["tour-pause border inside, white scene"]
+        self.assertGreaterEqual(
+            self._ratio(fg, inside_white), 3.05,
+            "--accent-dim must clear 3.05:1 on the binding tour-pause "
+            "inside-over-white composite (#19 retry)",
+        )
+
+    def test_accent_dim_tour_stack_both_sides_both_scenes(self):
+        # The stack, isolated: #9a7034 (attempt 1) failed the inside-over-
+        # white side at 2.871:1 while passing outside (3.530); every side
+        # at both scene extremes must clear 3:1, and the white-scene inside
+        # (brightest, hence binding) must clear 3.05:1.
+        fg = self._hex(self._prop("--accent-dim"))
+        for label, bg in self._tour_stack_surfaces().items():
+            self.assertGreaterEqual(
+                self._ratio(fg, bg), 3.0,
+                f"--accent-dim must reach 3:1 on {label} (#19 retry)",
+            )
+
+    def test_subtitle_has_backing_and_text_clears_it(self):
+        block = self._block("#city-subtitle")
+        self.assertIn("background:", block,
+                      "#city-subtitle must carry its own backing surface (#19)")
+        self.assertIn("var(--panel-solid)", block,
+                      "#city-subtitle backing must be the panel surface (#19)")
+        # The 11.5px text is --ink-dim; on the backing it must clear 4.5:1,
+        # where directly over a white facade it was 2.094:1.
+        ink_dim = self._hex(self._prop("--ink-dim"))
+        solid = self._hex(self._prop("--panel-solid"))
+        self.assertGreaterEqual(
+            self._ratio(ink_dim, solid), 4.5,
+            "#city-subtitle text (--ink-dim) must reach 4.5:1 on its backing (#19)",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
