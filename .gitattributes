@@ -1,0 +1,6 @@
+# Vendored code is excluded from GitHub's language statistics by
+# declaration, not by Linguist's heuristic (see #147). vendor/three.module.js
+# is 1,272,972 bytes of three.js r160; counting it would flip the language
+# bar to roughly half JavaScript. The rule covers the whole vendored
+# directory so a future vendor file is excluded by the same principle.
+vendor/** linguist-vendored

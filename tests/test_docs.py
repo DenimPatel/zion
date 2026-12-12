@@ -1123,5 +1123,85 @@ class SelftestRecipeTests(unittest.TestCase):
                 )
 
 
+class RepoPresentationTests(unittest.TestCase):
+    """The language bar and the header badges, held to the tree (#147).
+
+    ``vendor/three.module.js`` (1,272,972 bytes) is excluded from GitHub's
+    language statistics only by Linguist's heuristic today: one heuristic
+    change flips the bar to roughly half JavaScript. ``.gitattributes``
+    declares ``vendor/** linguist-vendored`` so the exclusion is by
+    declaration, and ``.editorconfig`` pins the LF/UTF-8 conventions the
+    tree already follows (164 ``i/lf`` files, no CRLF, no trailing
+    whitespace, no Markdown hard breaks). The README header carries the
+    CI and Pages-deployment badges whose URLs are GitHub-hosted SVG
+    endpoints; the live-demo link at the old line 8 stays. Hermetic
+    file-content assertions only -- ``git check-attr`` is the manual
+    verification, not a test subprocess.
+    """
+
+    def _editorconfig_sections(self):
+        path = os.path.join(ROOT, ".editorconfig")
+        self.assertTrue(os.path.exists(path), ".editorconfig is absent, so no editor pins the tree's conventions")
+        sections = {}
+        current = None
+        for raw in _read(".editorconfig").split("\n"):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current = line[1:-1]
+                sections.setdefault(current, {})
+            elif current is not None and "=" in line:
+                key, _, value = line.partition("=")
+                sections[current][key.strip().lower()] = value.strip()
+        return sections
+
+    def test_gitattributes_declares_the_vendored_directory(self):
+        path = os.path.join(ROOT, ".gitattributes")
+        self.assertTrue(os.path.exists(path), ".gitattributes is absent, so the language bar rests on a Linguist heuristic")
+        rules = [line.strip() for line in _read(".gitattributes").split("\n") if line.strip() and not line.strip().startswith("#")]
+        self.assertIn(
+            "vendor/** linguist-vendored",
+            rules,
+            ".gitattributes does not declare vendor/** linguist-vendored: %s" % rules,
+        )
+
+    def test_editorconfig_pins_the_tree_conventions(self):
+        sections = self._editorconfig_sections()
+        self.assertIn("*", sections, ".editorconfig has no [*] section, so the defaults are unpinned")
+        star = sections["*"]
+        self.assertEqual(star.get("charset"), "utf-8", "[*] charset is %r, the tree is UTF-8" % star.get("charset"))
+        self.assertEqual(star.get("end_of_line"), "lf", "[*] end_of_line is %r, the tree is LF" % star.get("end_of_line"))
+        self.assertEqual(star.get("insert_final_newline"), "true", "[*] insert_final_newline is %r" % star.get("insert_final_newline"))
+        self.assertEqual(star.get("trim_trailing_whitespace"), "true", "[*] trim_trailing_whitespace is %r" % star.get("trim_trailing_whitespace"))
+        self.assertEqual(star.get("indent_style"), "space", "[*] indent_style is %r, the tree uses spaces" % star.get("indent_style"))
+        self.assertEqual(sections.get("*.py", {}).get("indent_size"), "4", "[*.py] indent_size is %r, Python files indent by four" % sections.get("*.py", {}).get("indent_size"))
+        self.assertEqual(sections.get("*.{js,mjs}", {}).get("indent_size"), "2", "[*.{js,mjs}] indent_size is %r, viewer JS indents by two" % sections.get("*.{js,mjs}", {}).get("indent_size"))
+
+    def test_the_readme_header_carries_resolving_badges_and_keeps_the_demo_link(self):
+        lines = _read("README.md").split("\n")[:12]
+        header = "\n".join(lines)
+        self.assertIn(
+            "actions/workflows/test.yml/badge.svg",
+            header,
+            "the README header carries no test-workflow badge",
+        )
+        self.assertIn(
+            "actions/workflows/pages-vllm.yml/badge.svg",
+            header,
+            "the README header carries no Pages-deployment badge",
+        )
+        self.assertIn(
+            "https://denimpatel.github.io/zion/",
+            header,
+            "the live-demo link left the README header",
+        )
+        self.assertNotIn(
+            "license",
+            header.lower().split("live demo")[0],
+            "the header claims a licence badge, and the repository has no LICENSE (owner decision, #10)",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
