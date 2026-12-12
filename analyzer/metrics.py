@@ -21,6 +21,7 @@ from . import parse as parse_pkg
 from .gitmeta import GitIndex, days_since
 from .health import CONVENTIONAL_ENTRY_NAMES, _is_code, _rank, is_vendored
 from .parse import Floor
+from .parse.filenames import TEST_DIR_SEGMENTS
 from .walk import FileEntry
 
 # --------------------------------------------------------------------------
@@ -30,7 +31,10 @@ from .walk import FileEntry
 # Whole path segments that mark test code.  Matching must be exact: the large
 # reference repo contains `hypothesis-testing/`, `test-zoo/` and `testing/`,
 # all of which are real content directories and none of which are parks.
-TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "spec", "specs", "testdata"})
+# Defined once in `parse/filenames.py` (#151: this module already imports the
+# `parse` package, so `filenames` -> `metrics` would cycle; the reverse is
+# acyclic). #40 owns `filenames.py`'s finish/remove decision -- when it
+# lands, this import is the only thing to repoint.
 TEST_FILE_PATTERNS = (
     re.compile(r"^test_.*\.py$"),
     re.compile(r"^.*_test\.(py|go|rb|js|ts)$"),

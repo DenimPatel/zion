@@ -20,7 +20,7 @@ import bisect
 import re
 from typing import NamedTuple
 
-from . import Floor, ParseResult, _shorten
+from . import Floor, ParseResult, STYLESHEET_EXTS, _shorten
 
 # --------------------------------------------------------------------------
 # Markdown
@@ -343,8 +343,10 @@ def parse_html(source: str) -> ParseResult:
 # logical source lines, never bytes and never a comment.  Then a brace-depth walk
 # over the masked text gives one floor per *top-level* rule, which is the unit a
 # stylesheet is actually written in.
-
-STYLESHEET_EXTS = {".css", ".scss", ".sass", ".less"}
+#
+# `STYLESHEET_EXTS` is defined once in the package dispatch table
+# (`analyzer/parse/__init__.py`, #151) and imported above; this module is the
+# reader it dispatches to, so the table and the reader cannot drift apart.
 
 
 class _Stripped(NamedTuple):

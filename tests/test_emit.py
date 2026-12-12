@@ -942,6 +942,33 @@ class NoSourcePointerTests(TempRepoCase):
         )
 
 
+class DeadPayloadTests(TempRepoCase):
+    """#151: the per-building record carries no `conf` key.
+
+    `record.confidence` was emitted as `"conf"` into every `d/*.json`
+    building record with no reader anywhere -- the viewer reads
+    `parseConfidence` (`inspector.js`, `interior.js`), never `conf`.
+    `conf` is a per-record field in `d/*.json`, not a manifest key
+    (pinned by `ManifestShapeTests`) and not an `INDEX_COLUMNS`
+    column, so removing it moves neither pin; this test is the record
+    pin -- RED at base (`conf` present), green once removed.
+    """
+
+    def test_building_records_carry_no_conf_key(self):
+        analysis, _layout, result = self.build_city(
+            _carry_repo(self.scratch()), district_depth=1
+        )
+        records = []
+        for chunk in sorted(os.listdir(os.path.join(result.out_dir, "d"))):
+            records.extend(read_json(os.path.join(result.out_dir, "d", chunk))["buildings"])
+        self.assertTrue(records)
+        for record in records:
+            self.assertNotIn("conf", record)
+            # The read confidence field stays: this is the one the
+            # inspector and interior display.
+            self.assertIn("parseConfidence", record)
+
+
 class SingleFileTests(TempRepoCase):
     def test_single_file_inlines_everything(self):
         repo = make_repo(self.scratch())

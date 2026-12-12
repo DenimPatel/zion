@@ -1680,6 +1680,34 @@ class FilenameTests(unittest.TestCase):
         for name in ("main.py", "index.html", "notes.md"):
             self.assertFalse(is_config_name(name), name)
 
+    def test_stylesheet_exts_defined_once_in_parse_package(self):
+        """#151: `STYLESHEET_EXTS` lives in `analyzer/parse/__init__.py`
+        (the dispatch table); `markup` imports it -- one definition,
+        so the two copies cannot drift. Identity, not equality: two
+        equal-but-separate sets would pass equality and still drift."""
+        import analyzer.parse as parse_pkg
+        from analyzer.parse import markup as markup_mod
+
+        self.assertIs(markup_mod.STYLESHEET_EXTS, parse_pkg.STYLESHEET_EXTS)
+        self.assertEqual(parse_pkg.STYLESHEET_EXTS, {".css", ".scss", ".sass", ".less"})
+
+    def test_test_dir_segments_defined_once_in_filenames(self):
+        """#151: `TEST_DIR_SEGMENTS` lives in `analyzer/parse/filenames.py`
+        (the naming module); `metrics` imports it -- one definition.
+        `filenames.py` is a leaf (imports only `re`), so this direction
+        is acyclic: `metrics` already imports the `parse` package,
+        while `filenames` importing `metrics` would cycle.
+        #40 owns `filenames.py`'s finish/remove decision; this pin
+        only requires the single definition, wherever it survives."""
+        from analyzer import metrics
+        from analyzer.parse import filenames
+
+        self.assertIs(metrics.TEST_DIR_SEGMENTS, filenames.TEST_DIR_SEGMENTS)
+        self.assertEqual(
+            filenames.TEST_DIR_SEGMENTS,
+            frozenset({"tests", "test", "__tests__", "spec", "specs", "testdata"}),
+        )
+
 
 class GenericFallbackTests(unittest.TestCase):
     def test_unknown_language_degrades_gracefully(self):
@@ -1687,7 +1715,6 @@ class GenericFallbackTests(unittest.TestCase):
         self.assertEqual(result.confidence, "low")
         self.assertEqual(result.logical_loc, 3)
         self.assertEqual(result.comment_lines, 1)
-
 
 class CloneFingerprintTests(unittest.TestCase):
     """Z-250: the fingerprint is taken with the language's own keywords."""

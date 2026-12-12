@@ -2372,7 +2372,6 @@ def _building_record(
         "isBinary": record.is_binary,
         "isRuin": record.is_ruin,
         "rows": record.rows,
-        "conf": record.confidence,
         "parseConfidence": record.parse_confidence,
         "commits": record.commits,
         "churn": record.churn,

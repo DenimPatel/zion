@@ -100,3 +100,8 @@ def is_config_name(name: str) -> bool:
 # metrics.is_test_path's directory-segment check -- TEST_DIR_SEGMENTS is
 # exported here for exactly that reason, and is_test_name() is the basename half
 # of the same predicate.
+#
+# #151 exception: TEST_DIR_SEGMENTS is already the single definition --
+# metrics.py imports it from here (the acyclic direction: metrics imports the
+# parse package, filenames imports only `re`). #40 owns this module's
+# finish/remove decision; if it moves, metrics' one import is the repoint.
