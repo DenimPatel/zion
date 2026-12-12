@@ -992,6 +992,28 @@ def _js_function(source: str, name: str) -> str:
     raise AssertionError("`function %s(` is never closed" % name)
 
 
+
+def _js_method(source: str, name: str) -> str:
+    """The body of a ``name(...) { ... }`` method in a viewer class.
+
+    Same brace-balanced scan as `_js_function`, for the class-method shape
+    (`clearDebtPins()`, `clear()`, `build()`) that a `function name(` search
+    cannot see. Anchored on a line-leading name so a call site cannot match.
+    """
+    head = re.search(r"^\s+%s\s*\([^)]*\)\s*\{" % re.escape(name), source, re.MULTILINE)
+    if head is None:
+        raise AssertionError("no `%s(` method in the module" % name)
+    start = source.index("{", head.start())
+    depth = 0
+    for index in range(start, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start + 1 : index]
+    raise AssertionError("`%s(` is never closed" % name)
+
 def _js_conditions(body: str) -> list:
     """Every ``if (...)`` condition in a function body, as ``(position, text)``.
 
@@ -1084,6 +1106,94 @@ class DepthMaterialDisposalTests(unittest.TestCase):
                 "makeMassingDepthMaterial",
                 "%s gets its depth material from %s, which disposeGroup does not know about"
                 % (mesh, factory),
+            )
+
+
+class InstancedDisposalTests(unittest.TestCase):
+    """#138: an InstancedMesh's own buffers must die with the mesh.
+
+    `instanceMatrix`/`instanceColor` are GL buffers owned by the mesh, not by
+    its (possibly shared) geometry, and three r160 frees them only when the
+    mesh dispatches `dispose` (WebGLObjects -> WebGLAttributes.remove ->
+    gl.deleteBuffer). `disposeGroup` disposed geometry/material/depth but
+    never the mesh, so every streaming/tour rebuild stranded ~2 buffers per
+    instanced mesh (measured pre-fix: 12 rebuilds, +675 live GL buffers under
+    SwiftShader; renderer.info.memory.geometries is blind to these buffers --
+    it counts geometry registrations, not instance attributes).
+
+    The pairing this pins: city.js mints InstancedMeshes with per-mesh
+    clones of the page-lifetime MASSING_CACHE bases (bases never disposed),
+    and every teardown that drops an InstancedMesh must dispose the mesh --
+    `disposeGroup` on the rebuild path, and `clearDebtPins` off it (the one
+    other site that removes an InstancedMesh by hand).
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.city = read_text(os.path.join(ROOT, "viewer", "js", "city.js"))
+        self.selection = read_text(os.path.join(ROOT, "viewer", "js", "selection.js"))
+        self.body = _js_function(self.main, "disposeGroup")
+
+    def test_dispose_group_disposes_instanced_meshes_behind_a_guard(self):
+        self.assertIn(
+            "isInstancedMesh",
+            self.body,
+            "disposeGroup never distinguishes an InstancedMesh",
+        )
+        self.assertRegex(
+            self.body,
+            r"isInstancedMesh[^\n;]*\.dispose\(\s*\)",
+            "disposeGroup guards on isInstancedMesh but does not dispose the mesh",
+        )
+
+    def test_massing_cache_bases_are_cloned_never_handed_to_a_mesh(self):
+        # The safety half: disposing a mesh frees only its instance buffers,
+        # and the geometry path frees only the per-mesh clone -- the base in
+        # MASSING_CACHE is never the geometry of a live mesh, so neither
+        # disposal can reach it. Pin the clone sites that keep that true.
+        self.assertIn(
+            "MASSING_CACHE",
+            self.city,
+            "the MASSING_CACHE table itself is gone",
+        )
+        for needle in (".clone()",):
+            self.assertIn(
+                needle,
+                self.city,
+                "city.js no longer clones geometries per mesh",
+            )
+        self.assertRegex(
+            self.city,
+            r"nearGeometry\(THREE, archetype, MASSING_CACHE\)\.clone\(\)",
+            "near tier no longer clones its MASSING_CACHE base",
+        )
+
+    def test_clear_debt_pins_disposes_the_instanced_mesh_it_drops(self):
+        body = _js_method(self.city, "clearDebtPins")
+        self.assertRegex(
+            body,
+            r"isInstancedMesh[^\n;]*\.dispose\(\s*\)",
+            "clearDebtPins drops an InstancedMesh without disposing it",
+        )
+
+    def test_selection_clears_dispose_the_material_map(self):
+        # Acceptance 3: selection clears disposed geometry/material but not
+        # material.map, while the interior exit does. Both clear sites in
+        # selection.js must free the texture before the material.
+        sites = re.findall(r"material\.map", self.selection)
+        self.assertGreaterEqual(
+            len(sites),
+            2,
+            "the selection clears no longer free material.map",
+        )
+        for name in ("clear", "build"):
+            body = _js_method(self.selection, name)
+            if "material.dispose" not in body:
+                continue
+            self.assertRegex(
+                body,
+                r"material\.map[^\n;]*\.dispose\(\s*\)",
+                "%s() disposes the material but not its map" % name,
             )
 
 

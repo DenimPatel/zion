@@ -2723,6 +2723,18 @@ function disposeGroup(group) {
     // rebuild that did not dispose it here stranded it -- once per mesh, per
     // rebuild, and a tour rebuilds about 1.7 times a second.
     if (node.customDepthMaterial) node.customDepthMaterial.dispose();
+    // An InstancedMesh owns two GL buffers that hang off the mesh, not off its
+    // geometry: `instanceMatrix` (and `instanceColor` when set). Geometry
+    // disposal above frees the shared attributes; these live on the mesh, so
+    // without this call they are stranded once per mesh per rebuild -- the GL
+    // buffers stay live (three r160's WebGLAttributes keys them in a WeakMap
+    // whose only explicit release is this dispose event -> `gl.deleteBuffer`)
+    // until the JS wrappers happen to be collected. `dispose()` only
+    // dispatches that event; it does not touch `node.geometry`, so the
+    // page-lifetime MASSING_CACHE bases are never reached through it (city.js
+    // clones per mesh and disposes the clones via the geometry path above).
+    // Order vs. geometry disposal does not matter: disjoint resources.
+    if (node.isInstancedMesh) node.dispose();
   });
 }
 

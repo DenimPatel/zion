@@ -3391,6 +3391,10 @@ export class CityMesh {
     this.group.remove(mesh);
     mesh.geometry.dispose();
     mesh.material.dispose();
+    // Same stranded pair as `disposeGroup` (main.js) frees: the pins are an
+    // InstancedMesh, so `instanceMatrix`/`instanceColor` hang off the mesh, not
+    // off its geometry. Without this they would outlive every selection change.
+    if (mesh.isInstancedMesh) mesh.dispose();
   }
 
   /**

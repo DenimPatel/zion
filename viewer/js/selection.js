@@ -344,6 +344,10 @@ export class SelectionOverlay {
     for (const child of [...this.group.children]) {
       this.group.remove(child);
       if (child.geometry) child.geometry.dispose();
+      // A material's texture is not freed by disposing the material (the same
+      // gap `disposeGroup` closes for the city); free it first, matching the
+      // interior exit path. Guarded: most overlay materials have no map.
+      if (child.material && child.material.map) child.material.map.dispose();
       if (child.material) child.material.dispose();
     }
     this.summary = null;
@@ -684,6 +688,9 @@ export class PlanFlows {
     for (const child of [...this.group.children]) {
       this.group.remove(child);
       if (child.geometry) child.geometry.dispose();
+      // Same texture gap as `SelectionOverlay.clear`: free `map` before the
+      // material, guarded for the (normal) mapless case.
+      if (child.material && child.material.map) child.material.map.dispose();
       if (child.material) child.material.dispose();
     }
     this.flows = planFlowList(manifest, centreOf);
