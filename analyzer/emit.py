@@ -2177,7 +2177,7 @@ def install_viewer(out_dir: str) -> int:
     os.makedirs(os.path.join(out_dir, "css"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "vendor"), exist_ok=True)
 
-    for rel in ("index.html", "detail.html", os.path.join("css", "hud.css")):
+    for rel in ("index.html", "detail.html", "favicon.ico", os.path.join("css", "hud.css")):
         destination = os.path.join(out_dir, rel)
         shutil.copyfile(os.path.join(viewer, rel), destination)
         written += os.path.getsize(destination)

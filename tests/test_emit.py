@@ -632,6 +632,37 @@ class EmitTests(TempRepoCase):
         ):
             self.assertTrue(os.path.exists(os.path.join(out, rel)), f"missing {rel}")
 
+    def test_built_city_ships_a_favicon_referenced_relatively(self):
+        """#153: no icon = a /favicon.ico 404 at the domain root on every load.
+
+        Both pages link `./favicon.ico` (relative, so a project-subpath deploy
+        resolves) and `install_viewer` puts the file at the output root next
+        to index.html. The icon itself is a valid ICO container <=300KB.
+        """
+        _analysis, _layout, result = self._build()
+        out = result.out_dir
+        for page in ("index.html", "detail.html"):
+            html = read_text(os.path.join(out, page))
+            self.assertIn(
+                '<link rel="icon" href="./favicon.ico">',
+                html,
+                f"{page} does not reference ./favicon.ico relatively",
+            )
+        icon = os.path.join(out, "favicon.ico")
+        self.assertTrue(os.path.exists(icon), "built city has no favicon.ico at its root")
+        data = read_bytes(icon)
+        self.assertGreater(len(data), 6)
+        self.assertLessEqual(len(data), 300 * 1024)
+        # ICO header: reserved(2)=0, type(2)=1 (icon), count(2)>=1.
+        self.assertEqual(data[0:2], b"\x00\x00")
+        self.assertEqual(data[2:4], b"\x01\x00")
+        self.assertGreaterEqual(int.from_bytes(data[4:6], "little"), 1)
+        # Source icon in the repo must satisfy the same, so a future
+        # replacement cannot silently exceed the ceiling.
+        src = read_bytes(os.path.join(ROOT, "viewer", "favicon.ico"))
+        self.assertEqual(data, src)
+        self.assertLessEqual(len(src), 300 * 1024)
+
     def test_build_is_offline_capable(self):
         """The viewer must not reference a CDN: it has to work with no network."""
         _analysis, _layout, result = self._build()
