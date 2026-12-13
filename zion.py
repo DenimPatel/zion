@@ -353,6 +353,21 @@ def cmd_build(args, passphrase: str | None = None) -> int:
     print(f"Zion built {os.path.basename(os.path.abspath(root)) or root}")
     print(f"  output        {out_dir}" + ("" if explicit else "  (cache dir, from cache_dir_for)"))
     print(f"  buildings     {len(analysis.files)} in {len(layout.districts)} districts")
+    # #44 (IMP-043): a capped city is partial, and the manifest's disclosure
+    # (`meta.truncation`) must reach the terminal too -- one line naming the
+    # cap, the kept count and the selection rule, read from the very manifest
+    # just written (`result.manifest`) so the printed numbers can never drift
+    # from the filed ones. `dropped` is null by construction (the walker
+    # discards the tail uncounted), so it renders as "tail not counted",
+    # never as a measured 0. Uncapped, nothing prints: silence is the claim.
+    truncation = result.manifest.get("meta", {}).get("truncation") if result.manifest else None
+    if truncation and analysis.truncated:
+        dropped = truncation.get("dropped")
+        dropped_text = "tail not counted" if dropped is None else f"{human_int(dropped)} dropped"
+        print(f"  truncation    --max-buildings cap {human_int(truncation['cap'])}: "
+              f"kept {human_int(truncation['kept'])}, {dropped_text}; "
+              f"keeps the first N files by repository-relative path "
+              f"(alphabetically first) -- not the largest, hottest or most coupled")
     print(f"  source        {human_bytes(result.source_bytes)} of source written")
     print(f"  city size     {human_bytes(result.bytes_written)}")
     print(f"  analyze       {elapsed_analysis:.2f}s")

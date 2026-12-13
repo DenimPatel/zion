@@ -216,6 +216,47 @@ class BuildTests(TempRepoCase):
         self.assertEqual(printed.group(1), out)
         self.assertTrue(os.path.exists(os.path.join(out, "city.json")))
 
+    def test_build_stdout_names_the_truncation_rule(self):
+        # #44 (IMP-043): a `--max-buildings` city is partial, and the terminal
+        # the operator is looking at must say so -- with the cap, the kept
+        # count and the selection rule, read from the same `meta.truncation`
+        # the manifest carries, so the two can never disagree. The tiny
+        # fixture walks 11 files, so a cap of 5 truncates; `dropped` is the
+        # honest null (the walker discards the tail uncounted) and the line
+        # must say "tail not counted", never render it as 0.
+        repo = make_repo(self.scratch("tiny"))
+        capped_out = self.scratch("capped")
+        proc = run_zion("build", repo, "-o", capped_out, "--max-buildings", "5")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        meta = read_json(os.path.join(capped_out, "city.json"))["meta"]
+        self.assertTrue(meta["truncated"])
+        truncation = meta["truncation"]
+        self.assertEqual(truncation["cap"], 5)
+        self.assertIsNone(truncation["dropped"])
+
+        lines = [line for line in proc.stdout.splitlines() if "truncation" in line.lower()]
+        self.assertEqual(len(lines), 1, proc.stdout)
+        line = lines[0]
+        self.assertIn("--max-buildings", line)
+        self.assertIn(f"cap {truncation['cap']}", line)
+        self.assertIn(f"kept {truncation['kept']}", line)
+        # The selection rule, in the gist the manifest states: first N by
+        # repository-relative path, alphabetically -- not largest/hottest.
+        self.assertIn("repository-relative path", line)
+        self.assertIn("alphabetically first", line)
+        self.assertIn("first N", line)
+        # `dropped: null` is "tail not counted", never a measured 0.
+        self.assertIn("tail not counted", line)
+        self.assertNotIn("0 dropped", line)
+        self.assertNotIn("0 cut", line)
+
+        # Uncapped, the line is absent: silence is the claim nothing was cut.
+        whole_out = self.scratch("whole")
+        whole = run_zion("build", repo, "-o", whole_out)
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertNotIn("truncation", whole.stdout.lower())
+        self.assertFalse(read_json(os.path.join(whole_out, "city.json"))["meta"]["truncated"])
+
 
 class ServeTests(TempRepoCase):
     def test_serve_returns_a_url_and_serves_city_json(self):
