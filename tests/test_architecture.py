@@ -1719,6 +1719,127 @@ class PaletteTrapTests(unittest.TestCase):
         )
 
 
+class DialogTrapTests(unittest.TestCase):
+    """#84 (IMP-081): City Hall, the detail overlay and the vault are real
+    modals -- `role="dialog"` + `aria-modal` + a labelledby name, focus moved
+    in on open and trapped while open, background inert, Esc closing one
+    layer at a time through the #13 ladder and restoring the invoker.
+
+    The behavioural proof is the real-key Playwright probe on #84 (open each
+    dialog, Tab xN wraps inside, Shift+Tab wraps, Esc + focus return, vault
+    wrong-passphrase stays trapped); this pin holds the binding shape so a
+    revert to the aria-label-only panels -- Tab walking into the guide behind
+    City Hall -- fails without a browser. The palette keeps its own trap
+    (#140, pinned above); here the pin asserts only that the palette gained
+    `aria-modal` and registers on the shared stack, so the two traps compose
+    instead of double-cycling.
+
+    Hand-rolled, not `<dialog>.showModal()`: the viewer composes these panels
+    in its own grid with its own Esc ladder (#13) closing one layer at a time,
+    and showModal would take over Escape/backdrop semantics the ladder
+    already owns. The pin therefore also asserts no `showModal` call exists.
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.palette = read_text(os.path.join(ROOT, "viewer", "js", "palette.js"))
+        self.tour = read_text(os.path.join(ROOT, "viewer", "js", "tour.js"))
+        self.index = read_text(os.path.join(ROOT, "viewer", "index.html"))
+
+    def test_panels_carry_dialog_semantics_in_markup(self):
+        # City Hall: labelled by its own heading.
+        self.assertIn(
+            'id="cityhall" hidden role="dialog" aria-modal="true" aria-labelledby="cityhall-title"',
+            self.index,
+            "City Hall must be a labelled modal dialog (#84)",
+        )
+        # Detail overlay: labelled by the building/district title it swaps in.
+        self.assertIn(
+            'id="detail-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title"',
+            self.index,
+            "the detail overlay must be a labelled modal dialog (#84)",
+        )
+        # Vault: labelled by its heading (the id is added for this).
+        self.assertIn(
+            'id="vault" hidden role="dialog" aria-modal="true" aria-labelledby="vault-title"',
+            self.index,
+            "the vault must be a labelled modal dialog (#84)",
+        )
+        self.assertIn('id="vault-title"', self.index,
+                      "the vault heading id the labelledby names must exist (#84)")
+        # Palette: gains aria-modal over its #140 role=dialog.
+        self.assertIn(
+            'id="palette" hidden role="dialog" aria-modal="true"',
+            self.index,
+            "the palette must carry aria-modal now that it joins the stack (#84)",
+        )
+        # No native showModal CALL in code (comment lines mentioning it are
+        # the explanation of why not, so they are excluded from the scan).
+        code_lines = [ln for ln in self.main.splitlines() if not ln.strip().startswith("//")]
+        self.assertFalse(
+            any(".showModal(" in ln for ln in code_lines),
+            "dialog behaviour is hand-rolled around the #13 ladder; "
+            "native showModal would take over Escape/backdrop semantics (#84)",
+        )
+
+    def test_focus_moves_in_traps_and_restores(self):
+        # The shared stack: one Tab site, capture-phase, inert background.
+        self.assertIn("function dialogShow(", self.main,
+                      "the shared dialog-push helper must exist (#84)")
+        self.assertIn("function dialogHide(", self.main,
+                      "the shared dialog-pop helper must exist (#84)")
+        self.assertIn("function trapTabKeydown(", self.main,
+                      "the trap must live in one place (#84)")
+        self.assertIn("dialogStack", self.main,
+                      "open dialogs must be tracked as a stack (#84)")
+        # Background inert: the two panels the issue names.
+        self.assertIn("DIALOG_BACKGROUND = ['guide', 'inspector']", self.main,
+                      "#guide and #inspector go inert behind a dialog (#84)")
+        self.assertIn("el.inert = !!on", self.main,
+                      "inert must be set on the background panels (#84)")
+        # Capture-phase Tab interception, claimed before the typing gate.
+        self.assertIn("event.key === 'Tab' && dialogStack.length", self.main,
+                      "Tab must be trapped while any dialog is open (#84)")
+        # City Hall: invoker recorded on show, restore on hide (options pass through).
+        self.assertIn("this.invoker = document.activeElement", self.tour,
+                      "City Hall must record its invoker (#84)")
+        self.assertIn("this.dialog.show(this.panel, this.closeButton)", self.tour,
+                      "City Hall show must move focus in through the stack (#84)")
+        self.assertIn("this.dialog.hide(this.panel, this.invoker, options)", self.tour,
+                      "City Hall hide must restore the invoker through the stack (#84)")
+        # Detail overlay: close goes through the stack, open moves focus in.
+        self.assertIn("dialogHide(overlay, restore)", self.main,
+                      "the detail close must restore through the stack (#84)")
+        self.assertIn("dialogShow(overlay, close)", self.main,
+                      "the detail open must move focus in through the stack (#84)")
+        # Vault: KeyU shows through the stack onto the passphrase.
+        self.assertIn("dialogShow(document.getElementById('vault'), document.getElementById('vault-passphrase'))",
+                      self.main,
+                      "the vault must open through the stack onto its passphrase (#84)")
+
+    def test_teleport_does_not_fight_inspector_focus(self):
+        # teleportTo hides City Hall to open the inspector, whose own open
+        # moves focus in; restoring the stale invoker would fight it (#84).
+        self.assertIn("context.cityHall.hide({ restoreFocus: false })", self.main,
+                      "teleport must hide City Hall without restoring focus (#84)")
+
+    def test_palette_joins_the_stack_without_a_second_trap(self):
+        # The palette registers on the shared stack (inert while open) and
+        # defers a Tab it cannot claim to main.js's trap -- one cycle, not two.
+        self.assertIn("dialog: dialogHost", self.main,
+                      "setupPalette must hand the palette the shared stack (#84)")
+        self.assertIn("this.host.dialog.push(this.root)", self.palette,
+                      "the palette must push itself onto the stack (#84)")
+        self.assertIn("dialog.trapTab(this.root, event)", self.palette,
+                      "the palette must defer its Tab to the shared trap (#84)")
+
+    def test_self_test_pins_the_traps(self):
+        self.assertIn("check('dialog-trap-cityhall'", self.main,
+                      "runSelfTest must pin City Hall's dialog trap (#84)")
+        self.assertIn("check('dialog-trap-vault'", self.main,
+                      "runSelfTest must pin the vault dialog trap (#84)")
+
+
 class EscapeClosesPanelsTests(unittest.TestCase):
     """#13 (IMP-064): Esc must close every open full-cell panel, one layer at
     a time, restoring focus to the opener.
@@ -1794,18 +1915,26 @@ class EscapeClosesPanelsTests(unittest.TestCase):
     def test_each_layer_restores_focus_to_its_invoker(self):
         # detail-overlay: closeDetailOverlay restores the tracked invoker, and
         # opening moves focus in (the × button), palette/inspector-shaped.
+        # #84 routed the restore through the shared dialog stack
+        # (`dialogHide(overlay, restore)`), so the literal `restore.focus`
+        # now lives in `dialogHide` itself -- asserted below -- rather than
+        # in the close body. The contract is unchanged: track the invoker on
+        # open, hand focus back on close.
         self.assertIn("context.closeDetailOverlay", self.main,
                       "detail overlay must expose its close path (#13)")
         oi = self.main.index("const closeDetailOverlay")
-        self.assertIn("restore.focus", self.main[oi:oi + 900],
-                      "closeDetailOverlay must restore focus (#13)")
+        self.assertIn("dialogHide(overlay, restore)", self.main[oi:oi + 900],
+                      "closeDetailOverlay must restore through the dialog stack (#84)")
         self.assertIn("restore = document.activeElement", self.main[oi:oi + 2000],
                       "detail overlay must track its invoker (#13)")
-        # vault: KeyU records the invoker; the ladder restores it on close.
+        self.assertIn("restore.focus", self.main[self.main.index("function dialogHide("):][:1800],
+                      "dialogHide must restore focus to the invoker (#84)")
+        # vault: KeyU records the invoker; the ladder restores it on close
+        # (through dialogHide since #84 -- same helper, same contract).
         self.assertIn("context.vaultRestore = document.activeElement", self.main,
                       "KeyU must record the vault invoker (#13)")
-        self.assertIn("restore.focus", self.ladder,
-                      "the vault close must restore focus (#13)")
+        self.assertIn("dialogHide(document.getElementById('vault'), restore)", self.main,
+                      "the vault close must restore focus (#84)")
         # inspector: its hide() wrapper in wireInspectorAccessibility restores.
         self.assertIn("restore.focus", self.main[self.main.index("function wireInspectorAccessibility"):][:1800],
                       "inspector hide must restore focus (#13)")

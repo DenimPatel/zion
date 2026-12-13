@@ -44,7 +44,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (883 tests in 28 modules, stdlib only, no test runner dependency):
+Tests (888 tests in 28 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -90,7 +90,7 @@ Note the invocation: `tests/support.py` puts the repository root on `sys.path`, 
 `tests/test_*.py` module does `from support import …`, so **discovery** is the working form. `-k` filters by
 substring and is the way to run one test.
 
-Headless viewer self-test (157 results on a plain city, 166 with `&rawkey=` on an encrypted one; dumps
+Headless viewer self-test (159 results on a plain city, 168 with `&rawkey=` on an encrypted one; dumps
 `ZION_SELFTEST {…}` JSON — read `total` and `complete`, not just `ok`):
 
 **The gate is a real Playwright-driven browser, never `--dump-dom` alone.**
@@ -100,8 +100,8 @@ reports `complete:false` with `stoppedAt` naming the step it died on — on this
 a plain city stops at 73/73 (`stoppedAt:query-owner`, zero reds) — and a truncated
 run is **never a green** and never a product defect by itself. Completion is proven
 only by a wall-clock driver reading `complete:true` + `ok:true` +
-`total` == the derived figure from `python3 zion.py selftest` (157 on a plain
-city, 166 with `&rawkey=` on an encrypted one); never judge `ok` alone, since `ok` is false on every
+`total` == the derived figure from `python3 zion.py selftest` (159 on a plain
+city, 168 with `&rawkey=` on an encrypted one); never judge `ok` alone, since `ok` is false on every
 truncated run even with no reds. The one-command form is `python3 tools/check.py
 --legs headless` (builds prepended automatically); the underlying harness is
 `tools/verify_city.mjs`, which serves the city over HTTP, drives it through 15
@@ -134,12 +134,12 @@ any verdict from it.
 
 Those numbers are **derived, not asserted**. `python3 zion.py selftest` reads `viewer/js/main.js::runSelfTest`
 and reports them; `python3 zion.py selftest --check` holds every self-test figure in this file and in
-`README.md` to the derived value and exits 1 on a mismatch. The derivation: **162 distinct `check()` names**
-across 207 call sites; **eleven** are `vault-*`, of which nine live inside `if (encrypted)` and are
-encrypted-only, and the other two run on every city; that leaves 153 literal steps a plain city reaches; four
+`README.md` to the derived value and exits 1 on a mismatch. The derivation: **164 distinct `check()` names**
+across 210 call sites; **eleven** are `vault-*`, of which nine live inside `if (encrypted)` and are
+encrypted-only, and the other two run on every city; that leaves 155 literal steps a plain city reaches; four
 more are emitted without a literal call site — `dom-probe` pushed directly, and `legend-zombie`,
-`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 153 + 4 =
-**157**, and a locked city opened with `&rawkey=` runs 157 + 9 = **166**.
+`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 155 + 4 =
+**159**, and a locked city opened with `&rawkey=` runs 159 + 9 = **168**.
 
 `derive_self_test` finds the end of `runSelfTest` by scanning braces while skipping strings, comments,
 template literals and their `${…}` interpolations, and by treating a `/` after a character that cannot end

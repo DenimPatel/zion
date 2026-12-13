@@ -162,7 +162,7 @@
     <button id="inspector-open-detail" hidden aria-controls="detail-overlay">Open details &#8599;</button>
   </section>
 
-  <section id="cityhall" hidden aria-label="City Hall">
+  <section id="cityhall" hidden role="dialog" aria-modal="true" aria-labelledby="cityhall-title">
     <button id="cityhall-close" title="Close">&times;</button>
     <h2 id="cityhall-title">City Hall</h2>
     <div id="cityhall-body"></div>
@@ -172,7 +172,7 @@
        document to open a real detail.html in, so this reuses the same
        detail.js render functions in place. See main.js's setupDetailOverlay
        and inspector.js's onOpenDetail wiring. -->
-  <section id="detail-overlay" hidden aria-label="Details">
+  <section id="detail-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <button id="detail-overlay-close" title="Close">&times;</button>
     <h1 id="detail-title">&mdash;</h1>
     <form id="detail-vault" hidden>
@@ -215,7 +215,7 @@
   </section>
 
   <!-- Go to anything (Ctrl+K or /): every file and folder, fuzzy-matched. -->
-  <div id="palette" hidden role="dialog" aria-label="Go to a file or folder">
+  <div id="palette" hidden role="dialog" aria-modal="true" aria-label="Go to a file or folder">
     <div class="palette-box">
       <input type="text" aria-label="Go to a file or folder"
              placeholder="Go to a file or folder…" spellcheck="false" autocomplete="off"
@@ -234,8 +234,8 @@
     <span id="tooltip-hint"></span>
   </div>
 
-  <section id="vault" hidden aria-label="Unlock">
-    <h2>Encrypted city</h2>
+  <section id="vault" hidden role="dialog" aria-modal="true" aria-labelledby="vault-title">
+    <h2 id="vault-title">Encrypted city</h2>
     <p>The skyline is real, but every name, path and source body is AES-256-GCM
        ciphertext. Geometry is unchanged: unlocking swaps labels in place.</p>
     <form id="vault-form">

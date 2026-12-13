@@ -24,7 +24,14 @@ export class CityHall {
     this.panel = dom.panel;
     this.body = dom.body;
     this.title = dom.title;
+    this.closeButton = dom.close;
     this.onTeleport = null;
+    // #84: the shared dialog stack (`dialogShow`/`dialogHide` in main.js), handed
+    // in by the host so this module stays dialog-agnostic and the trap/inert
+    // live in one place. Optional: a bare CityHall (tests, a second host) still
+    // shows and hides its panel, just without behaviour around it.
+    this.dialog = dom.dialog || null;
+    this.invoker = null;
     dom.close.addEventListener('click', () => this.hide());
   }
 
@@ -32,13 +39,25 @@ export class CityHall {
     return !this.panel.hidden;
   }
 
-  hide() {
+  hide(options) {
+    if (this.dialog) {
+      this.dialog.hide(this.panel, this.invoker, options);
+      this.invoker = null;
+      return;
+    }
     this.panel.hidden = true;
+    this.invoker = null;
   }
 
   show() {
     const source = this.source;
     const manifest = source.manifest;
+    const wasOpen = this.open;
+    // #84: remember who opened City Hall (palette-shaped: whatever had focus
+    // when it was summoned), so hide() can hand focus back there. A re-show
+    // while already open keeps the original invoker rather than recording the
+    // close button it is about to focus.
+    if (!wasOpen) this.invoker = document.activeElement;
     if (source.locked) {
       this.title.textContent = 'City Hall — locked';
       this.body.innerHTML = '';
@@ -50,6 +69,7 @@ export class CityHall {
         'here without changing a single building.';
       this.body.append(locked);
       this.panel.hidden = false;
+      if (this.dialog) this.dialog.show(this.panel, this.closeButton);
       return;
     }
     const stats = manifest.stats;
@@ -207,6 +227,7 @@ export class CityHall {
     this._census(manifest);
 
     this.panel.hidden = false;
+    if (this.dialog) this.dialog.show(this.panel, this.closeButton);
   }
 }
 

@@ -186,9 +186,9 @@ export class GoToPalette {
     // gated on `isOpen` in `_key`, so Tab and Esc work from ANY focus
     // position while open -- not only from the input, which is where this
     // used to be bound and what stranded Esc once Tab leaked focus behind
-    // the dialog. #84 (still open) owns the `aria-modal`/`inert`
-    // attributes on the background; this trap must keep composing with
-    // that when it lands (inert removes the background from the tab
+    // the dialog. #84 owns the shared dialog-trap helpers in main.js (this
+    // palette is handed `dialog` callbacks from setupPalette and registers
+    // itself on the same stack; inert removes the background from the tab
     // order and the trap cycles what is left), so do not add a second
     // keydown site for the palette.
     document.addEventListener('keydown', (event) => this._key(event));
@@ -206,6 +206,17 @@ export class GoToPalette {
     // Focusing the input and blurring it again otherwise drops focus onto the
     // body, and the next Tab starts again from the top of the page.
     this.invoker = document.activeElement;
+    // #84: register on the shared dialog stack (main.js) so that while the
+    // palette is open the background goes inert and Tab cannot escape into
+    // it. The palette keeps its own document-level _key (#140) -- on Tab it
+    // may defer to main.js's trap through its `dialog` callback instead of
+    // cycling itself twice. The callbacks are optional: setupPalette hands
+    // them (`dialog: { push, pop }`), and a palette without a host stack keeps
+    // today's behaviour untouched.
+    if (this.host && this.host.dialog && typeof this.host.dialog.push === 'function') {
+      this._dialogRegistered = true;
+      this.host.dialog.push(this.root);
+    }
     this._cancelPending();
     this.items = this.host.candidates().map((item) => ({ ...item, hay: item.text.toLowerCase() }));
     this._indexFacts();
@@ -221,6 +232,12 @@ export class GoToPalette {
   close() {
     this._cancelPending();
     this.root.hidden = true;
+    if (this._dialogRegistered) {
+      this._dialogRegistered = false;
+      if (this.host && this.host.dialog && typeof this.host.dialog.pop === 'function') {
+        this.host.dialog.pop(this.root);
+      }
+    }
     this.input.blur();
     const invoker = this.invoker;
     this.invoker = null;
@@ -595,6 +612,15 @@ export class GoToPalette {
   _key(event) {
     if (!this.isOpen) return;
     if (event.key === 'Tab') {
+      // #84: if the host's shared trap claims this Tab (main.js's
+      // `trapTabKeydown` against the topmost dialog), let it cycle and do
+      // not cycle here too. The stack check below is the composition point:
+      // the palette's own cycle remains the fallback when no host trap has
+      // registered this root -- see `dialogTrapHandled` in main.js.
+      if (this.host && this.host.dialog && typeof this.host.dialog.trapTab === 'function'
+        && this.host.dialog.trapTab(this.root, event)) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       const focusables = this._focusables();
