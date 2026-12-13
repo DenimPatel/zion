@@ -1233,6 +1233,104 @@ def _splice_points(source: str, function: str = "build_single_file"):
     return needles, terminators
 
 
+# IMP-150: the inlined import map's key set, pinned. `build_single_file` walks
+# the installed `js/` tree and registers every module under `zion/<path>` plus
+# `three`, so the expected set is derived from that tree (see
+# `_expected_single_file_specifiers`) rather than typed here. The count is the
+# pin that makes a dropped (or silently added) module fail: derivation alone
+# would agree with a tree that lost one. 30 = 29 `zion/*` keys (22 top-level
+# `viewer/js/*.js` + 7 `viewer/js/parts/*.js` at the time of writing) + `three`.
+# Updating it is the conscious act of adding/removing a viewer module.
+EXPECTED_SINGLE_FILE_SPECIFIER_COUNT = 30
+
+
+def _expected_single_file_specifiers(source_root: str) -> dict[str, str]:
+    """The import-map keys a single-file build must carry, derived from the tree.
+
+    Mirrors `analyzer.emit.build_single_file`: every `*.js` under `viewer/js/`
+    (recursively, so `js/parts/*.js` registers under `zion/parts/*`) becomes a
+    `zion/<relpath without .js>` key, and the vendored three.js becomes `three`
+    when it is present -- which is how the builder decides too, so the two
+    cannot disagree about whether `three` belongs. Unlike the builder (which
+    walks the *installed* copy in the output dir) this walks the source tree:
+    `install_viewer` copies it verbatim and
+    `SingleFileLiteralTests.test_the_real_single_file_build_consumes_every_splice_literal`
+    asserts that copy still equals the source, so the derived set is the set
+    the builder walks.
+
+    Returns ``{specifier: source path relative to source_root}``. Raises
+    `AssertionError` on an empty derivation, so "no modules found" can never
+    read as "nothing to check".
+    """
+    js_root = os.path.join(source_root, "viewer", "js")
+    expected: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(js_root):
+        for name in sorted(files):
+            if not name.endswith(".js"):
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, js_root)[:-3].replace(os.sep, "/")
+            expected[f"zion/{rel}"] = os.path.relpath(path, source_root).replace(
+                os.sep, "/"
+            )
+    if os.path.exists(os.path.join(source_root, "vendor", "three.module.js")):
+        expected["three"] = "vendor/three.module.js"
+    if not expected:
+        raise AssertionError(
+            "derived no single-file specifiers from %s: the viewer tree moved "
+            "or vanished, so this test would check nothing" % js_root
+        )
+    return expected
+
+
+def _referenced_single_file_specifiers(source_root: str) -> set[str]:
+    """Every specifier the viewer modules' imports resolve to, inlined form.
+
+    Each `viewer/js/**/*.js` source is run through the builder's own
+    `_rewrite_module_specifiers` (with the module's directory inside `js/`, as
+    `build_single_file` passes it) and the resulting `from '...'` /
+    `import('...')` specifiers that are relative, `zion/...` or `three` are
+    collected. The match is textual, exactly as the builder's rewrite is, so
+    a `from './x.js'` quoted inside a comment counts too -- faithful to what
+    the emitted module graph will try to resolve, at the price of the odd
+    prose false positive a future editor may have to reword. A specifier
+    still relative after rewriting (the builder's rewrite only touches
+    `from ...`) is kept rather than normalised away, so it fails the subset
+    check in the caller loudly instead of passing here.
+
+    The entry point is not here: nothing imports `zion/main`, `index.html`
+    does (`import('./js/main.js')`, repointed by a splice the literal tests
+    already pin).
+    """
+    import re
+
+    from analyzer.emit import _rewrite_module_specifiers
+
+    pattern = re.compile(
+        r"(?:from|import)\s+['\"]([^'\"]+)['\"]|import\(['\"]([^'\"]+)['\"]\)"
+    )
+    js_root = os.path.join(source_root, "viewer", "js")
+    referenced: set[str] = set()
+    for dirpath, _dirs, files in os.walk(js_root):
+        for name in sorted(files):
+            if not name.endswith(".js"):
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, js_root)[:-3].replace(os.sep, "/")
+            rewritten = _rewrite_module_specifiers(
+                read_text(path), os.path.dirname(rel)
+            )
+            for match in pattern.finditer(rewritten):
+                specifier = match.group(1) or match.group(2)
+                if (
+                    specifier.startswith(".")
+                    or specifier.startswith("zion/")
+                    or specifier == "three"
+                ):
+                    referenced.add(specifier)
+    return referenced
+
+
 class SingleFileLiteralTests(TempRepoCase):
     """The HTML `build_single_file` splices on must still be the viewer's.
 
@@ -1430,16 +1528,69 @@ class SingleFileLiteralTests(TempRepoCase):
         head = self._where(html, IMPORTMAP_TAG)
         tail = self._where(html[head:], "</script>") + head
         imports = json.loads(html[head + len(IMPORTMAP_TAG):tail])
-        self.assertIn("three", imports["imports"])
-        inlined = [key for key in imports["imports"] if key.startswith("zion/")]
-        self.assertIn("zion/main", inlined)
-        self.assertIn("zion/detail", inlined)
-        self.assertIn("zion/parts/beacons", inlined)
-        self.assertTrue(
-            all(value.startswith("data:text/javascript;base64,") for value in imports["imports"].values()),
-            "every import-map entry must be an inlined data URL: file:// has no "
-            "origin to resolve a relative specifier against",
+        # IMP-150: assert EVERY specifier in the emitted import map, not the
+        # three this used to sample (zion/main, zion/detail,
+        # zion/parts/beacons). The expected set is derived from the viewer
+        # tree the builder walks (see `_expected_single_file_specifiers`); the
+        # count pin is the one typed number, so a module dropped from -- or
+        # added to -- the tree fails here until the pin is moved on purpose.
+        # Set equality is what makes a dropped key unpassable: "contains"
+        # checks alone would pass with any subset missing.
+        expected = _expected_single_file_specifiers(ROOT)
+        self.assertEqual(
+            len(expected),
+            EXPECTED_SINGLE_FILE_SPECIFIER_COUNT,
+            "derived %d single-file specifiers from viewer/js/ but the pin is "
+            "%d: a viewer module was added or removed, so move the pin (and "
+            "re-derive the tree) on purpose"
+            % (len(expected), EXPECTED_SINGLE_FILE_SPECIFIER_COUNT),
         )
+        self.assertEqual(
+            set(imports.get("imports", {})),
+            set(expected),
+            "the emitted import map's specifiers are not the viewer's module "
+            "tree: missing=%r unexpected=%r -- a renamed or dropped module "
+            "would ship a single-file city whose import graph resolves to "
+            "nothing"
+            % (
+                sorted(set(expected) - set(imports.get("imports", {}))),
+                sorted(set(imports.get("imports", {})) - set(expected)),
+            ),
+        )
+        # Every entry, including the ones no module imports (zion/main, the
+        # entry point), must resolve to an inlined data URL carrying that
+        # module's own rewritten source -- decoding it proves the key names
+        # the module it claims to, not just that some bytes sit behind it.
+        from analyzer.emit import _rewrite_module_specifiers
+
+        for specifier in sorted(expected):
+            with self.subTest(specifier=specifier):
+                url = imports["imports"][specifier]
+                self.assertTrue(
+                    url.startswith("data:text/javascript;base64,"),
+                    "%r must be an inlined data URL: file:// has no origin to "
+                    "resolve a relative specifier against" % specifier,
+                )
+                decoded = base64.b64decode(
+                    url[len("data:text/javascript;base64,"):]
+                ).decode("utf-8", errors="replace")
+                if specifier == "three":
+                    self.assertEqual(
+                        decoded,
+                        read_text(os.path.join(ROOT, "vendor", "three.module.js")),
+                        "'three' must inline vendor/three.module.js verbatim",
+                    )
+                else:
+                    source_path = os.path.join(ROOT, expected[specifier])
+                    rel_dir = os.path.dirname(
+                        os.path.relpath(source_path, os.path.join(ROOT, "viewer", "js"))[:-3]
+                    ).replace(os.sep, "/")
+                    self.assertEqual(
+                        decoded,
+                        _rewrite_module_specifiers(read_text(source_path), rel_dir),
+                        "%r must inline viewer/js/%s rewritten to import-map keys"
+                        % (specifier, os.path.relpath(source_path, os.path.join(ROOT, "viewer", "js"))),
+                    )
         # The element it just parsed has to end where the viewer's did. A
         # terminator that no longer matches closes the map at the wrong place
         # and orphans the rest of the tag, so this compares the byte after the
@@ -1462,7 +1613,7 @@ class SingleFileLiteralTests(TempRepoCase):
             self._where(html, "<script type=\"module\">"),
         )
 
-                # And now the seams. Rule 1 asked whether a literal occurs in the viewer
+        # And now the seams. Rule 1 asked whether a literal occurs in the viewer
         # and whether it is a whole unit; neither of those looks at the emitted
         # document, so the last of this test's work is to hold what came out to
         # the same two questions. A literal that reaches the document is replaced
@@ -1519,6 +1670,33 @@ class SingleFileLiteralTests(TempRepoCase):
             % (html.count("</style>"), source.count("</style>")),
         )
 
+    def test_every_referenced_specifier_is_in_the_expected_set(self):
+        """No viewer import may resolve outside the pinned import-map set.
+
+        The real-build test above proves the emitted map equals the tree; this
+        proves the tree's own edges land inside that same set, without a build:
+        a module importing `./nope.js` (a rename on the import side) rewrites
+        to `zion/nope`, which no key carries, so the single-file city's module
+        graph would fail at runtime while every key check stayed green. The
+        count pin is asserted here too, so the pin guards both derivations --
+        a tree that lost a module moves it whichever test runs first.
+        """
+        expected = _expected_single_file_specifiers(ROOT)
+        self.assertEqual(len(expected), EXPECTED_SINGLE_FILE_SPECIFIER_COUNT)
+        referenced = _referenced_single_file_specifiers(ROOT)
+        self.assertTrue(
+            referenced,
+            "derived no referenced specifiers from viewer/js/: the rewrite or "
+            "the scan moved, so this test would check nothing",
+        )
+        dangling = referenced - set(expected)
+        self.assertEqual(
+            dangling,
+            set(),
+            "viewer modules import specifiers the single-file import map does "
+            "not carry: %r -- rename the import or add the module (and move "
+            "EXPECTED_SINGLE_FILE_SPECIFIER_COUNT)" % sorted(dangling),
+        )
 
 
 class DegenerateAgeTests(TempRepoCase):
