@@ -2783,5 +2783,150 @@ class CameraModeAnnouncementTests(unittest.TestCase):
                       "#hud-live must stay a polite live region (#30)")
 
 
+class NonColourCueTests(unittest.TestCase):
+    """IMP-077 (#46): a switch's off state and a lens band must read without colour.
+
+    Acceptance: `.g-switch[aria-checked="false"]` draws a visible horizontal
+    bar via `::before` at a >=20px-tall, >=34px-wide target with a 14px knob,
+    and `.chip` carries a `data-pattern` (dot/bar/cross, >=3 selectors) that
+    `main.js` sets from the lens band index — including the guide copy, which
+    is a clone of the Filter key, so the patterns ride the clone. Patterns are
+    keyed off the chip's own inline background (the lens colour): the overlay
+    uses `currentColor`-independent fixed ink via a `rgba` wash, never a new
+    hex, so `lensColour`/`MAP_STYLE` stay the only colour owners (CLAUDE.md).
+    """
+
+    def setUp(self) -> None:
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _rule(self, selector):
+        m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", self.css)
+        self.assertIsNotNone(m, f"hud.css must carry a {selector} rule (#46)")
+        return m.group(1)
+
+    def test_off_switch_draws_a_bar(self):
+        body = self._rule('.g-switch[aria-checked="false"]::before')
+        self.assertRegex(body, r'content\s*:\s*""',
+                         "the off bar must be drawn (#46)")
+        self.assertRegex(body, r"(width|height)\s*:\s*\d+px",
+                         "the off bar needs a real size, not a 0px hairline (#46)")
+
+    def test_switch_is_a_bigger_target_with_a_14px_knob(self):
+        body = self._rule(".g-switch")
+        self.assertIn("height: 20px", body,
+                      ".g-switch must be 20px tall (#46)")
+        self.assertIn("width: 34px", body,
+                      ".g-switch must be 34px wide (#46)")
+        knob = self._rule(".g-switch::after")
+        self.assertIn("width: 14px", knob, "the knob must be 14px wide (#46)")
+        self.assertIn("height: 14px", knob, "the knob must be 14px tall (#46)")
+
+    def test_three_chip_patterns_are_defined(self):
+        for name in ("dot", "bar", "cross"):
+            self.assertRegex(self.css, r"\.chip\[data-pattern=\"" + name + r"\"\]",
+                             f".chip[data-pattern=\"{name}\"] must exist (#46)")
+        self.assertGreaterEqual(
+            len(re.findall(r"\.chip\[data-pattern=", self.css)), 3,
+            "at least three pattern selectors (#46)")
+
+    def test_main_writes_data_pattern_from_the_band_index(self):
+        self.assertRegex(self.main, r"dataset\.pattern\s*=",
+                         "main.js must write a data-pattern value (#46)")
+        self.assertRegex(self.main, r"lensPatternFor\s*\(",
+                         "the pattern must come from the lens band index (#46)")
+        body_start = self.main.index("function renderLensKey()")
+        body = self.main[body_start:self.main.index("\nfunction ", body_start + 10)]
+        self.assertIn("lensPatternFor(", body,
+                      "renderLensKey must pattern its band chips (#46)")
+
+    def test_pattern_paints_over_the_inline_fill(self):
+        """The PAINTING contract (retry of #46, verifier F1): the pattern must
+        actually composite, not merely exist as a selector.
+
+        `renderLensKey` writes the lens fill as an inline `background`
+        SHORTHAND (`chip.style.background = lensBandSwatch(band)` — a flat
+        colour for a band, a `linear-gradient` for a ramp). CSS resets every
+        unspecified background layer when the shorthand applies, so a
+        stylesheet `background-image` on `.chip[data-pattern=…]` is wiped
+        by the inline shorthand and never paints: all three heat bands
+        computed to the single inline gradient, pixel-identical (F1).
+        The fix paints the hatch on the chip's `::after` overlay, which no
+        inline fill can reset, and the pin holds the contract structurally:
+
+        - each pattern selector must target `::after` (the overlay), not the
+          element's own `background-image` (the clobbered layer);
+        - that `::after` must be a positioned, in-flow-free overlay inside
+          the 12px box (`content`, `position: absolute`, `inset: 0`) with a
+          real `background-image` gradient — a selector that paints nothing
+          fails here exactly as it failed in the browser;
+        - `pointer-events: none`, so the overlay can never swallow a click
+          meant for the chip (chips are click targets in the guide);
+        - `.chip` must establish the containing block (`position: relative`),
+          or an absolutely-positioned `::after` escapes the 12px box.
+
+        Fails on the attempt-1 tree (patterns on the element background,
+        clobbered by the inline shorthand) and passes on the overlay fix.
+        """
+        whole = self.css
+        for name in ("dot", "bar", "cross"):
+            sel = f'.chip[data-pattern="{name}"]::after'
+            self.assertRegex(whole, re.escape(sel) + r"\s*\{",
+                             f"{sel} must carry the pattern (#46, F1)")
+            body = re.search(re.escape(sel) + r"\s*\{([^}]*)\}", whole).group(1)
+            self.assertRegex(body, r"background-image\s*:",
+                             f"{sel} must paint a background-image gradient (#46, F1)")
+            self.assertRegex(body, r"(radial-gradient|repeating-linear-gradient)\s*\(",
+                             f"{sel} must hatch with a gradient (#46, F1)")
+        overlay = re.search(r"\.chip::after\s*\{([^}]*)\}", whole)
+        self.assertIsNotNone(overlay, ".chip::after overlay rule must exist (#46, F1)")
+        ob = overlay.group(1)
+        self.assertRegex(ob, r'content\s*:\s*""',
+                         "the chip overlay must be generated content (#46, F1)")
+        self.assertRegex(ob, r"position\s*:\s*absolute",
+                         "the chip overlay must be positioned inside the chip (#46, F1)")
+        self.assertRegex(ob, r"inset\s*:\s*0",
+                         "the chip overlay must cover the whole chip (#46, F1)")
+        self.assertRegex(ob, r"pointer-events\s*:\s*none",
+                         "the chip overlay must not swallow clicks (#46, F1)")
+        chip_m = re.search(r"(^|\n)\.chip\s*\{([^}]*)\}", whole)
+        self.assertIsNotNone(chip_m, ".chip rule must exist (#46, F1)")
+        chip = chip_m.group(2)
+        self.assertRegex(chip, r"position\s*:\s*relative",
+                         ".chip must contain its ::after overlay (#46, F1)")
+        # The three pattern selectors must not regress to painting on the
+        # element's own clobbered background-image layer.
+        for name in ("dot", "bar", "cross"):
+            self.assertNotRegex(
+                whole,
+                re.escape(f'.chip[data-pattern="{name}"]') + r"(?!::after)\s*\{[^}]*background-image",
+                f'.chip[data-pattern="{name}"] must not paint on the element '
+                "background the inline shorthand resets (#46, F1)")
+
+    def test_switch_row_height_is_absorbed(self):
+        """F2 (retry): the 34x20 switch must fit the guide row's base height
+        (40.44px at 1280 and 390, measured), not grow it by 4.4px.
+
+        `.key-row` is `padding: 4px 2px` with a 12px name line and a 14px
+        badge-line; a 20px switch in that row's first cell made the row
+        44.84px. The fix absorbs the switch into the row's ordinary padding
+        for switch rows only (`.key-row:has(> .g-switch)`), so a switch row
+        keeps the base row height while badge rows keep theirs. The pin
+        holds both halves: the absorption rule exists with the measured
+        numbers, and `.key-row`'s own padding is untouched (badge rows
+        unchanged). Fails on the attempt-1 tree, which grew switch rows.
+        """
+        key_row = self._rule(".key-row")
+        self.assertIn("padding: 4px 2px", key_row,
+                      "badge rows must keep the base padding (#46, F2)")
+        m = re.search(r"\.key-row:has\(>\s*\.g-switch\)\s*\{([^}]*)\}", self.css)
+        self.assertIsNotNone(
+            m, "switch rows must absorb the 20px switch into the row (#46, F2)")
+        body = m.group(1)
+        self.assertIn("padding: 1.8px 2px", body,
+                      "a switch row trades 2.2px of vertical padding for the "
+                      "switch height, keeping the base row height (#46, F2)")
+
+
 if __name__ == "__main__":
     unittest.main()

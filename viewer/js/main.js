@@ -2244,6 +2244,15 @@ async function flyToBuilding(id) {
   teleportTo({ kind: 'building', building });
 }
 
+/** The non-colour cue for a lens band (#46, IMP-077): the band index cycles
+ * dot / bar / cross, so two bands that share a blue still differ in hatch.
+ * Pure position arithmetic on the rendered order -- no colour is read or
+ * copied here, so `lensColour`/`lensBandSwatch` stay the colour owners. */
+const LENS_PATTERNS = ['dot', 'bar', 'cross'];
+function lensPatternFor(index) {
+  return LENS_PATTERNS[((index % LENS_PATTERNS.length) + LENS_PATTERNS.length) % LENS_PATTERNS.length];
+}
+
 function renderLensKey() {
   const key = document.getElementById('lens-key');
   const lens = document.getElementById('lens-select');
@@ -2252,11 +2261,17 @@ function renderLensKey() {
   // The territory pickers belong to both lens controls; show and align them here,
   // where the lens is read, so the City Guide and the Filter tab never disagree.
   syncAuthorSelects();
+  let bandIndex = 0;
   const item = (colour, label, count) => {
     const span = document.createElement('span');
     const chip = document.createElement('span');
     chip.className = 'chip';
     chip.style.background = typeof colour === 'string' ? colour : hexColour(colour);
+    // The band's position in the key, so monochrome readers can tell
+    // same-blue bands apart by hatch (#46). The guide copy clones these
+    // nodes, so the pattern rides the clone for free.
+    chip.dataset.pattern = lensPatternFor(bandIndex);
+    bandIndex += 1;
     span.append(chip, document.createTextNode(count === undefined ? label : `${label} · ${count.toLocaleString()}`));
     key.append(span);
   };
