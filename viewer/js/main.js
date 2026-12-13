@@ -3155,9 +3155,31 @@ function applyActiveFilter(deferSummary) {
     // query, is a sentence about what was NOT asked, and it is the only way that
     // reaches the reader. "nothing matched" and "nothing was asked" must not
     // look alike, so these are appended rather than swapped in.
-    const summary = result.warnings.length
+    let summary = result.warnings.length
       ? `${numbers}. ${result.warnings.join('. ')}.`
       : numbers;
+    // A zero-match result leaves no building or district standing, so an
+    // inspector describing one would be stale beside an empty city (#47).
+    // Name the dropped selection in the summary and close the panel through
+    // the ordinary hide path -- which restores focus to its opener and runs
+    // the selection clear -- rather than hiding it by hand. `#filter-summary`
+    // is itself a polite live region, so the naming sentence is the one
+    // announcement: `hide()` announces nothing, which keeps the drop to a
+    // single spoken sentence, with the summary's settle delay holding
+    // transient zeros back while typing. A region is a plinth of whole
+    // districts, not a building, so it stays open: the body's scope is a
+    // building or district selection.
+    let droppedSelection = '';
+    if (result.count === 0 && context.inspector && context.inspector.selected) {
+      const selected = context.inspector.selected;
+      if (selected.kind === 'building' || selected.kind === 'district') {
+        droppedSelection = currentSelectionName();
+        context.inspector.hide();
+      }
+    }
+    if (droppedSelection) {
+      summary = `${summary}. ${droppedSelection} is no longer in the result set.`;
+    }
     if (deferSummary) scheduleFilterSummary(summary);
     else writeFilterSummary(summary);
     if (context.filterResults) context.filterResults.show(result.ids, result.order);

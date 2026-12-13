@@ -3057,5 +3057,101 @@ class NonColourCueTests(unittest.TestCase):
                       "switch height, keeping the base row height (#46, F2)")
 
 
+class ZeroMatchInspectorTests(unittest.TestCase):
+    """IMP-078 (#47): a filter that matches nothing must close the inspector.
+
+    The issue's verification prescribes these pins: `applyActiveFilter`'s
+    body calls `inspector.hide()` on the empty branch, and the non-empty
+    branch still calls `showBuilding`/`showDistrict`. The second half does
+    not describe this tree -- `applyActiveFilter` never re-shows an
+    inspector on any branch; `showBuilding`/`showDistrict` live in
+    `updateSelection`, reached through `inspector.onSelect`. So the pin
+    asserts what holds instead, from the same body: the hide is guarded by
+    the zero count (a selection inside a non-empty result keeps its
+    panel), the summary names the dropped selection, and `updateSelection`
+    still wires its show path. A region selection is outside the body's
+    scope ("a building/district"), so the guard names building and district
+    only.
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.body = _js_function(self.main, "applyActiveFilter")
+
+    def test_zero_matches_hide_the_inspector(self):
+        self.assertIn("inspector.hide()",
+                      re.sub(r"//[^\n]*|/\*.*?\*/|`[^`]*`|'[^']*'|\"[^\"]*\"",
+                             "", self.body, flags=re.DOTALL),
+                      "applyActiveFilter never calls inspector.hide() (#47)")
+
+    def test_the_hide_is_guarded_by_the_zero_count(self):
+        self.assertRegex(self.body, r"result\.count\s*===\s*0",
+                         "the zero-match guard is missing (#47)")
+        hide_at = self.body.index("inspector.hide()")
+        guard_at = self.body.index("result.count === 0")
+        self.assertLess(guard_at, hide_at,
+                        "hide() runs before its zero guard (#47)")
+
+    def test_the_summary_names_the_dropped_selection(self):
+        self.assertIn("currentSelectionName()", self.body,
+                      "the dropped selection is never named (#47)")
+        self.assertRegex(self.body, r"is no longer in the result set",
+                         "the summary never says the selection left the set (#47)")
+
+    def test_the_hide_covers_buildings_and_districts_only(self):
+        self.assertRegex(self.body, r"selected\.kind\s*===\s*'building'",
+                         "a dropped building is not closed (#47)")
+        self.assertRegex(self.body, r"selected\.kind\s*===\s*'district'",
+                         "a dropped district is not closed (#47)")
+        self.assertNotRegex(self.body, r"selected\.kind\s*===\s*'region'",
+                            "a region is outside the body's scope; closing "
+                            "it would move beyond #47")
+
+    def test_the_nonempty_path_still_shows_selections(self):
+        """The issue's second pin, in the shape this tree actually has:
+        `applyActiveFilter` never re-opens a panel on any branch, but
+        `updateSelection` still wires building and district selection to
+        `showBuilding`/`showDistrict`, and `applyActiveFilter` itself
+        never hides a non-empty result's selection."""
+        head = re.search(r"^(?:export\s+)?(?:async\s+)?function\s+updateSelection\s*\(",
+                         self.main, re.MULTILINE)
+        self.assertIsNotNone(head, "no `async function updateSelection(` in main.js (#47)")
+        start = self.main.index("{", head.end() - 1)
+        depth = 0
+        update = ""
+        for index in range(start, len(self.main)):
+            if self.main[index] == "{":
+                depth += 1
+            elif self.main[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    update = self.main[start + 1:index]
+                    break
+        # The show path is the wiring at boot: `inspector.onSelect` routes
+        # every selection into `updateSelection`, whose district branch
+        # sets the folder focus that re-runs `applyActiveFilter`; the
+        # call sites that open a panel (`showBuilding`/`showDistrict`)
+        # are all through that wiring, and `applyActiveFilter` re-opens
+        # nothing on any branch. What must not move is that wiring.
+        self.assertRegex(self.main, r"inspector\.onSelect\s*=",
+                         "the inspector no longer routes selections into "
+                         "updateSelection (#47)")
+        self.assertRegex(update, r"selection\.kind\s*===\s*'building'",
+                         "updateSelection has lost its building branch (#47)")
+        self.assertRegex(update, r"selection\.kind\s*===\s*'district'",
+                         "updateSelection has lost its district branch (#47)")
+        self.assertRegex(self.main, r"inspector\.showBuilding\(",
+                         "no call site opens a building inspector (#47)")
+        self.assertRegex(self.main, r"inspector\.showDistrict\(",
+                         "no call site opens a district inspector (#47)")
+        self.assertRegex(self.body, r"state\.filterMatches\s*=\s*result\.ids",
+                         "applyActiveFilter no longer records its result set (#47)")
+        # The only hide in the body sits inside the zero guard: a
+        # non-empty result performs no hide at all.
+        outside_guard = self.body.split("result.count === 0", 1)[0]
+        self.assertNotIn("inspector.hide()", outside_guard,
+                         "a hide runs outside the zero guard (#47)")
+
+
 if __name__ == "__main__":
     unittest.main()
