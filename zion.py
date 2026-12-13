@@ -37,36 +37,47 @@ from analyzer.walk import FileWalker
 # --------------------------------------------------------------------------
 
 
-def _zion_cache_base() -> str:
-    """Where default build output roots: `$ZION_CACHE`, else `~/.cache/zion`.
+def _validated_zion_cache(raw, default, *, unset_hint) -> str:
+    """The `ZION_CACHE` contract, shared by `zion.py` and `tools/check.py` (#168).
 
-    A set-but-unusable value is a usage error, never a silent fallback: a
-    relative, whitespace-only or file-valued `ZION_CACHE` used to relocate
-    every build to a cwd-dependent directory, invisibly.  `""` is unset (the
-    historical `os.environ.get(...) or default` reading), an absolute path
-    that does not exist yet is fine (the emit creates it), and `~` expands.
+    ``raw`` is the env value (``None`` when unset); ``default`` is what an
+    unset or empty value means for the caller, and ``unset_hint`` is that
+    destination spelled out for the refusal messages.  A set-but-unusable
+    value is a usage error, never a silent fallback: a relative,
+    whitespace-only or file-valued `ZION_CACHE` used to relocate every build
+    to a cwd-dependent directory, invisibly.  `""` is unset (the historical
+    `os.environ.get(...) or default` reading), an absolute path that does
+    not exist yet is fine (the caller creates it), and `~` expands.
     """
-    raw = os.environ.get("ZION_CACHE")
     if raw is None or raw == "":
-        return os.path.join(os.path.expanduser("~"), ".cache", "zion")
+        return default
     value = raw.strip()
     if not value:
         print("error: ZION_CACHE is blank; set ZION_CACHE to an absolute directory "
-              "path, or unset it to use ~/.cache/zion", file=sys.stderr)
+              f"path, or unset it to use {unset_hint}", file=sys.stderr)
         raise SystemExit(2)
     expanded = os.path.expanduser(value)
     if not os.path.isabs(expanded):
         print(f"error: ZION_CACHE must be an absolute directory path, got {raw!r}; "
               "set ZION_CACHE to an absolute path (for example /tmp/zion-cache), "
-              "or unset it to use ~/.cache/zion", file=sys.stderr)
+              f"or unset it to use {unset_hint}", file=sys.stderr)
         raise SystemExit(2)
     base = os.path.abspath(expanded)
     if os.path.exists(base) and not os.path.isdir(base):
         print(f"error: ZION_CACHE is not a directory: {base}; "
-              "set ZION_CACHE to an absolute directory path, or unset it to use ~/.cache/zion",
+              f"set ZION_CACHE to an absolute directory path, or unset it to use {unset_hint}",
               file=sys.stderr)
         raise SystemExit(2)
     return base
+
+
+def _zion_cache_base() -> str:
+    """Where default build output roots: `$ZION_CACHE`, else `~/.cache/zion`."""
+    return _validated_zion_cache(
+        os.environ.get("ZION_CACHE"),
+        os.path.join(os.path.expanduser("~"), ".cache", "zion"),
+        unset_hint="~/.cache/zion",
+    )
 
 
 def cache_dir_for(root: str) -> str:

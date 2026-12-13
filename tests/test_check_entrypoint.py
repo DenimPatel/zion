@@ -31,6 +31,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,13 +51,19 @@ def _load():
     return module
 
 
-def _run_check(args, env=None, timeout=120):
+def _run_check(args, env=None, timeout=120, cwd=None):
     merged = dict(os.environ)
     if env:
-        merged.update(env)
+        for key, value in env.items():
+            # ``None`` removes the key; most callers only set it, but the
+            # unset-`ZION_CACHE` case needs the removal side too.
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
     return subprocess.run(
         [sys.executable, CHECK_PY] + list(args),
-        cwd=ROOT,
+        cwd=cwd or ROOT,
         env=merged,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -371,6 +378,115 @@ class DocumentedCommandTests(unittest.TestCase):
         self.assertIsNotNone(match, "CLAUDE.md documents no `python3 tools/check.py`")
         proc = _run_check(["--help"])
         self.assertEqual(proc.returncode, 0)
+
+
+class ZionCacheScratchTests(unittest.TestCase):
+    """`tools/check.py` must honour `ZION_CACHE` exactly as `zion.py` does (#168).
+
+    #33 made `zion.py build` refuse a blank, relative or file-valued
+    `ZION_CACHE` (usage error: stderr naming it, exit 2, nothing created).
+    `tools/check.py` read the same variable verbatim in `make_workdir`, so the
+    gate runner would write into the caller's cwd where the product refused.
+    One env var, two contracts -- this class pins one contract: the scratch
+    base is whatever `zion.py`'s validation accepts, with the system temp
+    dir in place of `~/.cache/zion` for unset/`""`. Every refusal is proven
+    to have created nothing (validation runs before any makedirs/mkdtemp,
+    and the subprocess runs carry no leg that needs Node: `selftest-check`
+    is the cheap offline leg -- there is no `selftest` leg).
+    """
+
+    def setUp(self):
+        self.check = _load()
+        self.tmp = tempfile.mkdtemp(prefix="zion-check-cache-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _direct(self, env):
+        with self.assertRaises(SystemExit) as caught:
+            self.check.make_workdir(env)
+        return caught.exception.code
+
+    def test_relative_zion_cache_is_refused_before_anything_is_created(self):
+        sink = io.StringIO()
+        with contextlib.redirect_stderr(sink):
+            code = self._direct({"ZION_CACHE": "relative/dir"})
+        self.assertEqual(code, 2)
+        self.assertIn("ZION_CACHE", sink.getvalue())
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "relative", "dir")))
+
+    def test_whitespace_only_zion_cache_is_refused(self):
+        sink = io.StringIO()
+        with contextlib.redirect_stderr(sink):
+            code = self._direct({"ZION_CACHE": "   "})
+        self.assertEqual(code, 2)
+        self.assertIn("ZION_CACHE", sink.getvalue())
+
+    def test_zion_cache_naming_a_file_is_refused(self):
+        a_file = os.path.join(self.tmp, "not-a-directory")
+        with open(a_file, "w", encoding="utf-8") as fh:
+            fh.write("a file, not a cache directory\n")
+        sink = io.StringIO()
+        with contextlib.redirect_stderr(sink):
+            code = self._direct({"ZION_CACHE": a_file})
+        self.assertEqual(code, 2)
+        self.assertIn("ZION_CACHE", sink.getvalue())
+
+    def test_absolute_zion_cache_is_accepted_and_holds_the_scratch(self):
+        cache = os.path.join(self.tmp, "cache")
+        workdir = self.check.make_workdir({"ZION_CACHE": cache})
+        self.addCleanup(shutil.rmtree, workdir, True)
+        self.assertTrue(
+            os.path.abspath(workdir).startswith(os.path.abspath(cache) + os.sep), workdir
+        )
+
+    def test_unset_and_empty_zion_cache_keep_the_system_temp_scratch(self):
+        for env in ({}, {"ZION_CACHE": ""}):
+            with self.subTest(env=env):
+                workdir = self.check.make_workdir(env)
+                self.addCleanup(shutil.rmtree, workdir, True)
+                self.assertTrue(
+                    os.path.abspath(workdir).startswith(
+                        os.path.abspath(tempfile.gettempdir()) + os.sep
+                    ),
+                    workdir,
+                )
+
+    def test_the_cli_refuses_a_relative_cache_before_running_any_leg(self):
+        cwd = os.path.join(self.tmp, "cwd")
+        os.makedirs(cwd)
+        proc = _run_check(
+            ["--legs", "selftest-check"],
+            env={"ZION_CACHE": "relative/dir"},
+            cwd=cwd,
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 2, out)
+        self.assertIn("ZION_CACHE", out)
+        self.assertEqual(os.listdir(cwd), [], "a refused ZION_CACHE must create nothing")
+
+    def test_the_cli_accepts_an_absolute_cache_and_runs_the_leg(self):
+        cache = os.path.join(self.tmp, "cache")
+        proc = _run_check(
+            ["--legs", "selftest-check"], env={"ZION_CACHE": cache}
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("selftest-check", out)
+
+    def test_the_cli_treats_unset_and_empty_as_the_system_temp_scratch(self):
+        for env in ({"ZION_CACHE": None}, {"ZION_CACHE": ""}):
+            with self.subTest(env=env):
+                proc = _run_check(["--legs", "selftest-check"], env=env)
+                out = proc.stdout.decode("utf-8", "replace")
+                self.assertEqual(proc.returncode, 0, out)
+                match = re.search(r"^workdir: (.+)$", out, re.MULTILINE)
+                self.assertIsNotNone(match, out)
+                self.assertTrue(
+                    os.path.abspath(match.group(1)).startswith(
+                        os.path.abspath(tempfile.gettempdir()) + os.sep
+                    ),
+                    match.group(1),
+                )
 
 
 if __name__ == "__main__":
