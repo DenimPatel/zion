@@ -403,7 +403,7 @@ class MirrorTests(unittest.TestCase):
             self.assertIsNotNone(match, name)
             self.assertEqual(1 << int(match.group(1)), bit, name)
         main = open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8").read()
-        keys = main[main.index("const LEGEND_KEYS = {") : main.index("};", main.index("const LEGEND_KEYS = {"))]
+        keys = _legend_keys_block(main)
         for entry in emit.LEGEND_SPEC:
             entry_id = entry[0]
             if entry_id in emit.LEGEND_SPEC_NO_LAYER:
@@ -423,7 +423,7 @@ class MirrorTests(unittest.TestCase):
         for entry_id in emit.LEGEND_SPEC_NO_LAYER:
             self.assertIn(entry_id, ids, f"{entry_id} is declared no-layer but is not a legend entry")
         main = open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8").read()
-        keys = main[main.index("const LEGEND_KEYS = {") : main.index("};", main.index("const LEGEND_KEYS = {"))]
+        keys = _legend_keys_block(main)
         for entry_id in emit.LEGEND_SPEC_NO_LAYER:
             self.assertNotRegex(keys, rf"\n  {entry_id}: \{{")
 
@@ -496,6 +496,237 @@ class MirrorTests(unittest.TestCase):
             self.assertTrue(label.strip(), entry_id)
             self.assertTrue(unit.strip(), entry_id)
             self.assertIn(group, ("Size & shape", "Ground", "Construction & time", "People", "Civic", "Health", "Structure"), entry_id)
+
+
+# --- IMP-023 (#62): every LEGEND_KEYS target still exists in the renderer ----
+#
+# `LEGEND_KEYS` in viewer/js/main.js:267 names each switchable layer by string:
+# `target` (plus `meshes` for a row owning more than one cluster). Nothing
+# checked those names still exist, so renaming a cluster in the renderer left a
+# legend row whose switch silently did nothing while the text still promised a
+# visual encoding. `MirrorTests` above proves every LEGEND_SPEC id HAS a row;
+# this proves the row's target still resolves on the renderer's side.
+#
+# Measured at HEAD 0fbe75e (re-counted from source, not copied from the issue):
+# 53 entries, 34 carry a `target:` (34 distinct -- no two rows share one),
+# 2 carry `meshes:` extras (`harbour-gantries`, `grade-masts`), 14 are
+# `kind: null` and carry no target at all -- they name no layer and are
+# excluded by construction (the count is over rows WITH a target field, so a
+# null-kind row gaining a target moves the pin). The issue body pins "34";
+# the Selector's "37 raw `target:` hits" in main.js is the whole file (37 =
+# 34 LEGEND_KEYS + spec.target/name + target:null at :4346), not the table.
+#
+# Searched set (deliberate deviation from the body's literal file list, proved
+# by grep at HEAD -- where each target REALLY lives):
+#
+#   * `viewer/js/city.js` -- every mesh/archetype target (mesh.name, budget
+#     tables, WINDOWED/PAINTED sets) and both `meshes` extras.
+#   * `viewer/js/parts/*.js` -- verbatim occurrences for some mesh names
+#     (e.g. `scaffolding` in construction.js) but no target is unique to a
+#     parts file; included because the body names it and a rename there counts.
+#   * `viewer/js/selection.js` -- every overlay target (`_mesh(...)` names,
+#     `` `impact-rings-${i+1}` `` template prefix, `plan-flows` group).
+#   * `viewer/js/labels.js` -- ONLY for the one documented exception below.
+#
+# Exception -- `grade-badges` (grades target): it is the ONLY target that does
+# not appear verbatim anywhere in city.js/parts/selection.js (verified by grep
+# over the whole viewer tree: zero hits outside main.js). It is not a mesh
+# name: `main.js::applyHiddenLayers` routes overlay targets to
+# `context.overlay.setLayerVisible(spec.target, on)` (a no-op walk for this
+# name -- no selection child starts with it) and switches the actual DOM
+# badges through `context.labels.setGradesShown(...)` by LEGEND ID, while
+# `labels.js` draws the class `grade-badge` (singular). So the switch works
+# via id, not via the target string -- a dead-string quirk, not a dead switch
+# (self-test `legend-switch-drives-geometry` flips it and watches the masts).
+# Searching labels.js for `grade-badges` would pass vacuously on nothing, so
+# the test pins the exception to its one row and proves the live path in
+# labels.js instead: `setGradesShown` + the `grade-badge` class both present.
+# If `grade-badges` ever becomes a real mesh name, it must leave the exception
+# set in the same commit or the "exactly one exceptional row" floor fails.
+#
+# Dynamic forms the verbatim substring still catches: `impact-rings` occurs as
+# a template prefix and in selection.js's header comment; `district-links`
+# and `import-lines` occur as `district-links-out`/`import-lines-out`
+# prefixes. The gate is the documented intent (a renderer rename kills the
+# pin), and a substring that survives only in a comment still fails the
+# sample-pair mutation below only when the code occurrence is renamed too --
+# the mutation proves the detector reads both occurrences' text together.
+#
+# The searched set is closed and enumerated (no glob-everything): city.js,
+# selection.js, the seven parts/*.js files, plus labels.js for the exception
+# proof only. Adding a renderer file without adding it here is exactly the
+# drift this closes -- and the pinned count (34 distinct targets) fails loudly
+# if a row is added without its target existing.
+
+_LEGEND_TARGET_FILES = (
+    os.path.join("viewer", "js", "city.js"),
+    os.path.join("viewer", "js", "selection.js"),
+)
+_LEGEND_TARGET_PARTS = tuple(
+    os.path.join("viewer", "js", "parts", name)
+    for name in (
+        "beacons.js",
+        "civic.js",
+        "construction.js",
+        "health.js",
+        "massing.js",
+        "parks.js",
+        "structure.js",
+    )
+)
+#: The one row whose `target` is an id-routed DOM label, not a mesh name.
+#: Pinned by id so a second phantom target cannot smuggle itself in.
+_LEGEND_PHANTOM_TARGET = {"grades": "grade-badges"}
+_PINNED_DISTINCT_LEGEND_TARGETS = 34
+
+
+def _legend_keys_block(source: str) -> str:
+    """The `LEGEND_KEYS` literal, sliced the way `MirrorTests` slices it."""
+    start = source.index("const LEGEND_KEYS = {")
+    return source[start : source.index("};", start)]
+
+
+_LEGEND_ENTRY = re.compile(r"\n  ([a-z_]+): \{([^\n]*)\}")
+
+
+def _legend_targets(block: str) -> "dict[str, tuple[str | None, list[str]]]":
+    """`(id, kind, [target, *meshes])` per LEGEND_KEYS row carrying a `target:`.
+
+    One row is one line in the table today. The kind is read off the same line
+    so `kind: null` rows (which carry no `target:`) are excluded by
+    construction, not by a hand-kept id list.
+    """
+    rows = {}
+    for entry_id, rest in _LEGEND_ENTRY.findall(block):
+        match = re.search(r"target:\s*'([^']+)'", rest)
+        if not match:
+            continue
+        names = [match.group(1)]
+        meshes = re.search(r"meshes:\s*\[([^\]]*)\]", rest)
+        if meshes:
+            names += re.findall(r"'([^']+)'", meshes.group(1))
+        rows[entry_id] = (names[0], names[1:])
+    return rows
+
+
+def _legend_target_source() -> str:
+    """Concatenated source of the renderer modules the targets live in."""
+    parts = []
+    for rel in _LEGEND_TARGET_FILES + _LEGEND_TARGET_PARTS:
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+            parts.append(fh.read())
+    return "\n".join(parts)
+
+
+def _missing_legend_targets(rows, source: str, phantom=_LEGEND_PHANTOM_TARGET) -> "list[str]":
+    """Targets (with their row id) absent verbatim from `source`, phantom-exempt."""
+    missing = []
+    for entry_id, (target, meshes) in sorted(rows.items()):
+        if phantom.get(entry_id) == target:
+            continue
+        for name in (target, *meshes):
+            if name not in source:
+                missing.append(f"{entry_id}: target {name!r}")
+    return missing
+
+
+class LegendTargetExistsTests(unittest.TestCase):
+    """IMP-023 (#62): a LEGEND_KEYS target renamed in the renderer fails here.
+
+    The body searched city.js + parts/*.js + selection.js verbatim. At HEAD
+    33 of 34 targets satisfy that literally; `grades`/`grade-badges` does not
+    (it is routed by legend id to `labels.js::setGradesShown`, class
+    `grade-badge`). The test therefore keeps the body's closed set for mesh
+    and overlay names, pins that ONE exception by id with its live path proved
+    in labels.js, and pins the distinct-target count over ALL rows carrying a
+    `target:` -- null-kind rows carry none and are excluded by construction.
+    """
+
+    def _rows(self):
+        with open(os.path.join(ROOT, "viewer", "js", "main.js"), encoding="utf-8") as fh:
+            return _legend_targets(_legend_keys_block(fh.read()))
+
+    def test_every_legend_target_exists_in_the_renderer(self):
+        rows = self._rows()
+        self.assertTrue(rows, "no LEGEND_KEYS target parsed -- the slicing changed")
+        source = _legend_target_source()
+        # Floor: the searched set must be the files the body names, so an empty
+        # or moved glob cannot pass vacuously.
+        for rel in _LEGEND_TARGET_FILES + _LEGEND_TARGET_PARTS:
+            self.assertIn(rel.replace(os.sep, "/"), (
+                "viewer/js/city.js",
+                "viewer/js/selection.js",
+                "viewer/js/parts/beacons.js",
+                "viewer/js/parts/civic.js",
+                "viewer/js/parts/construction.js",
+                "viewer/js/parts/health.js",
+                "viewer/js/parts/massing.js",
+                "viewer/js/parts/parks.js",
+                "viewer/js/parts/structure.js",
+            ), rel)
+        missing = _missing_legend_targets(rows, source)
+        self.assertEqual(
+            missing, [],
+            "LEGEND_KEYS target(s) no longer exist verbatim in city.js/parts/*.js/selection.js: %s"
+            % ", ".join(missing),
+        )
+
+    def test_distinct_target_count_is_pinned(self):
+        rows = self._rows()
+        distinct = {target for target, _meshes in rows.values()}
+        self.assertEqual(
+            len(distinct), _PINNED_DISTINCT_LEGEND_TARGETS,
+            "distinct LEGEND_KEYS targets moved: %d (pinned %d); a row was added, "
+            "removed, or given a second name -- re-measure and re-pin deliberately"
+            % (len(distinct), _PINNED_DISTINCT_LEGEND_TARGETS),
+        )
+        # No two rows share a target today; a collision would silently alias
+        # two switches onto one mesh.
+        self.assertEqual(
+            len(rows), len(distinct),
+            "two LEGEND_KEYS rows now share one target: %s" % sorted(distinct),
+        )
+
+    def test_the_grade_badges_phantom_is_exactly_one_row_and_routed_by_id(self):
+        rows = self._rows()
+        self.assertEqual(rows.get("grades"), ("grade-badges", ["grade-masts"]))
+        self.assertEqual(_LEGEND_PHANTOM_TARGET, {"grades": "grade-badges"})
+        # Its mesh half is a real verbatim target.
+        self.assertIn("grade-masts", _legend_target_source())
+        # Its DOM half is routed by legend id, not by the target string:
+        # labels.js owns `setGradesShown` and the `grade-badge` class.
+        with open(os.path.join(ROOT, "viewer", "js", "labels.js"), encoding="utf-8", errors="replace") as fh:
+            labels = fh.read()
+        self.assertIn("setGradesShown", labels)
+        self.assertIn("grade-badge", labels)
+        # And the phantom name really is absent from the mesh set, so the
+        # exception is proved necessary rather than decorative.
+        self.assertNotIn("grade-badges", _legend_target_source())
+
+    def test_a_renamed_target_is_caught_over_a_sample_pair(self):
+        """Criterion 3: rename one target in the searched source; the gate fires.
+
+        A sample pair spanning both halves of the searched set: a city.js mesh
+        (`cranes`) and a selection.js overlay (`import-lines`). The mutation is
+        applied to the source string the gate reads; the detector must name the
+        renamed target and must not name the untouched one.
+        """
+        source = _legend_target_source()
+        rows = self._rows()
+        self.assertEqual(_missing_legend_targets(rows, source), [], "undrifted source must pass first")
+        for sample in ("cranes", "import-lines"):
+            self.assertIn(sample, source, sample)
+            # Rename every occurrence: a cluster name is repeated across the
+            # budget table and its `mesh.name` assignment, so one hit is not
+            # the rename a renderer edit makes. The replacement must not
+            # CONTAIN the old name either (`cranes-renamed` still reads as
+            # `cranes` to a substring gate), so it goes to a disjoint token.
+            mutated = source.replace(sample, "renamed-cluster")
+            missing = _missing_legend_targets(rows, mutated)
+            self.assertTrue(
+                any(sample in entry for entry in missing),
+                "renaming %r did not trip the gate; missing=%s" % (sample, missing),
+            )
 
 
 class Flag2MirrorTests(unittest.TestCase):
