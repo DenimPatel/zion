@@ -389,6 +389,33 @@ def _write(path: str, data: bytes) -> int:
     return len(data)
 
 
+def _write_owner_only(path: str, data: bytes) -> int:
+    """Write `data` at `path` with owner-only (0o600) permissions.
+
+    For the two name tables -- ``ext.bin`` (the always-plaintext extension
+    table) and ``strings.bin`` (every repository name and text, encrypted or
+    not) -- which a world-readable mode on a shared machine would disclose to
+    every local user: the very table ``--encrypt`` exists to withhold. Created
+    with ``os.open(..., 0o600)`` so there is no open-then-chmod window in
+    which the file exists world-readable under a permissive umask (the newly
+    created mode is intersected with ``~umask``, so owner-only survives any
+    umask). A rebuild over a pre-existing file keeps that file's mode under
+    ``O_TRUNC``, so the fd is also ``fchmod``ed to tighten a previously
+    world-readable table. On platforms without ``fchmod`` (Windows) the file
+    is still written, with whatever mode the platform gives it.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as fh:
+            fh.write(data)
+    finally:
+        os.close(fd)
+    return len(data)
+
+
 def _json(data) -> bytes:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -3033,7 +3060,7 @@ def emit_city(
     # Always plaintext, regardless of --encrypt: an extension is not a
     # filename, so withholding it behind the vault would disable ext: filters
     # in a locked city for no privacy gained.
-    bytes_written += _write(os.path.join(out_dir, "ext.bin"), ext_strings.to_bytes())
+    bytes_written += _write_owner_only(os.path.join(out_dir, "ext.bin"), ext_strings.to_bytes())
 
     # ---- floor detail ----
     #
@@ -3079,7 +3106,10 @@ def emit_city(
         crypto_seconds = _time.time() - started
 
     for path, data, _needs, _record_id in writes:
-        bytes_written += _write(os.path.join(out_dir, path), data)
+        if path == "strings.bin":
+            bytes_written += _write_owner_only(os.path.join(out_dir, path), data)
+        else:
+            bytes_written += _write(os.path.join(out_dir, path), data)
 
     # ---- finish the manifest: measured caps + finished string table ----
     #

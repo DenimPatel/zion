@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import random
+import stat
 import subprocess
+import sys
 import unittest
 
 from support import (
@@ -3474,6 +3476,85 @@ def _rel_of(result, rel: str) -> int:
 
 def _cell(rows, columns, building_id: int, name: str):
     return next(row[columns[name]] for row in rows if row[columns["id"]] == building_id)
+
+
+def _mode(path: str) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def _default_mode(control: str) -> int:
+    """The mode a plain ``open(path, "wb")`` yields in the same directory.
+
+    The comparator for "every other emitted file is untouched": a freshly
+    created normal file under the ambient umask, not a literal 0o664 that a
+    different host's umask would falsify.
+    """
+    probe = os.path.join(os.path.dirname(control), ".mode-probe")
+    with open(probe, "wb") as fh:
+        fh.write(b"")
+    try:
+        return _mode(probe)
+    finally:
+        os.unlink(probe)
+
+
+@unittest.skipIf(os.name == "nt" or not hasattr(os, "fchmod"), "POSIX file modes only")
+class SecretArtifactModeTests(TempRepoCase):
+    """`ext.bin` and `strings.bin` are the name tables: owner-only, always.
+
+    `ext.bin` is plaintext even in a locked city (extensions, by design) and
+    `strings.bin` holds every repository name and text -- the table
+    `--encrypt` withholds -- so both are created 0o600 and a rebuild tightens
+    a leftover world-readable copy. Every other emitted file keeps the
+    default mode this build inherited.
+    """
+
+    SECRET = ("ext.bin", "strings.bin")
+
+    def _built(self, name: str, encrypt: bool):
+        repo = _carry_repo(self.scratch(name))
+        return self.build_city(
+            repo,
+            district_depth=1,
+            out_dir=os.path.join(self._tmp, name),
+            encrypt=encrypt,
+            passphrase="correct horse battery staple" if encrypt else None,
+        )[2]
+
+    def test_both_name_tables_are_owner_only_in_a_plain_build(self):
+        result = self._built("plain-mode", encrypt=False)
+        for name in self.SECRET:
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), 0o600, name)
+
+    def test_both_name_tables_are_owner_only_in_an_encrypted_build(self):
+        result = self._built("locked-mode", encrypt=True)
+        for name in self.SECRET:
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), 0o600, name)
+
+    def test_no_other_emitted_file_is_restricted(self):
+        result = self._built("controls-mode", encrypt=False)
+        control = os.path.join(result.out_dir, "city.json")
+        expected = _default_mode(control)
+        for name in ("city.json", "index.json"):
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), expected, name)
+        for chunk in sorted(os.listdir(os.path.join(result.out_dir, "d"))):
+            self.assertEqual(
+                _mode(os.path.join(result.out_dir, "d", chunk)), expected, chunk
+            )
+
+    def test_a_rebuild_tightens_a_world_readable_leftover(self):
+        result = self._built("tighten-mode", encrypt=False)
+        for name in self.SECRET:
+            os.chmod(os.path.join(result.out_dir, name), 0o644)
+        repo = _carry_repo(self.scratch("tighten-repo"))
+        self.build_city(
+            repo,
+            district_depth=1,
+            out_dir=result.out_dir,
+            encrypt=False,
+        )
+        for name in self.SECRET:
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), 0o600, name)
 
 
 if __name__ == "__main__":
