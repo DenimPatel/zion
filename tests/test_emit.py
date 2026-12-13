@@ -96,6 +96,37 @@ def _carry_repo(repo: str) -> str:
     return repo
 
 
+def _coverage_repo(repo: str) -> str:
+    """A hand-counted city for `testCoverage` (#43): three source districts over
+    one test folder, every population known before the build runs.
+
+    `lib` holds three Python sources and `tests/test_service.py` imports
+    exactly one of them (`lib/linked.py`), so `lib` is `1/3` tested. `quiet`
+    holds two Python sources nothing names, so it is Python-measured at `0/2`
+    -- a real finding. `ui` holds four JavaScript sources while no test file
+    in the repo is JavaScript, so `ui` is a resolver limit, never measured.
+    `tests` holds only a test, so it has no source at all. Nothing is
+    committed after the initial commit: with one date the history-derived
+    flags degenerate, but `flags.tests` is a resolver fact and stays on.
+    """
+    _init(repo)
+    _write(repo, "lib/linked.py", "def serve():\n    return 1\n")
+    _write(repo, "lib/billing.py", "def charge():\n    return 2\n")
+    _write(repo, "lib/cart.py", "def total():\n    return 3\n")
+    _write(repo, "quiet/alpha.py", "def alpha():\n    return 1\n")
+    _write(repo, "quiet/beta.py", "def beta():\n    return 2\n")
+    _write(repo, "ui/view.js", "export function view() {\n  return 1;\n}\n")
+    _write(repo, "ui/panel.js", "export function panel() {\n  return 2;\n}\n")
+    _write(repo, "ui/grid.js", "export function grid() {\n  return 3;\n}\n")
+    _write(repo, "ui/table.js", "export function table() {\n  return 4;\n}\n")
+    _write(
+        repo, "tests/test_service.py",
+        "from lib.linked import serve\n\n\ndef test_serve():\n    assert serve() == 1\n",
+    )
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+    return repo
+
+
 def _structure_repo(repo: str) -> str:
     """`pkg` imports only itself; `left` and `right` import only each other."""
     _init(repo)
@@ -181,8 +212,12 @@ class SingleBuildTests(TempRepoCase):
     # district_depth=1. Re-pinned deliberately in #166: 9 legend descriptions
     # + 2 flags.notes population sentences + stringTable.bytes only (proven
     # by substitution back to the pre-#166 digest); no number moved.
+    # Re-pinned deliberately in #43: district `testCoverage` payloads plus the
+    # `untested` legend sentence only (proven by strip-and-compare against a
+    # base build: head minus those two edits digests to the pre-#43 value);
+    # no geometry, index or string-table byte moved.
     FIXTURE_MANIFEST_DIGEST = (
-        "cee83c3866f45b228dcfeb78914de4ef77206132d3bb4a4c3c2e59363f7a18cb"
+        "a03f08744b8ac8140f071a59517f17568d820cc43b84ee99b3323ed814311088"
     )
 
     @staticmethod
@@ -2640,6 +2675,101 @@ class ManifestExtensionTests(TempRepoCase):
             self.assertTrue(
                 district["cohesion"] == -1.0 or 0.0 <= district["cohesion"] <= 1.0, district["key"]
             )
+
+    def _district_coverage(self, result, key: str):
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        return next(d["testCoverage"] for d in result.manifest["districts"] if strings[d["key"]] == key)
+
+    def test_district_test_coverage_ships_the_measured_ratio_and_counts(self):
+        """#43 / Z-235: `lib` is hand-counted -- three Python sources, one
+        linked by import -- so the manifest row is `tested 1 / source 3`,
+        `ratio 0.3333`, verdict `linked`, never a bare `tested: 1`."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        self.assertEqual(
+            self._district_coverage(result, "lib"),
+            {
+                "source": 3, "tested": 1, "untested": 2,
+                "ratio": 0.3333, "untestedShare": 0.6667,
+                "linkable": True, "measured": True, "verdict": "linked",
+            },
+        )
+
+    def test_a_district_with_no_source_is_not_reported_as_untested(self):
+        """#43 criterion 1, named by the issue: the `tests` folder holds a
+        test and no source, so it is `no-source` at `ratio -1.0` with an
+        empty population -- never `0` tested of something, never all-untested."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        self.assertEqual(
+            self._district_coverage(result, "tests"),
+            {
+                "source": 0, "tested": 0, "untested": 0,
+                "ratio": -1.0, "untestedShare": -1.0,
+                "linkable": False, "measured": False, "verdict": "no-source",
+            },
+        )
+
+    def test_a_district_with_measured_zero_still_reports_zero(self):
+        """Caps philosophy, the other half: `quiet` is measured -- Python
+        tests exist in this repo and none linked -- so `0.0` is a finding,
+        not a refusal. `-1.0` is reserved for never-measured."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        got = self._district_coverage(result, "quiet")
+        self.assertEqual(
+            got,
+            {
+                "source": 2, "tested": 0, "untested": 2,
+                "ratio": 0.0, "untestedShare": 1.0,
+                "linkable": True, "measured": True, "verdict": "unlinked",
+            },
+        )
+
+    def test_district_test_coverage_distinguishes_no_test_could_link(self):
+        """#43 / Z-235: `ui` is JavaScript and no JavaScript test exists
+        anywhere, so its ratio refuses (`-1.0`, `measured False`) while its
+        population still ships -- `source 4`, `untested 4` -- and the
+        `untested` legend row names this case instead of letting it read
+        as a coverage finding."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        got = self._district_coverage(result, "ui")
+        self.assertEqual(
+            got,
+            {
+                "source": 4, "tested": 0, "untested": 4,
+                "ratio": -1.0, "untestedShare": -1.0,
+                "linkable": False, "measured": False, "verdict": "no-test-could-link",
+            },
+        )
+        legend = {row["id"]: row for row in result.manifest["legend"]}
+        self.assertIn("no-test-could-link", legend["untested"]["description"])
+
+    def test_district_test_coverage_refuses_when_no_test_links_anywhere(self):
+        """The degenerate whole-repository case: a test file that links to
+        nothing turns `flags.tests` off, and every source district ships
+        `not-measured` at `-1.0` rather than a column of zeroes. The
+        `tests` folder itself stays `no-source` -- the population check
+        runs before the gate, as `testmap._coverage` orders it."""
+        repo = self.scratch()
+        _init(repo)
+        _write(repo, "lib/thing.py", "def go():\n    return 1\n")
+        _write(repo, "lib/other.py", "def stop():\n    return 2\n")
+        _write(repo, "tests/test_nothing.py", "def test_x():\n    assert True\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, result = self.build_city(repo, district_depth=1)
+        self.assertFalse(analysis.flags.tests)
+        lib = self._district_coverage(result, "lib")
+        self.assertEqual((lib["source"], lib["tested"], lib["untested"]), (2, 0, 2))
+        self.assertEqual(lib["verdict"], "not-measured")
+        self.assertEqual(lib["ratio"], -1.0)
+        self.assertFalse(lib["measured"])
+        self.assertEqual(self._district_coverage(result, "tests")["verdict"], "no-source")
 
     def test_street_names_pair_two_districts_without_touching_the_streets(self):
         _analysis, _layout, result = self.build_city(

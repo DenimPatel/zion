@@ -3,7 +3,7 @@
 **Date:** 2026-09-30 · **Supersedes:** `docs/FEATURE_IMPROVEMENTS.md` for everything that is not already shipped · **Baseline** (before the improvement programme, and still the right description of generation one): `python3 -m unittest discover -s tests -p 'test_*.py'` = **307 tests, all green, ~89 s**; the in-page self-test = **117/117, `complete=true`, `ok=true`** on a plain build of this repository; `LEGEND_SPEC` = 52 rows, `FLAG_*` = 31 bits, `FLAG2_*` = 3 bits, `INDEX_COLUMNS` = 33 of which the first 21 are frozen. *(historical snapshot, 2026-09-30, generation one)*
 
 **As of this revision** (the programme's own outcome, re-derived from the tree):
-**897 tests in 28 modules**, all green; the in-page self-test = **159 steps on a
+**902 tests in 28 modules**, all green; the in-page self-test = **159 steps on a
 plain city and 168 with `&rawkey=`**, `complete=true`, `ok=true`; `LEGEND_SPEC` =
 **53** rows (the `import_depth` row landed), `FLAG_*` = 31 bits, `FLAG2_*` =
 3 bits, `INDEX_COLUMNS` = **34** of which the first 21 are frozen (`zombie` and
@@ -33,8 +33,8 @@ its own Acceptance names is present in the tree, and the item says which one.
 
 | | items | |
 |---|---|---|
-| `done` — its named acceptance is present in the tree | **40** | Z-201, Z-205, Z-207–Z-210, Z-212–Z-213, Z-218–Z-221, Z-223–Z-225, Z-227, Z-233, Z-236, Z-240, Z-246–Z-247, Z-250, Z-254–Z-256, Z-271, Z-273, Z-290, Z-295, Z-297, Z-313–Z-316, Z-318–Z-320, Z-324–Z-326 |
-| `todo` | **93** | the rest |
+| `done` — its named acceptance is present in the tree | **41** | Z-201, Z-205, Z-207–Z-210, Z-212–Z-213, Z-218–Z-221, Z-223–Z-225, Z-227, Z-233, Z-235, Z-236, Z-240, Z-246–Z-247, Z-250, Z-254–Z-256, Z-271, Z-273, Z-290, Z-295, Z-297, Z-313–Z-316, Z-318–Z-320, Z-324–Z-326 |
+| `todo` | **92** | the rest |
 
 **That table is a floor, not a total, and the direction of the error is known.** An item is credited only
 when the test or `check()` *its own Acceptance names* exists. Several owners wrote better tests under
@@ -44,7 +44,7 @@ Acceptance fields predicted. So the real number of items that have been worked o
 I have left the rest at `todo` rather than claim work I cannot point at by name. **A `todo` here means
 "this item's stated acceptance is not in the tree", which is not the same as "not attempted".**
 
-Two measured numbers behind it. The suite went from **307 tests to 897**, and the in-page self-test
+Two measured numbers behind it. The suite went from **307 tests to 902**, and the in-page self-test
 from **117 to 159** steps, both green — 557 and 40 more than the baseline, which is the honest
 measure of how much of this landed. And of the self-test checks and Python tests this file names as
 acceptance across all 133 items, a large majority **do not exist yet**.
@@ -69,7 +69,7 @@ Nothing here was committed. Every change is in the working tree.
 
 | | before | after |
 |---|---|---|
-| Python tests | 307 in 16 modules | **897 in 28 modules**, all green |
+| Python tests | 307 in 16 modules | **902 in 28 modules**, all green |
 | in-page self-test steps (plain city) | 117 | **159** (`complete=true`, `ok=true`) |
 | `LEGEND_SPEC` rows | 52 | **53** (`import_depth`) |
 | `INDEX_COLUMNS` | 33 | **34** (`zombie`, `ageImpact` appended; the first 21 still frozen) |
@@ -249,7 +249,7 @@ Every item below is judged against that sentence.
 | HUD / accessibility | 2 | tablist, four modal surfaces, `aria-live`, `prefers-reduced-motion`, focus-visible, minimap keyboard | the whole report lives in one `<canvas>` with no role, no accessible name and no text digest, so assistive technology reaches the guide, the inspector and the palette but never the city — Z-311. **Since fixed:** the canvas has `role="img"`, an `aria-label` and a visually-hidden description, the focus ring is blanket, there is a `max-width: 900px` breakpoint, and six checks pin it |
 | self-test harness | 3 | `check()` steps, `ZION_SELFTEST {…}` in `<pre id="selftest">`, `bounded()`, `selfTestProgress.complete`, `stoppedAt` | the harness's own failure modes are untested, and the documented total is stated four times in three incompatible ways — Z-327, Z-211, Z-331 |
 | CLI | 2 | `stats`, `build`, `serve`, `report`, `bench generate`; `--fail-on` | `bench run` is advertised and does not exist; `build` and `serve` default to two different directories; `serve` ignores the build's exit code — Z-325, Z-319, Z-318, Z-321. **Since fixed:** `bench` takes `generate` only, `build` and `serve` share `cache_dir_for`, and `selftest` is a sixth subcommand |
-| tests | 3 | 307 stdlib tests in 16 modules, ~89 s, all green | `stats`, `serve`, `bench`, `--baseline FILE` and the `--encrypt` branches have no test at all — Z-324, Z-325, Z-326. **Since fixed:** 897 tests in 28 modules |
+| tests | 3 | 307 stdlib tests in 16 modules, ~89 s, all green | `stats`, `serve`, `bench`, `--baseline FILE` and the `--encrypt` branches have no test at all — Z-324, Z-325, Z-326. **Since fixed:** 902 tests in 28 modules |
 | docs | 2 | README, CLAUDE.md, `docs/FEATURE_IMPROVEMENTS.md`, `docs/VISUALIZATION_ROADMAP.md`, `bench/results.md`, `vendor/PROVENANCE.md` | the published counts and line references do not match the tree, and nothing checks them — Z-211, Z-331, Z-332. **Partly fixed:** the self-test figures are now gated by `zion.py selftest --check`; the rest of the counts are not |
 | CI | 1 | one workflow, `pages-vllm.yml`, which builds a demo city and deploys it | no test job, no self-test job, no mirror job, no lint, no matrix — Z-330 |
 
@@ -620,11 +620,11 @@ Numbers the analyzer already has enough of to compute but does not, computes and
 - **Deepens:** Seventy per cent of this repository is JavaScript and not one of its files has a linked test — is that a coverage finding or a resolver finding?
 - **Analogy:** A quarter of the city with no fire station on its map, and no note saying the brigade was never sent.
 - **Where:** `analyzer/testmap.py:181` `flags.tests` is one repository-wide boolean, so a district with no tests and a district with no tests *resolvable* are the same flag · `analyzer/report.py:140` the per-district `"tested": "20/53"` string already computes exactly the ratio that reaches no legend, no index column and no filter word · `analyzer/testmap.py:189` `untested_risk` is a three-way conjunction (hotspot, oversized or downtown), so a district of ordinary untested files never appears on any surface · measured here: 30 JavaScript sources across `viewer/js` and `viewer/js/parts`, **0** with a linked test, holding 47,972 of the repository's 65,735 logical lines
-- **Contract:** `districts[].testRatio` and `districts[].untestedShare`, plus a `LEGEND_SPEC` `untested` row description sentence that distinguishes "no test links here" from "no test could be linked here".
+- **Contract:** `districts[].testCoverage` — the `testmap.district_test_coverage` row for the district, shipped as `{source, tested, untested, ratio, untestedShare, linkable, measured, verdict}` with `ratio`/`untestedShare` at `-1.0` wherever the verdict is not `linked`/`unlinked` — plus a `LEGEND_SPEC` `untested` row description sentence that distinguishes "no test links here" from "no test could be linked here". No index column: coverage is a per-district measurement, and `INDEX_COLUMNS` is the per-building query table.
 - **Size:** M
-- **Risk:** *Degeneration rules in `metrics.py` must stay in sync with what `layout.py`/the viewer actually disable* — the `untested` row rides `enable_map["tests"]`, so the new fields must appear in `_district_extras` on the same side of that gate as the rest of the tests layer, or a degenerate repository advertises a ratio it did not measure.
-- **Acceptance:** `tests/test_trade_and_clones.py::NotSourceTests::test_district_test_ratio_distinguishes_no_tests_from_no_links` builds a district with tests that link and one with tests that cannot, asserts the ratios differ and the legend names both.
-- **Status:** `todo`
+- **Risk:** *Degeneration rules in `metrics.py` must stay in sync with what `layout.py`/the viewer actually disable* — the `untested` row rides `enable_map["tests"]`, so the new field ships on the same side of that gate as the rest of the tests layer: a district the `flags.tests` gate left unmeasured ships `verdict: "not-measured"` at `ratio -1.0`, never a column of unmeasured zeroes, so the field is present on every district while its measurement still refuses. A measured `0.0` is a finding; `-1.0` is never-measured, the same sentinel discipline as `cohesion` and `ageImpact`.
+- **Acceptance:** `tests/test_emit.py::ManifestExtensionTests::test_district_test_coverage_distinguishes_no_test_could_link` builds a district with tests that link and one with tests that cannot, asserts the ratios differ and the legend names both.
+- **Status:** `done` — acceptance present: test test_district_test_coverage_distinguishes_no_test_could_link — its named acceptance is present: test test_district_test_coverage_distinguishes_no_test_could_link
 
 ### Z-236 — Old *and* central is a different finding from old, or from central
 - **Deepens:** This file is nine years old, everything imports it, and nobody has touched it since — why is it neither in the zombie list nor a hotspot?
@@ -1808,13 +1808,13 @@ Verification: `python3 -m unittest discover -s tests -p 'test_*.py'` then `node 
 
 Three gates, in this order. A wave is not done until all three are green.
 
-### 4.1 The Python suite — 897 tests, currently all green
+### 4.1 The Python suite — 902 tests, currently all green
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-That is the whole suite: **897 tests across 28 modules, all green on the unmodified tree at the date in the header.**
+That is the whole suite: **902 tests across 28 modules, all green on the unmodified tree at the date in the header.**
 
 Single module:
 
