@@ -1,0 +1,59 @@
+name: Bug report
+description: Something Zion does is wrong
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Exact commands you ran. Do not paste a private repository — shrink it to a minimal public or synthetic repo shape (a few folders/files) that shows the same thing.
+      placeholder: |
+        1. python3 zion.py build /path/to/repo -o /tmp/city
+        2. python3 zion.py stats /path/to/repo
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      placeholder: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include the command's exit code and any output. For viewer problems, attach screenshots at 1280px and 390px widths if you can.
+      placeholder: |
+        exit code: ...
+        output: ...
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Zion commit
+      description: The commit you built from (`git rev-parse --short HEAD` in the Zion checkout). There is no `--version` flag.
+      placeholder: e.g. f92edbc
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      placeholder: output of `python3 --version`
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: Minimal repo shape
+      description: The smallest folder/file shape that reproduces it. No private repositories, no secrets, no absolute paths from your machine.
+      placeholder: |
+        repo/
+          alpha/main.py
+          beta/data.csv
+    validations:
+      required: false

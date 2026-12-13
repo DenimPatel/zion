@@ -1753,6 +1753,32 @@ class SelftestRecipeTests(unittest.TestCase):
                     "%s never says a truncated --dump-dom run is not a pass" % name,
                 )
 
+    def test_verify_city_flags_are_documented_in_both_documents(self):
+        """#105: every flag the harness parser accepts is named in CLAUDE.md
+        (and README.md), derived from the source rather than typed twice."""
+        source = _read(os.path.join("tools", "verify_city.mjs"))
+        flags = sorted(set(re.findall(r"(?:arg|has)\('([a-z-]+)'", source)))
+        self.assertTrue(flags, "no verify_city flags parsed -- the extraction changed shape")
+        for name in DOC_FILES:
+            text = _read(name)
+            for flag in flags:
+                with self.subTest(document=name, flag=flag):
+                    self.assertIn(
+                        "--" + flag,
+                        text,
+                        "%s does not document verify_city flag --%s" % (name, flag),
+                    )
+        # The exit condition, as implemented: a console error inside a
+        # state's window reds that state; one outside every window does not
+        # by itself fail the run (verify_city.mjs slices consoleBuf per state).
+        claude = _read("CLAUDE.md")
+        self.assertIn("inside a", claude)
+        self.assertRegex(
+            claude,
+            r"outside every (state )?window",
+            "CLAUDE.md does not state the outside-window exit condition",
+        )
+
 
 class RepoPresentationTests(unittest.TestCase):
     """The language bar and the header badges, held to the tree (#147).
@@ -1968,6 +1994,289 @@ class StaleClaimTests(unittest.TestCase):
                ", ".join(sorted(documented - rendered)) or "none"),
         )
         self.assertEqual(e_rows, 1, "`E` has %d rows in the key table; index.html renders it once" % e_rows)
+
+
+class AgentsPointerTests(unittest.TestCase):
+    """``AGENTS.md`` is a thin pointer at ``CLAUDE.md``, never a copy (#146).
+
+    Agents look for ``AGENTS.md`` first; copying ``CLAUDE.md`` into it would
+    guarantee the drift the figure gates exist to prevent.  So the file must
+    exist, name ``CLAUDE.md`` as authoritative, and carry no digit-bearing
+    count claim that can rot: no suite size, no self-test total, no legend
+    row count.  A bare ``\\d+`` ban would be wrong -- it would forbid the
+    Python floor (``3.9``), edition markers (``§5``) and section-style
+    references a pointer legitimately carries -- so only count-claim
+    shapes are forbidden, each named by the noun it counts.  Word numbers
+    (``three`` tiers) are not banned: the invariant list keeps them in
+    words, matching how CLAUDE.md spells that tier count, and a word count
+    cannot be confused with the typed figures the gates hold.
+    """
+
+    AGENTS = "AGENTS.md"
+
+    # Count-claim shapes, noun by noun.  Versions (``3.9``), section refs
+    # (``§5``, ``section 5``) and prose numbers stay allowed; a digit next
+    # to one of these nouns is a duplicated figure that can rot.
+    COUNT_CLAIMS = (
+        r"\b\d[\d,]*\s+(?:tests?\b|modules?\b|checks?\b|results?\b|steps?\b|rows?\b|"
+        r"columns?\b|call sites?\b|distinct\b)",
+        r"\b\d[\d,]*\s+`?LEGEND_SPEC`?",
+        r"`LEGEND_SPEC`\s+is\s+\d+",
+        r"\b\d[\d,]*\s+tiers?\b",
+        r"\b\d+(?:\.\d+)?\s*(?:s|ms|m|km)\b\s*$",
+    )
+
+    def _agents(self):
+        with self.subTest(check="AGENTS.md exists"):
+            self.assertTrue(
+                os.path.exists(os.path.join(ROOT, self.AGENTS)),
+                "AGENTS.md is absent, so an agent that looks for it first never finds "
+                "CLAUDE.md's invariants",
+            )
+        return _read(self.AGENTS)
+
+    def test_agents_pointer_names_claude_as_authoritative(self):
+        text = self._agents()
+        self.assertIn("CLAUDE.md", text, "AGENTS.md never names the document it points at")
+        self.assertRegex(
+            text,
+            r"CLAUDE\.md[^.\n]{0,120}authoritative",
+            "AGENTS.md never says CLAUDE.md is authoritative",
+        )
+        self.assertRegex(
+            text,
+            r"must be read first|read first|must-read-first",
+            "AGENTS.md never says CLAUDE.md must be read first",
+        )
+        self.assertRegex(
+            text,
+            r"`?Key invariants[^`\n]*`?|## Key invariants",
+            "AGENTS.md points at no CLAUDE.md invariants section",
+        )
+
+    def test_agents_pointer_has_no_rotting_count_claims(self):
+        text = self._agents()
+        for pattern in self.COUNT_CLAIMS:
+            with self.subTest(pattern=pattern):
+                self.assertNotRegex(
+                    text,
+                    pattern,
+                    "AGENTS.md carries a digit-bearing count claim (%r); the pointer "
+                    "exists so figures live only where the gates hold them" % pattern,
+                )
+        # The specific stale figures the issue names, in any grouping --
+        # even without their nouns, four digits are never a pointer.
+        for figure in ("571", "153", "161", "53"):
+            with self.subTest(figure=figure):
+                self.assertNotIn(
+                    figure,
+                    text,
+                    "AGENTS.md repeats the %s figure; it must point, not copy" % figure,
+                )
+
+    def test_claude_notes_that_agents_points_at_it(self):
+        text = _read("CLAUDE.md")
+        self.assertIn(
+            "AGENTS.md",
+            text,
+            "CLAUDE.md never notes that AGENTS.md points at it, so the pair looks "
+            "accidental",
+        )
+        self.assertRegex(
+            text,
+            r"AGENTS\.md[^.\n]{0,80}points at",
+            "CLAUDE.md's mention of AGENTS.md does not say it points at CLAUDE.md",
+        )
+
+
+class MediaScreenshotTests(unittest.TestCase):
+    """The lightweight docs screenshot and the untouched heroes (#149).
+
+    ``docs/media/`` holds the one current-UI screenshot a reader can load
+    quickly (at most 300 KB, every file in it), and the README must show it.
+    The hero pair at the repository root is owner-owned (checklist #10):
+    this landed adding files beside it, never replacing it, so the pair is
+    held byte-identical to the base it landed on. The diff half skips --
+    by name, never silently -- where the checkout has no usable git
+    history for that base (a shallow CI checkout cannot diff against a
+    commit it does not have, and a diff against nothing proves nothing);
+    the size gate runs unconditionally everywhere.
+    """
+
+    # The base the hero pair is held to. Bump only when the owner's
+    # checklist (#10) decides the heroes' fate.
+    HERO_BASE = "82a9bd2"
+    MAX_BYTES = 307200  # 300 KB
+
+    def _media_files(self):
+        media = os.path.join(ROOT, "docs", "media")
+        if not os.path.isdir(media):
+            return []
+        return sorted(
+            os.path.relpath(os.path.join(media, name), ROOT)
+            for name in os.listdir(media)
+            if os.path.isfile(os.path.join(media, name))
+        )
+
+    def test_every_media_file_is_a_lightweight_screenshot_the_readme_shows(self):
+        files = self._media_files()
+        self.assertTrue(files, "docs/media/ holds no screenshot -- #149 added none")
+        readme = _read("README.md")
+        for rel in files:
+            with self.subTest(file=rel):
+                size = os.path.getsize(os.path.join(ROOT, rel))
+                self.assertLessEqual(
+                    size, self.MAX_BYTES,
+                    "%s is %d bytes; the ceiling is %d (300 KB)" % (rel, size, self.MAX_BYTES),
+                )
+                self.assertIn(
+                    os.path.basename(rel), readme,
+                    "README.md never references %s" % rel,
+                )
+
+    def test_the_hero_pair_is_byte_identical_to_the_base(self):
+        import subprocess
+
+        def git(*argv):
+            return subprocess.run(["git", *argv], cwd=ROOT, capture_output=True, timeout=60)
+
+        probe = git("rev-parse", "--is-inside-work-tree")
+        if probe.returncode != 0 or probe.stdout.strip() != b"true":
+            self.skipTest("not a git work tree -- the hero byte-identity gate has no base to diff against")
+        base = git("cat-file", "-e", self.HERO_BASE + "^{commit}")
+        if base.returncode != 0:
+            self.skipTest(
+                "%s is not in this checkout's history (shallow?) -- hero diff unavailable" % self.HERO_BASE
+            )
+        diff = git("diff", self.HERO_BASE, "--", "sample-zion.gif", "sample-zion.png")
+        self.assertEqual(
+            diff.returncode, 0,
+            "git diff against %s failed: %s" % (self.HERO_BASE, diff.stderr.decode("utf-8", "replace")),
+        )
+        self.assertEqual(
+            diff.stdout, b"",
+            "the hero pair changed against %s -- owner checklist #10 owns that decision" % self.HERO_BASE,
+        )
+
+
+class CommunityTemplatesTests(unittest.TestCase):
+    """The .github issue/PR templates, held to the real evidence rule (#148).
+
+    The templates require exactly the evidence the loop already counts
+    (CLAUDE.md / improve.md §5): commands with exit codes,
+    ``selftest --check``, plain + ``--encrypt`` builds with the leak
+    probe when emit/crypto is touched, and screenshots at 1280/390 when
+    the viewer is touched.  They carry no test-count or self-test
+    figures, because those figures drift (issue criterion 3) -- the
+    templates say "the derived total", never a number.  SECURITY.md
+    (#169, needs-human) and CONTRIBUTING.md (#113) are deliberately
+    absent and deliberately unpinned: pinning their absence here would
+    fight the issues that own them.
+    """
+
+    TEMPLATES = os.path.join(ROOT, ".github", "ISSUE_TEMPLATE")
+    PR_TEMPLATE = os.path.join(ROOT, ".github", "PULL_REQUEST_TEMPLATE.md")
+
+    def _template(self, name):
+        path = os.path.join(self.TEMPLATES, name)
+        self.assertTrue(os.path.exists(path), "%s is absent -- #148 adds it" % path)
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def _pr_template(self):
+        self.assertTrue(
+            os.path.exists(self.PR_TEMPLATE),
+            "%s is absent -- #148 adds it" % self.PR_TEMPLATE,
+        )
+        with open(self.PR_TEMPLATE, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_bug_and_feature_templates_exist_with_front_matter(self):
+        # YAML issue forms carry their spec as top-level keys (name/
+        # description/title/labels/body); the `---` front-matter block with
+        # `about:` is the Markdown form's shape, which these are not --
+        # asserting it would pin the wrong file format.
+        for name, keys in (
+            ("bug_report.yml", ("name:", "description:", "title:", "labels:", "body:")),
+            ("feature_request.yml", ("name:", "description:", "title:", "labels:", "body:")),
+        ):
+            with self.subTest(template=name):
+                text = self._template(name)
+                for key in keys:
+                    with self.subTest(key=key):
+                        self.assertTrue(
+                            any(line.startswith(key) for line in text.splitlines()),
+                            "%s lacks the top-level %s key" % (name, key),
+                        )
+
+    def test_config_disables_blank_issues_and_links_only_real_pages(self):
+        text = self._template("config.yml")
+        self.assertIn("blank_issues_enabled: false", text)
+        self.assertIn("contact_links:", text)
+        for url in re.findall(r"https?://\S+", text):
+            self.assertIn(
+                url.rstrip(".,)\"'"),
+                (
+                    "https://denimpatel.github.io/zion/",
+                    "https://github.com/DenimPatel/zion/blob/main/CLAUDE.md",
+                    "https://github.com/DenimPatel/zion/blob/main/README.md",
+                ),
+                "config.yml links %s, which is not a page this repo serves" % url,
+            )
+
+    def test_the_pr_template_requires_the_section_5_evidence(self):
+        text = self._pr_template()
+        for token in (
+            "Refs #",
+            "exit code",
+            "selftest --check",
+            "--encrypt",
+            "leak probe",
+            "verify_city",
+            "1280",
+            "390",
+            "vendor/",
+            "generated",
+            "sync_doc_numbers",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
+
+    def test_the_issue_templates_ask_for_the_real_fields(self):
+        bug = self._template("bug_report.yml")
+        for token in (
+            "Expected behaviour",
+            "Actual behaviour",
+            "commit",
+            "python3 --version",
+            "minimal",
+            "exit code",
+        ):
+            with self.subTest(template="bug_report.yml", token=token):
+                self.assertIn(token, bug)
+        feature = self._template("feature_request.yml")
+        for token in (
+            "Problem",
+            "Proposed behaviour",
+            "roadmap",
+            "Acceptance",
+        ):
+            with self.subTest(template="feature_request.yml", token=token):
+                self.assertIn(token, feature)
+
+    def test_no_template_states_a_suite_or_selftest_figure(self):
+        texts = {
+            "bug_report.yml": self._template("bug_report.yml"),
+            "feature_request.yml": self._template("feature_request.yml"),
+            "config.yml": self._template("config.yml"),
+            "PULL_REQUEST_TEMPLATE.md": self._pr_template(),
+        }
+        for name, text in texts.items():
+            with self.subTest(template=name):
+                self.assertIsNone(
+                    re.search(r"\b\d[\d,]*\s+(?:tests|modules|steps|results)\b", text),
+                    "%s states a drifting figure; say 'derived' instead" % name,
+                )
 
 
 if __name__ == "__main__":

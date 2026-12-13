@@ -391,6 +391,187 @@ class MarkupTests(unittest.TestCase):
         self.assertIn("makeThing", names)
         self.assertIn("describe", names)
 
+    def test_inline_script_floors_keep_complexity_and_entrypoint(self):
+        """#42 / Z-248: an inline `<script>` floor keeps every field.
+
+        Hand table.  The script body is ``"\\n" + script`` (the `<script>` tag
+        ends in a newline on page line 3, so body line 1 is page line 4 and
+        the lift offset is 2, because `parse_html` numbers the body from the
+        line the body starts on less one):
+
+        ====================  =====  =====  ====  =====  ============  ======
+        floor                 page   end    loc   depth  complexity    entry
+        ====================  =====  =====  ====  =====  ============  ======
+        ``Title`` heading     2      2      1     0      0 (heading)   False
+        ``f``                 4      9      6     0      2: two `if`   False
+        ``main``              10     15     6     0      2: `for`+`if` True
+        ====================  =====  =====  ====  =====  ============  ======
+
+        Complexity is `brace._complexity_of_lines`: keywords ``if|for|
+        foreach|while|catch|case`` plus operators ``&&``/``||``/``??`` over
+        the masked span.  ``f`` has exactly two `if`s and no operator;
+        ``main`` has one `for` and one `if`.  `is_entrypoint` is the brace
+        scanner's rule (name in ``("main", "run")``), so only ``main``
+        carries it.  Heading floors keep the defaults (0 / False / False):
+        nothing is invented for them.
+
+        Height invariance (rule 11): the page has 17 lines, all non-blank,
+        so ``logical_loc`` is 17 and ``height_for("html", 17)`` is
+        ``6.0 + 3.20 * sqrt(17)`` = 19.1939...  Carrying the three dropped
+        fields must not move it: `height_for` at `metrics.py:177` reads
+        only ``(language, logical_loc, rows, is_binary)``.
+        """
+        import dataclasses
+        import math
+
+        from analyzer.metrics import height_for
+        from analyzer.parse.brace import parse_brace
+
+        script_lines = [
+            "function f(a, b) {",
+            "  if (a) {",
+            "    if (b) {",
+            "    }",
+            "  }",
+            "}",
+            "function main() {",
+            "  for (let i = 0; i < 3; i++) {",
+            "    if (i > 1) {",
+            "    }",
+            "  }",
+            "}",
+        ]
+        script = "\n".join(script_lines) + "\n"
+        html = (
+            "<html><body>\n"
+            "<h1>Title</h1>\n"
+            "<script>\n"
+            + script
+            + "</script>\n"
+            "</body></html>\n"
+        )
+        result = parse_text("page.html", html)
+        by_name = {f.name: f for f in result.floors}
+        self.assertEqual(set(by_name), {"Title", "f", "main"})
+
+        inner = {f.name: f for f in parse_brace("\n" + script, "javascript").floors}
+        # Field-by-field: every field of the inner Floor is carried, with
+        # only line/end_line re-based by the lift offset (+2, see above).
+        for name in ("f", "main"):
+            lifted, source = by_name[name], inner[name]
+            for fld in dataclasses.fields(lifted):
+                expected = getattr(source, fld.name)
+                if fld.name in ("line", "end_line"):
+                    expected += 2
+                self.assertEqual(
+                    getattr(lifted, fld.name), expected,
+                    "%s.%s: lifted %r != inner %r" % (name, fld.name, getattr(lifted, fld.name), expected),
+                )
+        # The hand values, not just inner==lifted: the inner reading itself
+        # must be the table above.
+        self.assertEqual((by_name["f"].line, by_name["f"].end_line, by_name["f"].loc), (4, 9, 6))
+        self.assertEqual(by_name["f"].complexity, 2)
+        self.assertFalse(by_name["f"].is_entrypoint)
+        self.assertFalse(by_name["f"].truncated)
+        self.assertEqual((by_name["main"].line, by_name["main"].end_line, by_name["main"].loc), (10, 15, 6))
+        self.assertEqual(by_name["main"].complexity, 2)
+        self.assertTrue(by_name["main"].is_entrypoint)
+        # Heading floors are untouched by the carry.
+        self.assertEqual((by_name["Title"].complexity, by_name["Title"].is_entrypoint, by_name["Title"].truncated), (0, False, False))
+        # Height invariance: 17 non-blank lines, and height reads only them.
+        self.assertEqual(result.logical_loc, 17)
+        self.assertEqual(
+            height_for(result.language, result.logical_loc, result.rows, False),
+            6.0 + 3.20 * math.sqrt(17),
+        )
+
+    def test_inline_script_floors_keep_truncated(self):
+        """#42: a capped inline floor keeps `truncated` when lifted.
+
+        Hand table: the body is ``"\\n" + src`` where ``src`` is one
+        unclosed         ``function huge() {`` plus ``FLOOR_SPAN_CAP + 5`` tail
+        lines (2,006 lines).  The brace walk stops at line
+        ``1 + FLOOR_SPAN_CAP`` of the body-relative span, so inner ``huge``
+        is ``line 2 .. end_line 2002, loc 2001, truncated True`` (the
+        leading newline shifts every inner line by one).  The page puts the
+        body on line 3 (``<html><body>`` / ``<script>`` / body), so the
+        lift offset is 1 and the lifted floor is ``3 .. 2003`` with the
+        same ``loc`` and the same flag.  Page lines: 6 wrapper lines, of
+        which ``<script>`` shares none, so ``logical_loc`` is 2010 and the
+        carried flag does not feed height (see the sibling test).
+        """
+        huge_src = "function huge() {\n" + "  doWork();\n" * (FLOOR_SPAN_CAP + 5)
+        html = "<html><body>\n<script>\n" + huge_src + "</script>\n</body></html>\n"
+        result = parse_text("page.html", html)
+        self.assertEqual(len(result.floors), 1)
+        lifted = result.floors[0]
+        self.assertEqual(lifted.name, "huge")
+        self.assertEqual((lifted.line, lifted.end_line, lifted.loc), (3, FLOOR_SPAN_CAP + 3, FLOOR_SPAN_CAP + 1))
+        self.assertTrue(lifted.truncated)
+        self.assertEqual(result.logical_loc, 2010)
+
+    def test_html_pages_carry_debt_and_fingerprints(self):
+        """#42 / Z-248 acceptance 3: page debt and fingerprints are combined.
+
+        Hand table.  The page has 8 lines, all non-blank, so
+        ``logical_loc`` is 8.  Comments: one HTML comment (page line 2) and
+        one ``//`` comment inside the script (page line 5); `_HTML_COMMENT`
+        counts 1, so ``comment_lines``/``doc_lines`` keep their existing
+        readings (1 and 2: one prose line, `<h1>Title</h1>`, plus the
+        comment).  Debt is `scan_debt` over the whole page source: the
+        marker must be the first word after the comment opener (or carry a
+        colon), so ``<!-- TODO: trim the widget -->`` yields
+        ``(2, "TODO", "trim the widget")`` and ``// FIXME: broken`` on
+        page line 5 yields ``(5, "FIXME", "broken")``.  The script's
+        ``function f`` sits on page line 6 with one `if`, so the lifted
+        floor reads complexity 1 (carried per the sibling test).
+
+        Fingerprints: a page repeated enough to normalise -- twelve
+        ``<p>section N ...</p>`` lines plus the heading -- fingerprints
+        non-empty under the javascript keyword table (the only table an
+        HTML file can name; `html` is not in `clones.LANGUAGE_KEYWORDS`,
+        so `keywords_for("html")` returns the shared set, which the JS
+        table extends -- same hashes either way on this fixture).  A
+        three-line page fingerprints to nothing (fewer than `K_LINES`
+        normalisable lines).  At base both lists are empty because `html`
+        is not in `CODE_LANGUAGES`, so `parse_text` never scans one.
+        """
+        from analyzer.clones import fingerprint, keywords_for
+
+        html = (
+            "<html><body>\n"
+            "<!-- TODO: trim the widget -->\n"
+            "<h1>Title</h1>\n"
+            "<script>\n"
+            "// FIXME: broken\n"
+            "function f() { if (a) { return 1; } }\n"
+            "</script>\n"
+            "</body></html>\n"
+        )
+        result = parse_text("a.html", html)
+        self.assertEqual(result.logical_loc, 8)
+        self.assertEqual((result.comment_lines, result.doc_lines), (1, 2))
+        self.assertEqual(result.debt, [(2, "TODO", "trim the widget"), (5, "FIXME", "broken")])
+        self.assertEqual(result.debt_markers, 2)
+        by_name = {f.name: f for f in result.floors}
+        self.assertEqual(by_name["f"].complexity, 1)
+        self.assertEqual(by_name["f"].line, 6)
+
+        page = (
+            "<html><body>\n"
+            "<h1>Report</h1>\n"
+            + "".join(
+                "<p>section %d carries enough prose words to normalise well above the minimum length</p>\n" % i
+                for i in range(12)
+            )
+            + "</body></html>\n"
+        )
+        repeated = parse_text("b.html", page)
+        self.assertTrue(repeated.fingerprints)
+        self.assertEqual(repeated.fingerprints, fingerprint(page, keywords_for("javascript")))
+        tiny = parse_text("c.html", "<html><body>\n<h1>T</h1>\n</body></html>\n")
+        self.assertEqual(tiny.fingerprints, [])
+
     def test_html_floor_lines_are_the_page_lines(self):
         """Every floor, heading or script function, sits where it sits.
 
@@ -1151,6 +1332,128 @@ class MethodFormBacktrackingTests(unittest.TestCase):
 
         self.assertEqual([f.name for f in result.floors], ["compute"])
         self.assertLess(elapsed, self.LIMIT)
+
+
+class PureVirtualBacktrackingTests(unittest.TestCase):
+    r"""IMP-147: the pure-virtual test must not rescan to end of file per occurrence.
+
+    `_RE_PURE_VIRTUAL` used to be `\bvirtual\b[^;{]*\)\s*(?:const\s*)?=\s*0\s*;`
+    under `.search`: with no `;` or `{` after a `virtual`, the unbounded middle
+    rescanned to end of file, so k occurrences cost k-squared. The fix scans
+    each `virtual`'s segment once (see `_pure_virtual_span`), so the adversarial
+    shape has a single pass and is linear. `_abstractness` uses the scan, and
+    the old pattern object is gone -- the structural pin keeps it gone.
+
+    The scan must stay single-pass even when one terminator is absent from
+    the file (`test_semi_only_input_runs_linearly`, `test_brace_only_…`):
+    re-finding the absent terminator from every `virtual` rescans to EOF and
+    is quadratic again -- attempt 1's regression, found on verify.
+    """
+
+    ADVERSARIAL_REPS = 4000
+    LIMIT = 5.0
+
+    @staticmethod
+    def _adversarial():
+        """`virtual void f() ` x4000 + `x`: no `;`/`{` anywhere after any `virtual`.
+
+        Base pattern: ~1.6s here, 4.0x per doubling (Selector measured 3.47s on
+        nearby shapes). Post-fix this is ~0.05s end to end, so LIMIT is a ~100x
+        bound: generous enough not to flake on a slow machine, tight enough
+        that a reintroduced rescan fails (it would need ~1.6s at this size and
+        grows quadratically, so any larger input reds it harder).
+        """
+        return "virtual void f() " * PureVirtualBacktrackingTests.ADVERSARIAL_REPS + "x"
+
+    def test_no_quadratic_pattern_module_level(self):
+        """Structural pin: the old one-shot search pattern must not return.
+
+        The ambiguity was the unbounded `[^;{]*` middle under a bare `.search`
+        -- it rescans to the next `;`/`{` (or end of file) for every `virtual`
+        start position. The fix replaces it with a segment-bounded scan, so no
+        module-level name may hold that pattern again. The tail pattern that
+        survives has no unbounded middle at all.
+        """
+        self.assertFalse(hasattr(brace_mod, "_RE_PURE_VIRTUAL"))
+        tail = brace_mod._RE_PURE_VIRTUAL_TAIL.pattern
+        self.assertNotIn("[^;{]*", tail)
+        self.assertNotIn("[^;", tail)
+
+    def test_adversarial_input_runs_linearly(self):
+        """The scan (and the pattern in isolation) completes in linear time.
+
+        Pattern-level first, because `parse_brace`'s strip/mask pipeline is the
+        dominant cost end to end (~0.05s of the 0.049s measured above at 4000
+        reps is pipeline, not scan); the pattern-level assertion carries the
+        margin. ~0.0000s measured; LIMIT is 5s. The end-to-end assertion pins
+        that `_abstractness` really uses the scan (a rescan there would blow
+        the same bound through the public path).
+        """
+        source = self._adversarial()
+        started = time.time()
+        span = brace_mod._pure_virtual_span(source)
+        elapsed = time.time() - started
+        self.assertIsNone(span)
+        self.assertLess(elapsed, self.LIMIT)
+
+        started = time.time()
+        result = parse_text("x.cpp", source)
+        elapsed = time.time() - started
+        self.assertEqual(result.abstract_classes, 0)
+        self.assertLess(elapsed, self.LIMIT)
+
+    def test_the_pure_virtual_form_still_counts(self):
+        """Bounded is not blind: the canonical shape still marks abstract."""
+        cases = [
+            ("class A { virtual void f() = 0; };", 1),
+            ("class A { virtual void f() const = 0; };", 1),
+            ("class A { virtual void f(); };", 0),
+            ("class A { virtual void f() = 00; };", 0),
+            ("class A { virtualx void f() = 0; };", 0),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                result = parse_text("x.cpp", source)
+                self.assertEqual(result.classes, 1)
+                self.assertEqual(result.abstract_classes, expected)
+
+    # --- IMP-147 retry (attempt 2): the attempt-1 scan was still quadratic ---
+    # when ONE terminator was absent from the whole file: re-finding the absent
+    # `;`/`{` from every `virtual` rescanned to EOF per occurrence.  The fixed
+    # scan advances its next-terminator cursors monotonically, so both shapes
+    # below are single-pass.  Sizes pin quadratic vs linear at a 2 s bound:
+    # attempt 1 needed ~4.4 s at 128k reps on either shape; fixed needs ~0.2 s.
+    TERMINATOR_REPS = 128000
+    TERMINATOR_LIMIT = 2.0
+
+    def test_semi_only_input_runs_linearly(self):
+        """IMP-147 retry shape (b): many `virtual`s, `;`s, but no `{` anywhere.
+
+        Re-finding `{` from every `virtual` rescanned to EOF (attempt 1: ~4.4s
+        at 128k reps, 3.3-4.3x per doubling; fixed: ~0.2s, ~2x per doubling).
+        The old one-shot pattern was linear here (~0.04s at this size) because
+        its middle stopped at the present `;` -- so this also pins that the
+        scan did not regress a shape base handled fine.
+        """
+        source = "virtual void f(); " * self.TERMINATOR_REPS + "x"
+        started = time.time()
+        span = brace_mod._pure_virtual_span(source)
+        elapsed = time.time() - started
+        self.assertIsNone(span)
+        self.assertLess(elapsed, self.TERMINATOR_LIMIT)
+
+    def test_brace_only_input_runs_linearly(self):
+        """IMP-147 retry shape (c): many `virtual`s, `{`s, but no `;` anywhere.
+
+        Mirror of the semi-only case (attempt 1: ~4.4s at 128k reps; fixed:
+        ~0.1s). The whole-file scan must not rescan for the absent `;` either.
+        """
+        source = "virtual void f() { " * self.TERMINATOR_REPS + "x"
+        started = time.time()
+        span = brace_mod._pure_virtual_span(source)
+        elapsed = time.time() - started
+        self.assertIsNone(span)
+        self.assertLess(elapsed, self.TERMINATOR_LIMIT)
 
 
 class FloorSpanTests(unittest.TestCase):

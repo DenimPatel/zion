@@ -393,9 +393,14 @@ export function buildTextDigest(source, options) {
   const manifest = source.manifest || {};
   const stats = manifest.stats || {};
   const docPct = Math.round(((manifest.orientation && manifest.orientation.docCoverage) || stats.docCoverage || 0) * 100);
+  // Heading levels are h3/h4, not h2/h3: the digest is mounted inside a host
+  // document that already supplies the h1/h2 (index.html's h1 city name and
+  // h2 panel titles), so h2 here would duplicate a sibling panel's level
+  // and h3 sections under it keep the outline skip-free wherever it mounts.
+  // Sizes come from hud.css classes, never the tag, so nothing moves.
   const root = el('section', { id: 'city-digest', className: 'city-digest', tabIndex: -1 });
   root.setAttribute('aria-labelledby', 'city-digest-title');
-  root.append(el('h2', { id: 'city-digest-title', textContent: 'This repository as text' }));
+  root.append(el('h3', { id: 'city-digest-title', textContent: 'This repository as text' }));
 
   // The one paragraph that says what the city is, so the document is not a bare
   // list of tables. The repository's own words come first, in their own
@@ -426,7 +431,7 @@ export function buildTextDigest(source, options) {
 
   // -- Where to start -------------------------------------------------------
   const brief = manifest.orientation || {};
-  const start = el('h3', { textContent: 'Where to start' });
+  const start = el('h4', { textContent: 'Where to start' });
   root.append(start);
   const entryPoints = brief.entryPoints || [];
   const heaviest = brief.heaviest || [];
@@ -447,7 +452,7 @@ export function buildTextDigest(source, options) {
   }
 
   // -- The risks, worst first ------------------------------------------------
-  root.append(el('h3', { textContent: 'The risks, worst first' }));
+  root.append(el('h4', { textContent: 'The risks, worst first' }));
   const risks = brief.topRisks || [];
   if (risks.length) {
     const list = el('ol');
@@ -461,7 +466,7 @@ export function buildTextDigest(source, options) {
   }
   const who = brief.whoToAsk || [];
   if (who.length) {
-    root.append(el('h3', { textContent: 'Who to ask' }));
+    root.append(el('h4', { textContent: 'Who to ask' }));
     const list = el('ul');
     for (const [person, share] of who) {
       list.append(el('li', { textContent: `${source.s(person) || (source.locked ? '(locked)' : 'unknown')} — ${pct(share)} of the authorship` }));
@@ -472,7 +477,7 @@ export function buildTextDigest(source, options) {
   // -- The health shortlist --------------------------------------------------
   const review = manifest.review || {};
   const totals = review.totals || {};
-  root.append(el('h3', { textContent: 'The health shortlist' }));
+  root.append(el('h4', { textContent: 'The health shortlist' }));
   const shortlist = el('dl', { className: 'detail-metrics' });
   let anySignal = false;
   for (const [key, label, why] of REVIEW_SIGNALS) {
@@ -498,7 +503,7 @@ export function buildTextDigest(source, options) {
   // -- The districts, as a table ---------------------------------------------
   const districts = (manifest.districts || []).slice();
   districts.sort((a, b) => (b.logicalLoc || 0) - (a.logicalLoc || 0));
-  root.append(el('h3', { textContent: 'Folders' }));
+  root.append(el('h4', { textContent: 'Folders' }));
   const table = el('table', { className: 'detail-table' });
   table.append(el('caption', { textContent:
     `${plural(districts.length, 'folder')}, largest first. Logical lines are code, not blank lines or comments; data rows are counted apart.` }));
@@ -529,7 +534,7 @@ export function buildTextDigest(source, options) {
   root.append(table);
 
   // -- The legend, with its counts -------------------------------------------
-  root.append(el('h3', { textContent: 'Legend' }));
+  root.append(el('h4', { textContent: 'Legend' }));
   const off = blindLines(source);
   root.append(el('p', { className: 'insp-gloss', textContent:
     'Every shape and colour the city draws, what it measures, and how many files it counted here. ' +
@@ -581,7 +586,7 @@ export function buildTextDigest(source, options) {
   }
   root.append(legend);
   if (off.length) {
-    root.append(el('h3', { textContent: 'What this repository cannot measure' }));
+    root.append(el('h4', { textContent: 'What this repository cannot measure' }));
     root.append(el('p', { className: 'insp-gloss', textContent:
       `${plural(off.length, 'measurement')} ${off.length === 1 ? 'is' : 'are'} switched off for this repository, so the city draws nothing for ${off.length === 1 ? 'it' : 'them'}. Each line below is the analyzer's own reason.` }));
     const list = el('ul');

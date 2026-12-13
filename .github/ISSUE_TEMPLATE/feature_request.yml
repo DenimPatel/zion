@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose new behaviour for Zion
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What stops you doing something today? Name the command or viewer state where you hit it.
+      placeholder: When I run ..., I cannot ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed behaviour
+      description: What should change, in observable terms (an output, a number, a picture).
+      placeholder: Zion should ...
+    validations:
+      required: true
+  - type: input
+    id: roadmap
+    attributes:
+      label: Roadmap id (if any)
+      description: A Z-NNN id from docs/FEATURES.md or docs/VISUALIZATION_ROADMAP.md, if this matches one. Leave blank if none.
+      placeholder: e.g. Z-271
+    validations:
+      required: false
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance sketch
+      description: How would we know it is done? A command, an exit code, a check name, or a screenshot at 1280px and 390px for viewer work.
+      placeholder: |
+        - python3 zion.py ... exits 0 and ...
+        - screenshot at both widths shows ...
+    validations:
+      required: true

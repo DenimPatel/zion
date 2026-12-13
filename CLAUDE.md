@@ -1,6 +1,7 @@
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+`AGENTS.md` in this repository points at this file and deliberately copies nothing from it.
 
 ## What this is
 
@@ -43,7 +44,7 @@ wrote no `city.json`.
 evaluated nothing. Never validate `--fail-on` against a list typed anywhere else
 — it would refuse names the gate supports. 1 still means a gate fired.
 
-Tests (820 tests in 28 modules, stdlib only, no test runner dependency):
+Tests (903 tests in 28 modules, stdlib only, no test runner dependency):
 
 ```
 python3 -m unittest discover -s tests -p 'test_*.py'
@@ -65,20 +66,31 @@ keeps the single-process discovery form as an escape hatch.
 
 `tools/verify_city.mjs` is the other one: a Playwright harness that serves a built city over loopback,
 drives it through 15 named states, writes one screenshot per state (`--shots red|none|03,15` narrows that; a capture costs ~6 s under SwiftShader, half a full run) plus `verify-report.json` with a per-phase `timing` block, and exits 1
-if any state's own assertion failed, any console error appeared, or the self-test did not complete. Node
+if any state's own assertion failed, a console error appeared inside that state's window, or the self-test did not complete. Node
 is a **development dependency only** — `build`, `serve`, `stats`, `report` and `selftest` need neither node
-nor npm, and this harness is not collected by discovery. It resolves Playwright from a global
-`@playwright/mcp` install (`$ZION_PLAYWRIGHT` overrides) and never writes into a `node_modules`. Three of
+nor npm, and this harness is not collected by discovery. It resolves Playwright from `$ZION_PLAYWRIGHT` or a bare
+`playwright` specifier and never writes into a `node_modules`. Three of
 its rules matter when you read a red: a state is green only on its own assertion, every state runs under a
 deadline so a hang becomes a red rather than a wedged run, and **a missing screenshot is reported apart
 from a red state** because a slow machine and a broken city are different findings.
+
+Its flags (all nine the parser accepts; defaults in `tools/verify_city.mjs`): `--city DIR` (default `out`)
+and `--out DIR` (default `.verify-shots`) name the built city and the screenshot/report directory;
+`--port N` (8799) is the loopback port; `--budget MS` (180000) bounds self-test collection; `--only 03,09`
+runs a subset by two-digit state prefix; `--state-budget MS` (120000) is the per-state deadline;
+`--boot-budget MS` (240000) bounds waiting for `window.zion`; `--skip-selftest` skips the `?selftest=1`
+leg; `--shots all|red|none|03,15` (default `all`) decides which pictures are taken. Exit condition, exactly
+as implemented (`entry.consoleErrors = consoleBuf.slice(before)` per state): a console error inside a
+state's window reds that state; a console error outside every state window (e.g. during boot or the
+self-test leg) is summarised in `report.consoleErrors` but does not by itself fail the run — the run's
+`ok` is `!fatal && selfTestOk && pageErrors.length === 0 && redStates.length === 0`.
 
 Note the invocation: `tests/support.py` puts the repository root on `sys.path`, but not `tests/` itself, so
 `python3 -m unittest tests.test_layout` fails with `ModuleNotFoundError: No module named 'support'`. Every
 `tests/test_*.py` module does `from support import …`, so **discovery** is the working form. `-k` filters by
 substring and is the way to run one test.
 
-Headless viewer self-test (157 results on a plain city, 166 with `&rawkey=` on an encrypted one; dumps
+Headless viewer self-test (159 results on a plain city, 168 with `&rawkey=` on an encrypted one; dumps
 `ZION_SELFTEST {…}` JSON — read `total` and `complete`, not just `ok`):
 
 **The gate is a real Playwright-driven browser, never `--dump-dom` alone.**
@@ -88,8 +100,8 @@ reports `complete:false` with `stoppedAt` naming the step it died on — on this
 a plain city stops at 73/73 (`stoppedAt:query-owner`, zero reds) — and a truncated
 run is **never a green** and never a product defect by itself. Completion is proven
 only by a wall-clock driver reading `complete:true` + `ok:true` +
-`total` == the derived figure from `python3 zion.py selftest` (157 on a plain
-city, 166 with `&rawkey=` on an encrypted one); never judge `ok` alone, since `ok` is false on every
+`total` == the derived figure from `python3 zion.py selftest` (159 on a plain
+city, 168 with `&rawkey=` on an encrypted one); never judge `ok` alone, since `ok` is false on every
 truncated run even with no reds. The one-command form is `python3 tools/check.py
 --legs headless` (builds prepended automatically); the underlying harness is
 `tools/verify_city.mjs`, which serves the city over HTTP, drives it through 15
@@ -122,12 +134,12 @@ any verdict from it.
 
 Those numbers are **derived, not asserted**. `python3 zion.py selftest` reads `viewer/js/main.js::runSelfTest`
 and reports them; `python3 zion.py selftest --check` holds every self-test figure in this file and in
-`README.md` to the derived value and exits 1 on a mismatch. The derivation: **162 distinct `check()` names**
-across 207 call sites; **eleven** are `vault-*`, of which nine live inside `if (encrypted)` and are
-encrypted-only, and the other two run on every city; that leaves 153 literal steps a plain city reaches; four
+`README.md` to the derived value and exits 1 on a mismatch. The derivation: **164 distinct `check()` names**
+across 210 call sites; **eleven** are `vault-*`, of which nine live inside `if (encrypted)` and are
+encrypted-only, and the other two run on every city; that leaves 155 literal steps a plain city reaches; four
 more are emitted without a literal call site — `dom-probe` pushed directly, and `legend-zombie`,
-`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 153 + 4 =
-**157**, and a locked city opened with `&rawkey=` runs 157 + 9 = **166**.
+`legend-reverts` and `legend-cohesion` from the loop over the rows that gained a real layer. 155 + 4 =
+**159**, and a locked city opened with `&rawkey=` runs 159 + 9 = **168**.
 
 `derive_self_test` finds the end of `runSelfTest` by scanning braces while skipping strings, comments,
 template literals and their `${…}` interpolations, and by treating a `/` after a character that cannot end
@@ -192,7 +204,7 @@ for `stats`/`build`/`serve`/`report`/`bench`/`selftest`.
   fence, so its tail is read as markdown again instead of being thrown away — an unterminated fence once
   cost this repository its own README (2 floors, 101 documentation lines; the recovery read that file
   back at 18 floors, 938, and the stray opener behind it has since been deleted, so the fence-balanced
-  file today measures 23 floors, 1,295 documentation lines (`analyzer/parse/markup.py::parse_markdown`
+  file today measures 23 floors, 1,298 documentation lines (`analyzer/parse/markup.py::parse_markdown`
   on `README.md` — `tests/test_docs.py::FenceExampleFiguresTests` holds that pair to the derivation;
   a heading or fence edit that moves them fails there, and the fix is to re-measure).
   **Exactly one opener is abandoned** and that second pass is skipped above `MAX_RECOVERY_BYTES` (400,000

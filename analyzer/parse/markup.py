@@ -277,6 +277,10 @@ def parse_html(source: str) -> ParseResult:
         except Exception:
             continue
         for floor in inner.floors:
+            # Carry every field of the inner floor, re-basing only its line
+            # numbers onto the page.  Dropping `complexity`, `is_entrypoint`
+            # or `truncated` here made a page's real branchiness read as 0
+            # exactly where the file claimed it had been measured (#42).
             floors.append(
                 Floor(
                     name=floor.name,
@@ -286,6 +290,9 @@ def parse_html(source: str) -> ParseResult:
                     end_line=floor.end_line + offset,
                     loc=floor.loc,
                     depth=floor.depth,
+                    is_entrypoint=floor.is_entrypoint,
+                    complexity=floor.complexity,
+                    truncated=floor.truncated,
                 )
             )
 
@@ -300,6 +307,27 @@ def parse_html(source: str) -> ParseResult:
             prose_lines += 1
 
     comment_count = len(_HTML_COMMENT.findall(source))
+
+    # Debt and clone fingerprints are combined over the whole page here,
+    # rather than left to `parse_text`: `html` is not in `CODE_LANGUAGES`,
+    # so the wrapper never scans a page, and an inline script's own debt
+    # would otherwise be lost with its floors' complexity (#42).  `scan_debt`
+    # over the full source already covers the HTML comments and the script
+    # bodies (each marker must start its comment, so prose mentioning TODO
+    # is not counted).  Fingerprints use the javascript keyword table --
+    # the language the inline scripts were parsed as -- via the shared set
+    # `keywords_for` returns for a name it does not know.
+    from . import scan_debt
+
+    debt = scan_debt(source)
+    fingerprints: list[int] = []
+    try:
+        from ..clones import MAX_SOURCE_BYTES, fingerprint, keywords_for
+
+        if len(source) <= MAX_SOURCE_BYTES:
+            fingerprints = fingerprint(source, keywords_for("javascript"))
+    except Exception:  # pragma: no cover - extras never break a parse
+        fingerprints = []
 
     if not floors and logical:
         # No structure at all: one floor for the whole page, so there is
@@ -324,6 +352,9 @@ def parse_html(source: str) -> ParseResult:
         comment_lines=comment_count,
         doc_lines=prose_lines + comment_count,
         confidence="high" if logical else "medium",
+        debt=debt,
+        debt_markers=len(debt),
+        fingerprints=fingerprints,
     )
 
 

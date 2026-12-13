@@ -216,6 +216,47 @@ class BuildTests(TempRepoCase):
         self.assertEqual(printed.group(1), out)
         self.assertTrue(os.path.exists(os.path.join(out, "city.json")))
 
+    def test_build_stdout_names_the_truncation_rule(self):
+        # #44 (IMP-043): a `--max-buildings` city is partial, and the terminal
+        # the operator is looking at must say so -- with the cap, the kept
+        # count and the selection rule, read from the same `meta.truncation`
+        # the manifest carries, so the two can never disagree. The tiny
+        # fixture walks 11 files, so a cap of 5 truncates; `dropped` is the
+        # honest null (the walker discards the tail uncounted) and the line
+        # must say "tail not counted", never render it as 0.
+        repo = make_repo(self.scratch("tiny"))
+        capped_out = self.scratch("capped")
+        proc = run_zion("build", repo, "-o", capped_out, "--max-buildings", "5")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        meta = read_json(os.path.join(capped_out, "city.json"))["meta"]
+        self.assertTrue(meta["truncated"])
+        truncation = meta["truncation"]
+        self.assertEqual(truncation["cap"], 5)
+        self.assertIsNone(truncation["dropped"])
+
+        lines = [line for line in proc.stdout.splitlines() if "truncation" in line.lower()]
+        self.assertEqual(len(lines), 1, proc.stdout)
+        line = lines[0]
+        self.assertIn("--max-buildings", line)
+        self.assertIn(f"cap {truncation['cap']}", line)
+        self.assertIn(f"kept {truncation['kept']}", line)
+        # The selection rule, in the gist the manifest states: first N by
+        # repository-relative path, alphabetically -- not largest/hottest.
+        self.assertIn("repository-relative path", line)
+        self.assertIn("alphabetically first", line)
+        self.assertIn("first N", line)
+        # `dropped: null` is "tail not counted", never a measured 0.
+        self.assertIn("tail not counted", line)
+        self.assertNotIn("0 dropped", line)
+        self.assertNotIn("0 cut", line)
+
+        # Uncapped, the line is absent: silence is the claim nothing was cut.
+        whole_out = self.scratch("whole")
+        whole = run_zion("build", repo, "-o", whole_out)
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertNotIn("truncation", whole.stdout.lower())
+        self.assertFalse(read_json(os.path.join(whole_out, "city.json"))["meta"]["truncated"])
+
 
 class ServeTests(TempRepoCase):
     def test_serve_returns_a_url_and_serves_city_json(self):
@@ -1078,6 +1119,100 @@ async function runSelfTest() {
         self.assertEqual(checked.returncode, 1 if flagged else 0, checked.stdout)
         for name in ("README.md", "CLAUDE.md"):
             self.assertIn(name, checked.stdout)
+
+
+class ZionCacheValidationTests(TempRepoCase):
+    """`ZION_CACHE` is a path the build writes through (#33, IMP-012).
+
+    A relative or whitespace-only value silently relocated every build to a
+    cwd-dependent directory: invisible in the output, fatal to reproducibility.
+    It is now a usage error (exit 2, naming `ZION_CACHE`), raised before any
+    analysis or write.  An absolute value -- existing directory, symlink to
+    one, or a path that does not exist yet and will be created by the emit --
+    keeps working exactly as before, and an unset or empty value keeps the
+    `~/.cache/zion/...` default.
+    """
+
+    def _build(self, zion_cache, repo=None):
+        repo = repo or make_repo(self.scratch("tiny"))
+        env = dict(os.environ)
+        if zion_cache is None:
+            env.pop("ZION_CACHE", None)
+        else:
+            env["ZION_CACHE"] = zion_cache
+        return run_zion("build", repo, env=env), repo
+
+    def test_whitespace_only_zion_cache_is_refused_before_building(self):
+        proc, _repo = self._build("   ")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("ZION_CACHE", proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    def test_relative_zion_cache_is_refused_before_building(self):
+        for value in ("relative/dir", "./relative", "../relative"):
+            with self.subTest(value=value):
+                proc, _repo = self._build(value)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("ZION_CACHE", proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "")
+
+    def test_zion_cache_naming_a_file_is_refused_before_building(self):
+        a_file = self.scratch("not-a-directory")
+        with open(a_file, "w", encoding="utf-8") as fh:
+            fh.write("i am a file, not a cache directory\n")
+        proc, _repo = self._build(a_file)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("ZION_CACHE", proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    def test_absolute_zion_cache_builds_under_it(self):
+        cache = os.path.join(self._tmp, "cache")
+        proc, repo = self._build(cache)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        printed = re.search(r"^\s+output\s+(\S+)", proc.stdout, re.M)
+        self.assertIsNotNone(printed, proc.stdout)
+        out = printed.group(1)
+        self.assertTrue(out.startswith(cache + os.sep), out)
+        self.assertTrue(os.path.exists(os.path.join(out, "city.json")))
+        with mock.patch.dict(os.environ, {"ZION_CACHE": cache}):
+            import zion
+
+            self.assertEqual(zion.cache_dir_for(repo), out)
+
+    def test_tilde_zion_cache_expands_to_a_home_based_absolute_path(self):
+        cache = os.path.join("~", "zion-cache-test")
+        proc, _repo = self._build(cache)
+        # If the home expansion is accepted, the build writes under HOME; if
+        # the environment cannot be written, that is an OS error, not this.
+        if proc.returncode == 0:
+            printed = re.search(r"^\s+output\s+(\S+)", proc.stdout, re.M)
+            self.assertIsNotNone(printed, proc.stdout)
+            self.assertTrue(
+                printed.group(1).startswith(os.path.expanduser(cache) + os.sep), printed.group(1)
+            )
+        else:
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+
+    def test_unset_zion_cache_keeps_the_home_default(self):
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZION_CACHE", None)
+            default = zion.cache_dir_for(repo)
+        self.assertEqual(os.path.dirname(default), os.path.join(os.path.expanduser("~"), ".cache", "zion"))
+        self.assertTrue(os.path.basename(default).startswith("tiny-"), default)
+
+    def test_empty_zion_cache_is_unset_not_an_error(self):
+        import zion
+
+        repo = make_repo(self.scratch("tiny"))
+        with mock.patch.dict(os.environ, {"ZION_CACHE": ""}):
+            empty = zion.cache_dir_for(repo)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZION_CACHE", None)
+            unset = zion.cache_dir_for(repo)
+        self.assertEqual(empty, unset)
 
 
 if __name__ == "__main__":

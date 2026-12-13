@@ -1719,6 +1719,127 @@ class PaletteTrapTests(unittest.TestCase):
         )
 
 
+class DialogTrapTests(unittest.TestCase):
+    """#84 (IMP-081): City Hall, the detail overlay and the vault are real
+    modals -- `role="dialog"` + `aria-modal` + a labelledby name, focus moved
+    in on open and trapped while open, background inert, Esc closing one
+    layer at a time through the #13 ladder and restoring the invoker.
+
+    The behavioural proof is the real-key Playwright probe on #84 (open each
+    dialog, Tab xN wraps inside, Shift+Tab wraps, Esc + focus return, vault
+    wrong-passphrase stays trapped); this pin holds the binding shape so a
+    revert to the aria-label-only panels -- Tab walking into the guide behind
+    City Hall -- fails without a browser. The palette keeps its own trap
+    (#140, pinned above); here the pin asserts only that the palette gained
+    `aria-modal` and registers on the shared stack, so the two traps compose
+    instead of double-cycling.
+
+    Hand-rolled, not `<dialog>.showModal()`: the viewer composes these panels
+    in its own grid with its own Esc ladder (#13) closing one layer at a time,
+    and showModal would take over Escape/backdrop semantics the ladder
+    already owns. The pin therefore also asserts no `showModal` call exists.
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.palette = read_text(os.path.join(ROOT, "viewer", "js", "palette.js"))
+        self.tour = read_text(os.path.join(ROOT, "viewer", "js", "tour.js"))
+        self.index = read_text(os.path.join(ROOT, "viewer", "index.html"))
+
+    def test_panels_carry_dialog_semantics_in_markup(self):
+        # City Hall: labelled by its own heading.
+        self.assertIn(
+            'id="cityhall" hidden role="dialog" aria-modal="true" aria-labelledby="cityhall-title"',
+            self.index,
+            "City Hall must be a labelled modal dialog (#84)",
+        )
+        # Detail overlay: labelled by the building/district title it swaps in.
+        self.assertIn(
+            'id="detail-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title"',
+            self.index,
+            "the detail overlay must be a labelled modal dialog (#84)",
+        )
+        # Vault: labelled by its heading (the id is added for this).
+        self.assertIn(
+            'id="vault" hidden role="dialog" aria-modal="true" aria-labelledby="vault-title"',
+            self.index,
+            "the vault must be a labelled modal dialog (#84)",
+        )
+        self.assertIn('id="vault-title"', self.index,
+                      "the vault heading id the labelledby names must exist (#84)")
+        # Palette: gains aria-modal over its #140 role=dialog.
+        self.assertIn(
+            'id="palette" hidden role="dialog" aria-modal="true"',
+            self.index,
+            "the palette must carry aria-modal now that it joins the stack (#84)",
+        )
+        # No native showModal CALL in code (comment lines mentioning it are
+        # the explanation of why not, so they are excluded from the scan).
+        code_lines = [ln for ln in self.main.splitlines() if not ln.strip().startswith("//")]
+        self.assertFalse(
+            any(".showModal(" in ln for ln in code_lines),
+            "dialog behaviour is hand-rolled around the #13 ladder; "
+            "native showModal would take over Escape/backdrop semantics (#84)",
+        )
+
+    def test_focus_moves_in_traps_and_restores(self):
+        # The shared stack: one Tab site, capture-phase, inert background.
+        self.assertIn("function dialogShow(", self.main,
+                      "the shared dialog-push helper must exist (#84)")
+        self.assertIn("function dialogHide(", self.main,
+                      "the shared dialog-pop helper must exist (#84)")
+        self.assertIn("function trapTabKeydown(", self.main,
+                      "the trap must live in one place (#84)")
+        self.assertIn("dialogStack", self.main,
+                      "open dialogs must be tracked as a stack (#84)")
+        # Background inert: the two panels the issue names.
+        self.assertIn("DIALOG_BACKGROUND = ['guide', 'inspector']", self.main,
+                      "#guide and #inspector go inert behind a dialog (#84)")
+        self.assertIn("el.inert = !!on", self.main,
+                      "inert must be set on the background panels (#84)")
+        # Capture-phase Tab interception, claimed before the typing gate.
+        self.assertIn("event.key === 'Tab' && dialogStack.length", self.main,
+                      "Tab must be trapped while any dialog is open (#84)")
+        # City Hall: invoker recorded on show, restore on hide (options pass through).
+        self.assertIn("this.invoker = document.activeElement", self.tour,
+                      "City Hall must record its invoker (#84)")
+        self.assertIn("this.dialog.show(this.panel, this.closeButton)", self.tour,
+                      "City Hall show must move focus in through the stack (#84)")
+        self.assertIn("this.dialog.hide(this.panel, this.invoker, options)", self.tour,
+                      "City Hall hide must restore the invoker through the stack (#84)")
+        # Detail overlay: close goes through the stack, open moves focus in.
+        self.assertIn("dialogHide(overlay, restore)", self.main,
+                      "the detail close must restore through the stack (#84)")
+        self.assertIn("dialogShow(overlay, close)", self.main,
+                      "the detail open must move focus in through the stack (#84)")
+        # Vault: KeyU shows through the stack onto the passphrase.
+        self.assertIn("dialogShow(document.getElementById('vault'), document.getElementById('vault-passphrase'))",
+                      self.main,
+                      "the vault must open through the stack onto its passphrase (#84)")
+
+    def test_teleport_does_not_fight_inspector_focus(self):
+        # teleportTo hides City Hall to open the inspector, whose own open
+        # moves focus in; restoring the stale invoker would fight it (#84).
+        self.assertIn("context.cityHall.hide({ restoreFocus: false })", self.main,
+                      "teleport must hide City Hall without restoring focus (#84)")
+
+    def test_palette_joins_the_stack_without_a_second_trap(self):
+        # The palette registers on the shared stack (inert while open) and
+        # defers a Tab it cannot claim to main.js's trap -- one cycle, not two.
+        self.assertIn("dialog: dialogHost", self.main,
+                      "setupPalette must hand the palette the shared stack (#84)")
+        self.assertIn("this.host.dialog.push(this.root)", self.palette,
+                      "the palette must push itself onto the stack (#84)")
+        self.assertIn("dialog.trapTab(this.root, event)", self.palette,
+                      "the palette must defer its Tab to the shared trap (#84)")
+
+    def test_self_test_pins_the_traps(self):
+        self.assertIn("check('dialog-trap-cityhall'", self.main,
+                      "runSelfTest must pin City Hall's dialog trap (#84)")
+        self.assertIn("check('dialog-trap-vault'", self.main,
+                      "runSelfTest must pin the vault dialog trap (#84)")
+
+
 class EscapeClosesPanelsTests(unittest.TestCase):
     """#13 (IMP-064): Esc must close every open full-cell panel, one layer at
     a time, restoring focus to the opener.
@@ -1794,18 +1915,26 @@ class EscapeClosesPanelsTests(unittest.TestCase):
     def test_each_layer_restores_focus_to_its_invoker(self):
         # detail-overlay: closeDetailOverlay restores the tracked invoker, and
         # opening moves focus in (the × button), palette/inspector-shaped.
+        # #84 routed the restore through the shared dialog stack
+        # (`dialogHide(overlay, restore)`), so the literal `restore.focus`
+        # now lives in `dialogHide` itself -- asserted below -- rather than
+        # in the close body. The contract is unchanged: track the invoker on
+        # open, hand focus back on close.
         self.assertIn("context.closeDetailOverlay", self.main,
                       "detail overlay must expose its close path (#13)")
         oi = self.main.index("const closeDetailOverlay")
-        self.assertIn("restore.focus", self.main[oi:oi + 900],
-                      "closeDetailOverlay must restore focus (#13)")
+        self.assertIn("dialogHide(overlay, restore)", self.main[oi:oi + 900],
+                      "closeDetailOverlay must restore through the dialog stack (#84)")
         self.assertIn("restore = document.activeElement", self.main[oi:oi + 2000],
                       "detail overlay must track its invoker (#13)")
-        # vault: KeyU records the invoker; the ladder restores it on close.
+        self.assertIn("restore.focus", self.main[self.main.index("function dialogHide("):][:1800],
+                      "dialogHide must restore focus to the invoker (#84)")
+        # vault: KeyU records the invoker; the ladder restores it on close
+        # (through dialogHide since #84 -- same helper, same contract).
         self.assertIn("context.vaultRestore = document.activeElement", self.main,
                       "KeyU must record the vault invoker (#13)")
-        self.assertIn("restore.focus", self.ladder,
-                      "the vault close must restore focus (#13)")
+        self.assertIn("dialogHide(document.getElementById('vault'), restore)", self.main,
+                      "the vault close must restore focus (#84)")
         # inspector: its hide() wrapper in wireInspectorAccessibility restores.
         self.assertIn("restore.focus", self.main[self.main.index("function wireInspectorAccessibility"):][:1800],
                       "inspector hide must restore focus (#13)")
@@ -2512,6 +2641,516 @@ class LegendContrastTests(unittest.TestCase):
             self._ratio(ink_dim, solid), 4.5,
             "#city-subtitle text (--ink-dim) must reach 4.5:1 on its backing (#19)",
         )
+
+
+class FooterKeyboardReferenceTests(unittest.TestCase):
+    """#23 (IMP-074): the footer keyboard list is reference, not chrome, and on
+    a phone it used to cost ~140px of an 844px viewport before any city showed.
+
+    The pin holds the HTML/CSS half of the acceptance (the Playwright half is
+    the 390x844 footer measurement quoted on #23): `index.html` carries a
+    `<details class="keys-block">` with a `<summary>` that names itself and
+    carries the live binding count -- derived from the rendered `<span>`
+    entries, never hardcoded -- and the `@media (max-width: 900px)` block in
+    `hud.css` collapses the block by default while desktop CSS keeps the list
+    always expanded (hiding the summary) so the desktop footer is unchanged.
+    The inner `.keys` div is kept verbatim: `tests/test_docs.py` pins the
+    footer `<kbd>` set through it, and breaking that pin to satisfy this one
+    would trade one gate for another.
+    """
+
+    def setUp(self) -> None:
+        self.html = read_text(os.path.join(ROOT, "viewer", "index.html"))
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _details_block(self) -> str:
+        m = re.search(r'<details class="keys-block"[^>]*>(.*?)</details>',
+                      self.html, re.S)
+        return m.group(1) if m else ""
+
+    def _narrow_media_block(self) -> str:
+        """The `@media (max-width: 900px)` block body, brace-balanced."""
+        m = re.search(r"@media \(max-width: 900px\)\s*\{", self.css)
+        if not m:
+            return ""
+        depth = 1
+        i = start = m.end()
+        while i < len(self.css) and depth:
+            if self.css[i] == "{":
+                depth += 1
+            elif self.css[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        return self.css[start:i]
+
+    def test_keys_block_is_a_details_with_a_named_counted_summary(self):
+        block = self._details_block()
+        self.assertTrue(block,
+                        'viewer/index.html must carry <details class="keys-block"> (#23)')
+        summary = re.search(r"<summary>(.*?)</summary>", block, re.S)
+        self.assertIsNotNone(summary,
+                             "the keys-block details must carry a <summary> (#23)")
+        text = re.sub(r"<[^>]+>", " ", summary.group(1))
+        text = re.sub(r"\s+", " ", text).strip().lower()
+        self.assertIn("keyboard", text,
+                      "the summary must name itself (keyboard reference) (#23)")
+        # The count is derived from the rendered entries, not typed: it must
+        # equal the number of <span> rows the block actually renders.
+        entries = len(re.findall(r"<span>", block))
+        self.assertGreater(entries, 0,
+                           "the keys block renders no entries; the count has nothing to count (#23)")
+        self.assertIn(str(entries), text,
+                      "the summary must show the live entry count (%d) (#23)" % entries)
+
+    def test_narrow_viewport_collapses_the_keys_block_by_default(self):
+        block = self._narrow_media_block()
+        self.assertTrue(block, "hud.css lost its @media (max-width: 900px) block (#23)")
+        self.assertRegex(
+            block,
+            r"(?:\.keys-block:not\(\[open\]\)|details\.keys-block:not\(\[open\]\)|\.keys-block\s*\{[^}]*display\s*:\s*none)",
+            "the narrow-viewport block must collapse .keys-block by default (#23)",
+        )
+
+    def test_desktop_renders_expanded_and_hides_the_summary(self):
+        # Desktop rendering is unchanged: the details ships `open`, the
+        # summary is hidden outside the narrow media block, and main.js
+        # re-syncs the open state to the 900px breakpoint. A closed
+        # `<details>` contributes 0x0 to its parent whatever is declared on
+        # `.keys` (measured: `.keys` 832px tall/0 wide inside a 46px footer,
+        # painting nothing; with `open` the desktop footer is 88px with a
+        # 1226x34 list, byte-identical boxes to the pre-details footer) --
+        # so the open state, not CSS on `.keys`, is what preserves desktop.
+        self.assertRegex(self.html,
+                         r'<details class="keys-block" open>',
+                         "the keys-block details must ship open so desktop "
+                         "renders expanded by default (#23)")
+        self.assertRegex(self.css,
+                         r"\.keys-block\s*>\s*summary\s*\{[^}]*display\s*:\s*none",
+                         "desktop CSS must hide the keys-block summary (#23)")
+        self.assertRegex(self.css,
+                         r"\.keys-block\s*>\s*\.keys\s*\{[^}]*display\s*:\s*(?:flex|block)",
+                         "desktop CSS must show the keys list (#23)")
+        self.assertRegex(self.css,
+                         r"(?<![\w-])\.keys-block\s*\{[^}]*display\s*:\s*contents",
+                         "desktop CSS must remove the details box from layout "
+                         "so the footer sizes from .keys (#23)")
+        self.assertIn("matchMedia('(max-width: 900px)')", self.main,
+                      "main.js must sync the keys-block open state to the "
+                      "900px breakpoint (#23)")
+        self.assertIn("keysBlock.open", self.main,
+                      "main.js must drive the keys-block open state (#23)")
+
+    def test_summary_remains_focusable(self):
+        self.assertRegex(self.css, r"summary\s*:focus-visible",
+                         "the summary must keep a visible focus ring (#23)")
+
+
+class MainLandmarkAndHeadingOrderTests(unittest.TestCase):
+    """#141: axe-core reported `landmark-one-main` + `region` x2 on first load
+    and `heading-order` with the inspector open, at 1280 and 390 alike.
+
+    The behavioural proof is the axe run quoted on #141 (axe 4.14.1, default
+    rules, Playwright at 1280x900 / 390x844, inspector opened by verify_city's
+    state-06 method): 3 violations on first load, 4 with the inspector open,
+    0 after. This pin holds the three structural facts that run proved, in
+    the file's established source-pin style (see TouchDragThresholdTests /
+    FooterKeyboardReferenceTests): a Python test cannot run axe, but it can
+    stop the next edit from silently deleting the landmark or re-skipping
+    the heading level, which is the only way this violation comes back
+    without anyone touching the accessibility tree on purpose.
+    """
+
+    def setUp(self) -> None:
+        self.html = read_text(os.path.join(ROOT, "viewer", "index.html"))
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.inspector = read_text(os.path.join(ROOT, "viewer", "js", "inspector.js"))
+
+    def test_exactly_one_main_wraps_scene_and_its_description(self):
+        # Comments stripped first: the comment above the landmark names
+        # `<main>` in prose, and prose is not a landmark.
+        html = re.sub(r"<!--.*?-->", "", self.html, flags=re.S)
+        mains = re.findall(r"<main\b", html)
+        self.assertEqual(len(mains), 1,
+                         "index.html must carry exactly one <main> landmark (#141)")
+        m = re.search(r"<main\b[^>]*>(.*?)</main>", html, re.S)
+        self.assertIsNotNone(m, "the <main> must be closed (#141)")
+        body = m.group(1)
+        self.assertIn('id="scene"', body,
+                      "the <main> must wrap #scene (#141)")
+        self.assertIn('id="scene-description"', body,
+                      "the <main> must wrap #scene-description: with the canvas "
+                      "it was the second region node (#141)")
+
+    def test_canvas_keeps_its_screen_reader_name(self):
+        # Acceptance 2: the canvas keeps role="img" + its descriptions; the
+        # landmark fix must not rename it. ids/selectors are unchanged.
+        m = re.search(r'<canvas id="scene"[^>]*>', self.html)
+        self.assertIsNotNone(m, "the canvas must keep id=scene (#141)")
+        tag = m.group(0)
+        self.assertIn('role="img"', tag, "the canvas must keep role=img (#141)")
+        self.assertRegex(tag, r'aria-label="[^"]+"',
+                         "the canvas must keep its aria-label (#141)")
+        self.assertIn("scene-description", tag,
+                      "the canvas must keep its aria-describedby (#141)")
+
+    def test_scene_main_takes_no_layout_space(self):
+        self.assertRegex(self.css, r"#scene-main\s*\{[^}]*display\s*:\s*contents",
+                         "#scene-main must be display:contents so the "
+                         "full-viewport canvas does not push past the fold (#141)")
+
+    def test_relationship_key_heading_cannot_skip_a_level(self):
+        # Directly under #inspector-title (h2): h4 skipped to h2->h4.
+        # Scoped to the function body: the file's own comments name the old
+        # `createElement('h4')` when explaining why it changed.
+        start = self.main.index("function renderRelationshipKey()")
+        nxt = self.main.find("\nfunction ", start + 10)
+        body = self.main[start:nxt if nxt > 0 else start + 4000]
+        self.assertNotIn("createElement('h4')", body,
+                         "renderRelationshipKey must not emit h4 under the "
+                         "h2 inspector title (#141)")
+        self.assertIn("createElement('h3')", body,
+                      "renderRelationshipKey must emit h3 (#141)")
+        # The visual size followed the tag rename, not the other way round:
+        # hud.css sizes `#relationship-key h3` and no h4 rule remains.
+        self.assertRegex(self.css, r"#relationship-key h3\s*\{",
+                         "hud.css must size the h3 relationship heading (#141)")
+        self.assertNotRegex(self.css, r"#relationship-key h4",
+                            "no stale #relationship-key h4 rule may remain (#141)")
+
+    def test_text_digest_headings_never_exceed_h3_then_h4(self):
+        start = self.inspector.index("export function buildTextDigest")
+        end = self.inspector.index("\nconst SIGNAL_NAMES", start)
+        seg = self.inspector[start:end]
+        levels = [int(n) for n in re.findall(r"el\('h([1-6])'", seg)]
+        self.assertTrue(levels, "the digest must still emit headings (#141)")
+        self.assertEqual(levels[0], 3,
+                         "the digest title must be h3, under the host "
+                         "document's h1/h2 (#141)")
+        self.assertLessEqual(max(levels), 4,
+                             "digest subsections must be h4, never deeper (#141)")
+
+
+class CameraModeAnnouncementTests(unittest.TestCase):
+    """IMP-076 (#30): a mode change must reach the screen reader.
+
+    `setMode` used to move the camera between fly/walk/orbit/plan/interior
+    without writing to `#hud-live` or touching `#scene`'s static aria-label,
+    so a screen-reader reader heard "seen from the camera" while the viewer
+    silently changed mode. The pin holds the wiring in the file's established
+    source-pin style: `setMode` calls the shared announce helper, the helper
+    writes both the live region and the canvas label, the two paths that
+    bypass `setMode` (`enterInterior`/`exitInterior`) announce too, selection
+    changes keep the canvas label current without re-announcing, and the
+    `role="img"` + `aria-describedby` chain in `index.html` is untouched.
+    Behavioural proof is the Playwright drive quoted on #30.
+    """
+
+    def setUp(self) -> None:
+        self.html = read_text(os.path.join(ROOT, "viewer", "index.html"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _function_body(self, signature):
+        start = self.main.index(signature)
+        nxt = self.main.find("\nfunction ", start + 10)
+        return self.main[start:nxt if nxt > 0 else start + 4000]
+
+    def test_setmode_announces_through_the_shared_helper(self):
+        body = self._function_body("function setMode(mode)")
+        self.assertIn("announceCameraMode(", body,
+                      "setMode must announce every mode change (#30)")
+
+    def test_helper_writes_live_region_and_scene_label(self):
+        start = self.main.index("function announceCameraMode")
+        end = self.main.index("function setMode(mode)", start)
+        helper = self.main[start:end]
+        self.assertIn("getElementById('hud-live')", helper,
+                      "the mode announcement must land in #hud-live (#30)")
+        self.assertIn("getElementById('scene')", helper,
+                      "the scene label must be rewritten with the mode (#30)")
+        self.assertIn("setAttribute('aria-label'", helper,
+                      "the canvas aria-label must name the mode (#30)")
+        self.assertIn("lastAnnouncedCameraText", helper,
+                      "an identical re-set must not re-announce (#30)")
+
+    def test_interior_paths_that_bypass_setmode_also_announce(self):
+        # enterInterior/exitInterior write state.mode directly; they are the
+        # mode transitions setMode never sees, so both must announce.
+        for signature in ("async function enterInterior(building)",
+                          "function exitInterior()"):
+            body = self._function_body(signature)
+            self.assertIn("announceCameraMode(", body,
+                          f"{signature} must announce its mode change (#30)")
+
+    def test_selection_change_refreshes_the_label_silently(self):
+        body = self._function_body("async function updateSelection(selection)")
+        self.assertIn("announceLive: false", body,
+                      "a selection change keeps the canvas label current "
+                      "without speaking over the inspector announcement (#30)")
+
+    def test_tour_start_stop_pause_are_announced(self):
+        # The tour is a camera mode setMode never sets: main wraps its
+        # methods at construction so start/stop/pause announce.
+        for wrapped in ("context.tour.start =", "context.tour.stopTour =",
+                        "context.tour.pause =", "context.tour.resume ="):
+            self.assertIn(wrapped, self.main,
+                          f"the tour wrapper for {wrapped} is missing (#30)")
+
+    def test_scene_label_wiring_is_preserved(self):
+        m = re.search(r'<canvas id="scene"[^>]*>', self.html)
+        self.assertIsNotNone(m, "the canvas must keep id=scene (#30)")
+        tag = m.group(0)
+        self.assertIn('role="img"', tag, "the canvas must keep role=img (#30)")
+        self.assertIn('aria-describedby="scene-description city-subtitle"', tag,
+                      "the describedby chain must stay intact (#30)")
+        live = re.search(r'<div id="hud-live"[^>]*>', self.html)
+        self.assertIsNotNone(live, "#hud-live must exist (#30)")
+        self.assertIn('aria-live="polite"', live.group(0),
+                      "#hud-live must stay a polite live region (#30)")
+
+
+class NonColourCueTests(unittest.TestCase):
+    """IMP-077 (#46): a switch's off state and a lens band must read without colour.
+
+    Acceptance: `.g-switch[aria-checked="false"]` draws a visible horizontal
+    bar via `::before` at a >=20px-tall, >=34px-wide target with a 14px knob,
+    and `.chip` carries a `data-pattern` (dot/bar/cross, >=3 selectors) that
+    `main.js` sets from the lens band index — including the guide copy, which
+    is a clone of the Filter key, so the patterns ride the clone. Patterns are
+    keyed off the chip's own inline background (the lens colour): the overlay
+    uses `currentColor`-independent fixed ink via a `rgba` wash, never a new
+    hex, so `lensColour`/`MAP_STYLE` stay the only colour owners (CLAUDE.md).
+    """
+
+    def setUp(self) -> None:
+        self.css = read_text(os.path.join(ROOT, "viewer", "css", "hud.css"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _rule(self, selector):
+        m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", self.css)
+        self.assertIsNotNone(m, f"hud.css must carry a {selector} rule (#46)")
+        return m.group(1)
+
+    def test_off_switch_draws_a_bar(self):
+        body = self._rule('.g-switch[aria-checked="false"]::before')
+        self.assertRegex(body, r'content\s*:\s*""',
+                         "the off bar must be drawn (#46)")
+        self.assertRegex(body, r"(width|height)\s*:\s*\d+px",
+                         "the off bar needs a real size, not a 0px hairline (#46)")
+
+    def test_switch_is_a_bigger_target_with_a_14px_knob(self):
+        body = self._rule(".g-switch")
+        self.assertIn("height: 20px", body,
+                      ".g-switch must be 20px tall (#46)")
+        self.assertIn("width: 34px", body,
+                      ".g-switch must be 34px wide (#46)")
+        knob = self._rule(".g-switch::after")
+        self.assertIn("width: 14px", knob, "the knob must be 14px wide (#46)")
+        self.assertIn("height: 14px", knob, "the knob must be 14px tall (#46)")
+
+    def test_three_chip_patterns_are_defined(self):
+        for name in ("dot", "bar", "cross"):
+            self.assertRegex(self.css, r"\.chip\[data-pattern=\"" + name + r"\"\]",
+                             f".chip[data-pattern=\"{name}\"] must exist (#46)")
+        self.assertGreaterEqual(
+            len(re.findall(r"\.chip\[data-pattern=", self.css)), 3,
+            "at least three pattern selectors (#46)")
+
+    def test_main_writes_data_pattern_from_the_band_index(self):
+        self.assertRegex(self.main, r"dataset\.pattern\s*=",
+                         "main.js must write a data-pattern value (#46)")
+        self.assertRegex(self.main, r"lensPatternFor\s*\(",
+                         "the pattern must come from the lens band index (#46)")
+        body_start = self.main.index("function renderLensKey()")
+        body = self.main[body_start:self.main.index("\nfunction ", body_start + 10)]
+        self.assertIn("lensPatternFor(", body,
+                      "renderLensKey must pattern its band chips (#46)")
+
+    def test_pattern_paints_over_the_inline_fill(self):
+        """The PAINTING contract (retry of #46, verifier F1): the pattern must
+        actually composite, not merely exist as a selector.
+
+        `renderLensKey` writes the lens fill as an inline `background`
+        SHORTHAND (`chip.style.background = lensBandSwatch(band)` — a flat
+        colour for a band, a `linear-gradient` for a ramp). CSS resets every
+        unspecified background layer when the shorthand applies, so a
+        stylesheet `background-image` on `.chip[data-pattern=…]` is wiped
+        by the inline shorthand and never paints: all three heat bands
+        computed to the single inline gradient, pixel-identical (F1).
+        The fix paints the hatch on the chip's `::after` overlay, which no
+        inline fill can reset, and the pin holds the contract structurally:
+
+        - each pattern selector must target `::after` (the overlay), not the
+          element's own `background-image` (the clobbered layer);
+        - that `::after` must be a positioned, in-flow-free overlay inside
+          the 12px box (`content`, `position: absolute`, `inset: 0`) with a
+          real `background-image` gradient — a selector that paints nothing
+          fails here exactly as it failed in the browser;
+        - `pointer-events: none`, so the overlay can never swallow a click
+          meant for the chip (chips are click targets in the guide);
+        - `.chip` must establish the containing block (`position: relative`),
+          or an absolutely-positioned `::after` escapes the 12px box.
+
+        Fails on the attempt-1 tree (patterns on the element background,
+        clobbered by the inline shorthand) and passes on the overlay fix.
+        """
+        whole = self.css
+        for name in ("dot", "bar", "cross"):
+            sel = f'.chip[data-pattern="{name}"]::after'
+            self.assertRegex(whole, re.escape(sel) + r"\s*\{",
+                             f"{sel} must carry the pattern (#46, F1)")
+            body = re.search(re.escape(sel) + r"\s*\{([^}]*)\}", whole).group(1)
+            self.assertRegex(body, r"background-image\s*:",
+                             f"{sel} must paint a background-image gradient (#46, F1)")
+            self.assertRegex(body, r"(radial-gradient|repeating-linear-gradient)\s*\(",
+                             f"{sel} must hatch with a gradient (#46, F1)")
+        overlay = re.search(r"\.chip::after\s*\{([^}]*)\}", whole)
+        self.assertIsNotNone(overlay, ".chip::after overlay rule must exist (#46, F1)")
+        ob = overlay.group(1)
+        self.assertRegex(ob, r'content\s*:\s*""',
+                         "the chip overlay must be generated content (#46, F1)")
+        self.assertRegex(ob, r"position\s*:\s*absolute",
+                         "the chip overlay must be positioned inside the chip (#46, F1)")
+        self.assertRegex(ob, r"inset\s*:\s*0",
+                         "the chip overlay must cover the whole chip (#46, F1)")
+        self.assertRegex(ob, r"pointer-events\s*:\s*none",
+                         "the chip overlay must not swallow clicks (#46, F1)")
+        chip_m = re.search(r"(^|\n)\.chip\s*\{([^}]*)\}", whole)
+        self.assertIsNotNone(chip_m, ".chip rule must exist (#46, F1)")
+        chip = chip_m.group(2)
+        self.assertRegex(chip, r"position\s*:\s*relative",
+                         ".chip must contain its ::after overlay (#46, F1)")
+        # The three pattern selectors must not regress to painting on the
+        # element's own clobbered background-image layer.
+        for name in ("dot", "bar", "cross"):
+            self.assertNotRegex(
+                whole,
+                re.escape(f'.chip[data-pattern="{name}"]') + r"(?!::after)\s*\{[^}]*background-image",
+                f'.chip[data-pattern="{name}"] must not paint on the element '
+                "background the inline shorthand resets (#46, F1)")
+
+    def test_switch_row_height_is_absorbed(self):
+        """F2 (retry): the 34x20 switch must fit the guide row's base height
+        (40.44px at 1280 and 390, measured), not grow it by 4.4px.
+
+        `.key-row` is `padding: 4px 2px` with a 12px name line and a 14px
+        badge-line; a 20px switch in that row's first cell made the row
+        44.84px. The fix absorbs the switch into the row's ordinary padding
+        for switch rows only (`.key-row:has(> .g-switch)`), so a switch row
+        keeps the base row height while badge rows keep theirs. The pin
+        holds both halves: the absorption rule exists with the measured
+        numbers, and `.key-row`'s own padding is untouched (badge rows
+        unchanged). Fails on the attempt-1 tree, which grew switch rows.
+        """
+        key_row = self._rule(".key-row")
+        self.assertIn("padding: 4px 2px", key_row,
+                      "badge rows must keep the base padding (#46, F2)")
+        m = re.search(r"\.key-row:has\(>\s*\.g-switch\)\s*\{([^}]*)\}", self.css)
+        self.assertIsNotNone(
+            m, "switch rows must absorb the 20px switch into the row (#46, F2)")
+        body = m.group(1)
+        self.assertIn("padding: 1.8px 2px", body,
+                      "a switch row trades 2.2px of vertical padding for the "
+                      "switch height, keeping the base row height (#46, F2)")
+
+
+class ZeroMatchInspectorTests(unittest.TestCase):
+    """IMP-078 (#47): a filter that matches nothing must close the inspector.
+
+    The issue's verification prescribes these pins: `applyActiveFilter`'s
+    body calls `inspector.hide()` on the empty branch, and the non-empty
+    branch still calls `showBuilding`/`showDistrict`. The second half does
+    not describe this tree -- `applyActiveFilter` never re-shows an
+    inspector on any branch; `showBuilding`/`showDistrict` live in
+    `updateSelection`, reached through `inspector.onSelect`. So the pin
+    asserts what holds instead, from the same body: the hide is guarded by
+    the zero count (a selection inside a non-empty result keeps its
+    panel), the summary names the dropped selection, and `updateSelection`
+    still wires its show path. A region selection is outside the body's
+    scope ("a building/district"), so the guard names building and district
+    only.
+    """
+
+    def setUp(self) -> None:
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+        self.body = _js_function(self.main, "applyActiveFilter")
+
+    def test_zero_matches_hide_the_inspector(self):
+        self.assertIn("inspector.hide()",
+                      re.sub(r"//[^\n]*|/\*.*?\*/|`[^`]*`|'[^']*'|\"[^\"]*\"",
+                             "", self.body, flags=re.DOTALL),
+                      "applyActiveFilter never calls inspector.hide() (#47)")
+
+    def test_the_hide_is_guarded_by_the_zero_count(self):
+        self.assertRegex(self.body, r"result\.count\s*===\s*0",
+                         "the zero-match guard is missing (#47)")
+        hide_at = self.body.index("inspector.hide()")
+        guard_at = self.body.index("result.count === 0")
+        self.assertLess(guard_at, hide_at,
+                        "hide() runs before its zero guard (#47)")
+
+    def test_the_summary_names_the_dropped_selection(self):
+        self.assertIn("currentSelectionName()", self.body,
+                      "the dropped selection is never named (#47)")
+        self.assertRegex(self.body, r"is no longer in the result set",
+                         "the summary never says the selection left the set (#47)")
+
+    def test_the_hide_covers_buildings_and_districts_only(self):
+        self.assertRegex(self.body, r"selected\.kind\s*===\s*'building'",
+                         "a dropped building is not closed (#47)")
+        self.assertRegex(self.body, r"selected\.kind\s*===\s*'district'",
+                         "a dropped district is not closed (#47)")
+        self.assertNotRegex(self.body, r"selected\.kind\s*===\s*'region'",
+                            "a region is outside the body's scope; closing "
+                            "it would move beyond #47")
+
+    def test_the_nonempty_path_still_shows_selections(self):
+        """The issue's second pin, in the shape this tree actually has:
+        `applyActiveFilter` never re-opens a panel on any branch, but
+        `updateSelection` still wires building and district selection to
+        `showBuilding`/`showDistrict`, and `applyActiveFilter` itself
+        never hides a non-empty result's selection."""
+        head = re.search(r"^(?:export\s+)?(?:async\s+)?function\s+updateSelection\s*\(",
+                         self.main, re.MULTILINE)
+        self.assertIsNotNone(head, "no `async function updateSelection(` in main.js (#47)")
+        start = self.main.index("{", head.end() - 1)
+        depth = 0
+        update = ""
+        for index in range(start, len(self.main)):
+            if self.main[index] == "{":
+                depth += 1
+            elif self.main[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    update = self.main[start + 1:index]
+                    break
+        # The show path is the wiring at boot: `inspector.onSelect` routes
+        # every selection into `updateSelection`, whose district branch
+        # sets the folder focus that re-runs `applyActiveFilter`; the
+        # call sites that open a panel (`showBuilding`/`showDistrict`)
+        # are all through that wiring, and `applyActiveFilter` re-opens
+        # nothing on any branch. What must not move is that wiring.
+        self.assertRegex(self.main, r"inspector\.onSelect\s*=",
+                         "the inspector no longer routes selections into "
+                         "updateSelection (#47)")
+        self.assertRegex(update, r"selection\.kind\s*===\s*'building'",
+                         "updateSelection has lost its building branch (#47)")
+        self.assertRegex(update, r"selection\.kind\s*===\s*'district'",
+                         "updateSelection has lost its district branch (#47)")
+        self.assertRegex(self.main, r"inspector\.showBuilding\(",
+                         "no call site opens a building inspector (#47)")
+        self.assertRegex(self.main, r"inspector\.showDistrict\(",
+                         "no call site opens a district inspector (#47)")
+        self.assertRegex(self.body, r"state\.filterMatches\s*=\s*result\.ids",
+                         "applyActiveFilter no longer records its result set (#47)")
+        # The only hide in the body sits inside the zero guard: a
+        # non-empty result performs no hide at all.
+        outside_guard = self.body.split("result.count === 0", 1)[0]
+        self.assertNotIn("inspector.hide()", outside_guard,
+                         "a hide runs outside the zero guard (#47)")
 
 
 if __name__ == "__main__":

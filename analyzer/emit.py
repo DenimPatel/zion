@@ -27,6 +27,7 @@ from .health import _is_code as is_code_file
 from .health import review as health_review
 from .layout import ROAD_NAMES, ROOT_DISTRICT, CityLayout, DistrictLayout, build_layout
 from .metrics import FileMetrics, RepoAnalysis, district_rollup
+from .testmap import district_test_coverage
 from .walk import crosses_symlink
 
 FORMAT = "zion-city"
@@ -145,7 +146,11 @@ LEGEND_SPEC = [
     ("untested", "Risky file with no linked test -> traffic cones", "bool", "Health",
      "Traffic cones stand around a hotspot, oversized or downtown file that no test is linked to, by import or by "
      "name (test_layout.py, layout.test.ts, LayoutTest.java). That is where a regression costs the most and is "
-     "caught the least. Linking is best-effort: a test reached another way is not seen."),
+     "caught the least. Linking is best-effort: a test reached another way is not seen. "
+     "A district the manifest calls no-test-could-link is a reading limit, not a coverage finding: no test file "
+     "in that district's language exists anywhere in this repository, so nothing could have linked. The "
+     "district's testCoverage verdict in the manifest names that case beside linked and unlinked, so a "
+     "district no test could be linked to reads as never measured rather than all untested."),
     ("complexity", "15+ decision points in one definition -> cross-bracing", "points", "Health",
      "Steel cross-bracing on the facade: one definition in the file has at least 15 decision points (if, for, "
      "while, try, boolean operators). Exact for Python, heuristic elsewhere. Hard to test every path; split it."),
@@ -386,6 +391,33 @@ def _write(path: str, data: bytes) -> int:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as fh:
         fh.write(data)
+    return len(data)
+
+
+def _write_owner_only(path: str, data: bytes) -> int:
+    """Write `data` at `path` with owner-only (0o600) permissions.
+
+    For the two name tables -- ``ext.bin`` (the always-plaintext extension
+    table) and ``strings.bin`` (every repository name and text, encrypted or
+    not) -- which a world-readable mode on a shared machine would disclose to
+    every local user: the very table ``--encrypt`` exists to withhold. Created
+    with ``os.open(..., 0o600)`` so there is no open-then-chmod window in
+    which the file exists world-readable under a permissive umask (the newly
+    created mode is intersected with ``~umask``, so owner-only survives any
+    umask). A rebuild over a pre-existing file keeps that file's mode under
+    ``O_TRUNC``, so the fd is also ``fchmod``ed to tighten a previously
+    world-readable table. On platforms without ``fchmod`` (Windows) the file
+    is still written, with whatever mode the platform gives it.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as fh:
+            fh.write(data)
+    finally:
+        os.close(fd)
     return len(data)
 
 
@@ -751,6 +783,7 @@ def _district_extras(
     analysis: RepoAnalysis | None = None,
     internal: dict[str, int] | None = None,
     scc: dict[str, int] | None = None,
+    coverage: dict | None = None,
 ) -> dict:
     deps = arch.districts.get(key) if arch is not None else None
     commits, active = _district_trend(members)
@@ -761,6 +794,38 @@ def _district_extras(
     # an unwired folder is not a district of strangers, it is an island.
     inner = (internal or {}).get(key, 0)
     traffic = inner + (deps.edges_in + deps.edges_out if deps else 0)
+    # Test coverage ("is this district tested at all", Z-235), measured by
+    # `testmap.district_test_coverage` over the whole city and handed in by
+    # `build_manifest`: the per-district figure is computed once, not per
+    # district. A district that key never named -- a layout district no file
+    # carries, which `district_test_coverage` cannot see -- ships the
+    # population it has in the manifest already (its `sourceFiles` count is
+    # not this function's to re-derive), and its ratio refuses. A measured
+    # 0.0 is a finding; -1.0 says never measured. The counts ride beside the
+    # ratio so the population it was measured over is never implied.
+    stat = (coverage or {}).get(key)
+    if stat is None:
+        test_coverage = {
+            "source": len(code),
+            "tested": 0,
+            "untested": len(code),
+            "ratio": -1.0,
+            "untestedShare": -1.0,
+            "linkable": False,
+            "measured": False,
+            "verdict": "no-source" if not code else "not-measured",
+        }
+    else:
+        test_coverage = {
+            "source": stat.source,
+            "tested": stat.tested,
+            "untested": stat.untested,
+            "ratio": stat.ratio,
+            "untestedShare": stat.untested_share,
+            "linkable": stat.linkable,
+            "measured": stat.measured,
+            "verdict": stat.verdict,
+        }
     return {
         # Dependency structure (architecture.py): Ca, Ce and I = Ce / (Ca + Ce).
         "ca": deps.ca if deps else 0,
@@ -781,6 +846,7 @@ def _district_extras(
         # Tests, ownership and complexity (testmap.py, owners.py).
         "sourceFiles": len(code),
         "testedFiles": sum(1 for f in code if f.is_tested),
+        "testCoverage": test_coverage,
         "untestedRisk": sum(1 for f in members if f.untested_risk),
         "ownerDrift": sum(1 for f in members if f.owner_drift),
         "unowned": sum(1 for f in members if f.is_unowned),
@@ -1855,6 +1921,13 @@ def build_manifest(
     internal_edges = _internal_import_edges(analysis)
     scc_components, scc_of = _district_sccs(arch)
 
+    # Per-district test coverage, computed once over the whole city exactly
+    # as `testmap.district_test_coverage` documents: it reads `record.district`,
+    # which layout has already assigned, so it runs here and not in
+    # `finalize_tests`. One call for every district row below, never one per
+    # district -- `_district_extras` only reads its row out of the dict.
+    coverage = district_test_coverage(analysis)
+
     districts = []
     for index, district in enumerate(layout.districts):
         members = members_by_district.get(district.key, [])
@@ -1906,7 +1979,7 @@ def build_manifest(
                 # average -- "this neighbourhood is under active development"
                 # relative to the district's own population.
                 "heat": round(sum(f.heat for f in members) / len(members), 4) if members and flags.churn else 0.0,
-                **_district_extras(district.key, members, arch, strings, flags, analysis, internal_edges, scc_of),
+                **_district_extras(district.key, members, arch, strings, flags, analysis, internal_edges, scc_of, coverage),
                 **_grade_fields(members, analysis),
                 "newFiles": sum(1 for f in members if f.is_new) if flags.age else 0,
                 "isCbd": (
@@ -2177,7 +2250,7 @@ def install_viewer(out_dir: str) -> int:
     os.makedirs(os.path.join(out_dir, "css"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "vendor"), exist_ok=True)
 
-    for rel in ("index.html", "detail.html", os.path.join("css", "hud.css")):
+    for rel in ("index.html", "detail.html", "favicon.ico", os.path.join("css", "hud.css")):
         destination = os.path.join(out_dir, rel)
         shutil.copyfile(os.path.join(viewer, rel), destination)
         written += os.path.getsize(destination)
@@ -3033,7 +3106,7 @@ def emit_city(
     # Always plaintext, regardless of --encrypt: an extension is not a
     # filename, so withholding it behind the vault would disable ext: filters
     # in a locked city for no privacy gained.
-    bytes_written += _write(os.path.join(out_dir, "ext.bin"), ext_strings.to_bytes())
+    bytes_written += _write_owner_only(os.path.join(out_dir, "ext.bin"), ext_strings.to_bytes())
 
     # ---- floor detail ----
     #
@@ -3079,7 +3152,10 @@ def emit_city(
         crypto_seconds = _time.time() - started
 
     for path, data, _needs, _record_id in writes:
-        bytes_written += _write(os.path.join(out_dir, path), data)
+        if path == "strings.bin":
+            bytes_written += _write_owner_only(os.path.join(out_dir, path), data)
+        else:
+            bytes_written += _write(os.path.join(out_dir, path), data)
 
     # ---- finish the manifest: measured caps + finished string table ----
     #

@@ -82,7 +82,6 @@ function wantShot(id, ok) {
 async function loadPlaywright() {
   const candidates = [
     process.env.ZION_PLAYWRIGHT,
-    '/Users/pvrun/.nvm/versions/node/v24.21.0/lib/node_modules/@playwright/mcp/node_modules/playwright/index.js',
     'playwright',
   ].filter(Boolean);
   for (const c of candidates) {
@@ -395,12 +394,30 @@ const STATES = [
       }))()`);
       return { probe: p, expect: (v) => v.open && v.text > 300, why: 'City Hall did not open with content' };
     },
+    // `CityHall.show()` (#84) moves focus to #cityhall-close on open, and
+    // state 10 never closes the hall, so focus sits on a BUTTON when state
+    // 11 starts -- and since #20 a keystroke aimed at a button is the
+    // button's, not the camera's, so state 11's T was correctly swallowed.
+    // Hiding in cleanup (after the screenshot) restores the pre-state
+    // focus through the same invoker path. The assertion and picture
+    // above are untouched; this is the state-06/07 pattern.
+    cleanup: async (page) => {
+      await page.evaluate(`(() => { window.zion?.context?.cityHall?.hide?.(); })()`);
+    },
   },
   {
     name: '11-tour',
     run: async (page) => {
       await page.keyboard.press('KeyC');
       await wait(page, 500);
+      // #84: KeyC above toggled City Hall open and moved focus to its close
+      // button, so the KeyT below would be correctly swallowed by the #20
+      // typing gate (a keystroke aimed at a BUTTON is the button's). Blur
+      // that button first: `document.body.focus()` does not steal focus
+      // from a focused button, so this is explicit. The keyboard-is-on-
+      // the-city precondition is the same one states 06/07's cleanup
+      // establishes for state 08.
+      await page.evaluate(`(() => { const a = document.activeElement; if (a && a.blur) a.blur(); })()`);
       await page.keyboard.press('KeyT');
       await wait(page, 6000);
       const p = await page.evaluate(`(() => ({

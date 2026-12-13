@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import random
+import stat
 import subprocess
+import sys
 import unittest
 
 from support import (
@@ -91,6 +93,37 @@ def _carry_repo(repo: str) -> str:
         email="grace@example.com",
         date="2024-01-08T10:00:00+00:00",
     )
+    return repo
+
+
+def _coverage_repo(repo: str) -> str:
+    """A hand-counted city for `testCoverage` (#43): three source districts over
+    one test folder, every population known before the build runs.
+
+    `lib` holds three Python sources and `tests/test_service.py` imports
+    exactly one of them (`lib/linked.py`), so `lib` is `1/3` tested. `quiet`
+    holds two Python sources nothing names, so it is Python-measured at `0/2`
+    -- a real finding. `ui` holds four JavaScript sources while no test file
+    in the repo is JavaScript, so `ui` is a resolver limit, never measured.
+    `tests` holds only a test, so it has no source at all. Nothing is
+    committed after the initial commit: with one date the history-derived
+    flags degenerate, but `flags.tests` is a resolver fact and stays on.
+    """
+    _init(repo)
+    _write(repo, "lib/linked.py", "def serve():\n    return 1\n")
+    _write(repo, "lib/billing.py", "def charge():\n    return 2\n")
+    _write(repo, "lib/cart.py", "def total():\n    return 3\n")
+    _write(repo, "quiet/alpha.py", "def alpha():\n    return 1\n")
+    _write(repo, "quiet/beta.py", "def beta():\n    return 2\n")
+    _write(repo, "ui/view.js", "export function view() {\n  return 1;\n}\n")
+    _write(repo, "ui/panel.js", "export function panel() {\n  return 2;\n}\n")
+    _write(repo, "ui/grid.js", "export function grid() {\n  return 3;\n}\n")
+    _write(repo, "ui/table.js", "export function table() {\n  return 4;\n}\n")
+    _write(
+        repo, "tests/test_service.py",
+        "from lib.linked import serve\n\n\ndef test_serve():\n    assert serve() == 1\n",
+    )
+    git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
     return repo
 
 
@@ -179,8 +212,12 @@ class SingleBuildTests(TempRepoCase):
     # district_depth=1. Re-pinned deliberately in #166: 9 legend descriptions
     # + 2 flags.notes population sentences + stringTable.bytes only (proven
     # by substitution back to the pre-#166 digest); no number moved.
+    # Re-pinned deliberately in #43: district `testCoverage` payloads plus the
+    # `untested` legend sentence only (proven by strip-and-compare against a
+    # base build: head minus those two edits digests to the pre-#43 value);
+    # no geometry, index or string-table byte moved.
     FIXTURE_MANIFEST_DIGEST = (
-        "cee83c3866f45b228dcfeb78914de4ef77206132d3bb4a4c3c2e59363f7a18cb"
+        "a03f08744b8ac8140f071a59517f17568d820cc43b84ee99b3323ed814311088"
     )
 
     @staticmethod
@@ -631,6 +668,37 @@ class EmitTests(TempRepoCase):
             "vendor/three.module.js",
         ):
             self.assertTrue(os.path.exists(os.path.join(out, rel)), f"missing {rel}")
+
+    def test_built_city_ships_a_favicon_referenced_relatively(self):
+        """#153: no icon = a /favicon.ico 404 at the domain root on every load.
+
+        Both pages link `./favicon.ico` (relative, so a project-subpath deploy
+        resolves) and `install_viewer` puts the file at the output root next
+        to index.html. The icon itself is a valid ICO container <=300KB.
+        """
+        _analysis, _layout, result = self._build()
+        out = result.out_dir
+        for page in ("index.html", "detail.html"):
+            html = read_text(os.path.join(out, page))
+            self.assertIn(
+                '<link rel="icon" href="./favicon.ico">',
+                html,
+                f"{page} does not reference ./favicon.ico relatively",
+            )
+        icon = os.path.join(out, "favicon.ico")
+        self.assertTrue(os.path.exists(icon), "built city has no favicon.ico at its root")
+        data = read_bytes(icon)
+        self.assertGreater(len(data), 6)
+        self.assertLessEqual(len(data), 300 * 1024)
+        # ICO header: reserved(2)=0, type(2)=1 (icon), count(2)>=1.
+        self.assertEqual(data[0:2], b"\x00\x00")
+        self.assertEqual(data[2:4], b"\x01\x00")
+        self.assertGreaterEqual(int.from_bytes(data[4:6], "little"), 1)
+        # Source icon in the repo must satisfy the same, so a future
+        # replacement cannot silently exceed the ceiling.
+        src = read_bytes(os.path.join(ROOT, "viewer", "favicon.ico"))
+        self.assertEqual(data, src)
+        self.assertLessEqual(len(src), 300 * 1024)
 
     def test_build_is_offline_capable(self):
         """The viewer must not reference a CDN: it has to work with no network."""
@@ -1165,6 +1233,104 @@ def _splice_points(source: str, function: str = "build_single_file"):
     return needles, terminators
 
 
+# IMP-150: the inlined import map's key set, pinned. `build_single_file` walks
+# the installed `js/` tree and registers every module under `zion/<path>` plus
+# `three`, so the expected set is derived from that tree (see
+# `_expected_single_file_specifiers`) rather than typed here. The count is the
+# pin that makes a dropped (or silently added) module fail: derivation alone
+# would agree with a tree that lost one. 30 = 29 `zion/*` keys (22 top-level
+# `viewer/js/*.js` + 7 `viewer/js/parts/*.js` at the time of writing) + `three`.
+# Updating it is the conscious act of adding/removing a viewer module.
+EXPECTED_SINGLE_FILE_SPECIFIER_COUNT = 30
+
+
+def _expected_single_file_specifiers(source_root: str) -> dict[str, str]:
+    """The import-map keys a single-file build must carry, derived from the tree.
+
+    Mirrors `analyzer.emit.build_single_file`: every `*.js` under `viewer/js/`
+    (recursively, so `js/parts/*.js` registers under `zion/parts/*`) becomes a
+    `zion/<relpath without .js>` key, and the vendored three.js becomes `three`
+    when it is present -- which is how the builder decides too, so the two
+    cannot disagree about whether `three` belongs. Unlike the builder (which
+    walks the *installed* copy in the output dir) this walks the source tree:
+    `install_viewer` copies it verbatim and
+    `SingleFileLiteralTests.test_the_real_single_file_build_consumes_every_splice_literal`
+    asserts that copy still equals the source, so the derived set is the set
+    the builder walks.
+
+    Returns ``{specifier: source path relative to source_root}``. Raises
+    `AssertionError` on an empty derivation, so "no modules found" can never
+    read as "nothing to check".
+    """
+    js_root = os.path.join(source_root, "viewer", "js")
+    expected: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(js_root):
+        for name in sorted(files):
+            if not name.endswith(".js"):
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, js_root)[:-3].replace(os.sep, "/")
+            expected[f"zion/{rel}"] = os.path.relpath(path, source_root).replace(
+                os.sep, "/"
+            )
+    if os.path.exists(os.path.join(source_root, "vendor", "three.module.js")):
+        expected["three"] = "vendor/three.module.js"
+    if not expected:
+        raise AssertionError(
+            "derived no single-file specifiers from %s: the viewer tree moved "
+            "or vanished, so this test would check nothing" % js_root
+        )
+    return expected
+
+
+def _referenced_single_file_specifiers(source_root: str) -> set[str]:
+    """Every specifier the viewer modules' imports resolve to, inlined form.
+
+    Each `viewer/js/**/*.js` source is run through the builder's own
+    `_rewrite_module_specifiers` (with the module's directory inside `js/`, as
+    `build_single_file` passes it) and the resulting `from '...'` /
+    `import('...')` specifiers that are relative, `zion/...` or `three` are
+    collected. The match is textual, exactly as the builder's rewrite is, so
+    a `from './x.js'` quoted inside a comment counts too -- faithful to what
+    the emitted module graph will try to resolve, at the price of the odd
+    prose false positive a future editor may have to reword. A specifier
+    still relative after rewriting (the builder's rewrite only touches
+    `from ...`) is kept rather than normalised away, so it fails the subset
+    check in the caller loudly instead of passing here.
+
+    The entry point is not here: nothing imports `zion/main`, `index.html`
+    does (`import('./js/main.js')`, repointed by a splice the literal tests
+    already pin).
+    """
+    import re
+
+    from analyzer.emit import _rewrite_module_specifiers
+
+    pattern = re.compile(
+        r"(?:from|import)\s+['\"]([^'\"]+)['\"]|import\(['\"]([^'\"]+)['\"]\)"
+    )
+    js_root = os.path.join(source_root, "viewer", "js")
+    referenced: set[str] = set()
+    for dirpath, _dirs, files in os.walk(js_root):
+        for name in sorted(files):
+            if not name.endswith(".js"):
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, js_root)[:-3].replace(os.sep, "/")
+            rewritten = _rewrite_module_specifiers(
+                read_text(path), os.path.dirname(rel)
+            )
+            for match in pattern.finditer(rewritten):
+                specifier = match.group(1) or match.group(2)
+                if (
+                    specifier.startswith(".")
+                    or specifier.startswith("zion/")
+                    or specifier == "three"
+                ):
+                    referenced.add(specifier)
+    return referenced
+
+
 class SingleFileLiteralTests(TempRepoCase):
     """The HTML `build_single_file` splices on must still be the viewer's.
 
@@ -1362,16 +1528,69 @@ class SingleFileLiteralTests(TempRepoCase):
         head = self._where(html, IMPORTMAP_TAG)
         tail = self._where(html[head:], "</script>") + head
         imports = json.loads(html[head + len(IMPORTMAP_TAG):tail])
-        self.assertIn("three", imports["imports"])
-        inlined = [key for key in imports["imports"] if key.startswith("zion/")]
-        self.assertIn("zion/main", inlined)
-        self.assertIn("zion/detail", inlined)
-        self.assertIn("zion/parts/beacons", inlined)
-        self.assertTrue(
-            all(value.startswith("data:text/javascript;base64,") for value in imports["imports"].values()),
-            "every import-map entry must be an inlined data URL: file:// has no "
-            "origin to resolve a relative specifier against",
+        # IMP-150: assert EVERY specifier in the emitted import map, not the
+        # three this used to sample (zion/main, zion/detail,
+        # zion/parts/beacons). The expected set is derived from the viewer
+        # tree the builder walks (see `_expected_single_file_specifiers`); the
+        # count pin is the one typed number, so a module dropped from -- or
+        # added to -- the tree fails here until the pin is moved on purpose.
+        # Set equality is what makes a dropped key unpassable: "contains"
+        # checks alone would pass with any subset missing.
+        expected = _expected_single_file_specifiers(ROOT)
+        self.assertEqual(
+            len(expected),
+            EXPECTED_SINGLE_FILE_SPECIFIER_COUNT,
+            "derived %d single-file specifiers from viewer/js/ but the pin is "
+            "%d: a viewer module was added or removed, so move the pin (and "
+            "re-derive the tree) on purpose"
+            % (len(expected), EXPECTED_SINGLE_FILE_SPECIFIER_COUNT),
         )
+        self.assertEqual(
+            set(imports.get("imports", {})),
+            set(expected),
+            "the emitted import map's specifiers are not the viewer's module "
+            "tree: missing=%r unexpected=%r -- a renamed or dropped module "
+            "would ship a single-file city whose import graph resolves to "
+            "nothing"
+            % (
+                sorted(set(expected) - set(imports.get("imports", {}))),
+                sorted(set(imports.get("imports", {})) - set(expected)),
+            ),
+        )
+        # Every entry, including the ones no module imports (zion/main, the
+        # entry point), must resolve to an inlined data URL carrying that
+        # module's own rewritten source -- decoding it proves the key names
+        # the module it claims to, not just that some bytes sit behind it.
+        from analyzer.emit import _rewrite_module_specifiers
+
+        for specifier in sorted(expected):
+            with self.subTest(specifier=specifier):
+                url = imports["imports"][specifier]
+                self.assertTrue(
+                    url.startswith("data:text/javascript;base64,"),
+                    "%r must be an inlined data URL: file:// has no origin to "
+                    "resolve a relative specifier against" % specifier,
+                )
+                decoded = base64.b64decode(
+                    url[len("data:text/javascript;base64,"):]
+                ).decode("utf-8", errors="replace")
+                if specifier == "three":
+                    self.assertEqual(
+                        decoded,
+                        read_text(os.path.join(ROOT, "vendor", "three.module.js")),
+                        "'three' must inline vendor/three.module.js verbatim",
+                    )
+                else:
+                    source_path = os.path.join(ROOT, expected[specifier])
+                    rel_dir = os.path.dirname(
+                        os.path.relpath(source_path, os.path.join(ROOT, "viewer", "js"))[:-3]
+                    ).replace(os.sep, "/")
+                    self.assertEqual(
+                        decoded,
+                        _rewrite_module_specifiers(read_text(source_path), rel_dir),
+                        "%r must inline viewer/js/%s rewritten to import-map keys"
+                        % (specifier, os.path.relpath(source_path, os.path.join(ROOT, "viewer", "js"))),
+                    )
         # The element it just parsed has to end where the viewer's did. A
         # terminator that no longer matches closes the map at the wrong place
         # and orphans the rest of the tag, so this compares the byte after the
@@ -1394,7 +1613,7 @@ class SingleFileLiteralTests(TempRepoCase):
             self._where(html, "<script type=\"module\">"),
         )
 
-                # And now the seams. Rule 1 asked whether a literal occurs in the viewer
+        # And now the seams. Rule 1 asked whether a literal occurs in the viewer
         # and whether it is a whole unit; neither of those looks at the emitted
         # document, so the last of this test's work is to hold what came out to
         # the same two questions. A literal that reaches the document is replaced
@@ -1451,6 +1670,33 @@ class SingleFileLiteralTests(TempRepoCase):
             % (html.count("</style>"), source.count("</style>")),
         )
 
+    def test_every_referenced_specifier_is_in_the_expected_set(self):
+        """No viewer import may resolve outside the pinned import-map set.
+
+        The real-build test above proves the emitted map equals the tree; this
+        proves the tree's own edges land inside that same set, without a build:
+        a module importing `./nope.js` (a rename on the import side) rewrites
+        to `zion/nope`, which no key carries, so the single-file city's module
+        graph would fail at runtime while every key check stayed green. The
+        count pin is asserted here too, so the pin guards both derivations --
+        a tree that lost a module moves it whichever test runs first.
+        """
+        expected = _expected_single_file_specifiers(ROOT)
+        self.assertEqual(len(expected), EXPECTED_SINGLE_FILE_SPECIFIER_COUNT)
+        referenced = _referenced_single_file_specifiers(ROOT)
+        self.assertTrue(
+            referenced,
+            "derived no referenced specifiers from viewer/js/: the rewrite or "
+            "the scan moved, so this test would check nothing",
+        )
+        dangling = referenced - set(expected)
+        self.assertEqual(
+            dangling,
+            set(),
+            "viewer modules import specifiers the single-file import map does "
+            "not carry: %r -- rename the import or add the module (and move "
+            "EXPECTED_SINGLE_FILE_SPECIFIER_COUNT)" % sorted(dangling),
+        )
 
 
 class DegenerateAgeTests(TempRepoCase):
@@ -2608,6 +2854,101 @@ class ManifestExtensionTests(TempRepoCase):
                 district["cohesion"] == -1.0 or 0.0 <= district["cohesion"] <= 1.0, district["key"]
             )
 
+    def _district_coverage(self, result, key: str):
+        strings = read_string_table(os.path.join(result.out_dir, "strings.bin"))
+        return next(d["testCoverage"] for d in result.manifest["districts"] if strings[d["key"]] == key)
+
+    def test_district_test_coverage_ships_the_measured_ratio_and_counts(self):
+        """#43 / Z-235: `lib` is hand-counted -- three Python sources, one
+        linked by import -- so the manifest row is `tested 1 / source 3`,
+        `ratio 0.3333`, verdict `linked`, never a bare `tested: 1`."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        self.assertEqual(
+            self._district_coverage(result, "lib"),
+            {
+                "source": 3, "tested": 1, "untested": 2,
+                "ratio": 0.3333, "untestedShare": 0.6667,
+                "linkable": True, "measured": True, "verdict": "linked",
+            },
+        )
+
+    def test_a_district_with_no_source_is_not_reported_as_untested(self):
+        """#43 criterion 1, named by the issue: the `tests` folder holds a
+        test and no source, so it is `no-source` at `ratio -1.0` with an
+        empty population -- never `0` tested of something, never all-untested."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        self.assertEqual(
+            self._district_coverage(result, "tests"),
+            {
+                "source": 0, "tested": 0, "untested": 0,
+                "ratio": -1.0, "untestedShare": -1.0,
+                "linkable": False, "measured": False, "verdict": "no-source",
+            },
+        )
+
+    def test_a_district_with_measured_zero_still_reports_zero(self):
+        """Caps philosophy, the other half: `quiet` is measured -- Python
+        tests exist in this repo and none linked -- so `0.0` is a finding,
+        not a refusal. `-1.0` is reserved for never-measured."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        got = self._district_coverage(result, "quiet")
+        self.assertEqual(
+            got,
+            {
+                "source": 2, "tested": 0, "untested": 2,
+                "ratio": 0.0, "untestedShare": 1.0,
+                "linkable": True, "measured": True, "verdict": "unlinked",
+            },
+        )
+
+    def test_district_test_coverage_distinguishes_no_test_could_link(self):
+        """#43 / Z-235: `ui` is JavaScript and no JavaScript test exists
+        anywhere, so its ratio refuses (`-1.0`, `measured False`) while its
+        population still ships -- `source 4`, `untested 4` -- and the
+        `untested` legend row names this case instead of letting it read
+        as a coverage finding."""
+        _analysis, _layout, result = self.build_city(
+            _coverage_repo(self.scratch()), district_depth=1
+        )
+        got = self._district_coverage(result, "ui")
+        self.assertEqual(
+            got,
+            {
+                "source": 4, "tested": 0, "untested": 4,
+                "ratio": -1.0, "untestedShare": -1.0,
+                "linkable": False, "measured": False, "verdict": "no-test-could-link",
+            },
+        )
+        legend = {row["id"]: row for row in result.manifest["legend"]}
+        self.assertIn("no-test-could-link", legend["untested"]["description"])
+
+    def test_district_test_coverage_refuses_when_no_test_links_anywhere(self):
+        """The degenerate whole-repository case: a test file that links to
+        nothing turns `flags.tests` off, and every source district ships
+        `not-measured` at `-1.0` rather than a column of zeroes. The
+        `tests` folder itself stays `no-source` -- the population check
+        runs before the gate, as `testmap._coverage` orders it."""
+        repo = self.scratch()
+        _init(repo)
+        _write(repo, "lib/thing.py", "def go():\n    return 1\n")
+        _write(repo, "lib/other.py", "def stop():\n    return 2\n")
+        _write(repo, "tests/test_nothing.py", "def test_x():\n    assert True\n")
+        git_commit(repo, "initial", date="2024-01-01T10:00:00+00:00")
+        analysis, _layout, result = self.build_city(repo, district_depth=1)
+        self.assertFalse(analysis.flags.tests)
+        lib = self._district_coverage(result, "lib")
+        self.assertEqual((lib["source"], lib["tested"], lib["untested"]), (2, 0, 2))
+        self.assertEqual(lib["verdict"], "not-measured")
+        self.assertEqual(lib["ratio"], -1.0)
+        self.assertFalse(lib["measured"])
+        self.assertEqual(self._district_coverage(result, "tests")["verdict"], "no-source")
+
     def test_street_names_pair_two_districts_without_touching_the_streets(self):
         _analysis, _layout, result = self.build_city(
             _trade_repo(self.scratch()), district_depth=1
@@ -3443,6 +3784,85 @@ def _rel_of(result, rel: str) -> int:
 
 def _cell(rows, columns, building_id: int, name: str):
     return next(row[columns[name]] for row in rows if row[columns["id"]] == building_id)
+
+
+def _mode(path: str) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def _default_mode(control: str) -> int:
+    """The mode a plain ``open(path, "wb")`` yields in the same directory.
+
+    The comparator for "every other emitted file is untouched": a freshly
+    created normal file under the ambient umask, not a literal 0o664 that a
+    different host's umask would falsify.
+    """
+    probe = os.path.join(os.path.dirname(control), ".mode-probe")
+    with open(probe, "wb") as fh:
+        fh.write(b"")
+    try:
+        return _mode(probe)
+    finally:
+        os.unlink(probe)
+
+
+@unittest.skipIf(os.name == "nt" or not hasattr(os, "fchmod"), "POSIX file modes only")
+class SecretArtifactModeTests(TempRepoCase):
+    """`ext.bin` and `strings.bin` are the name tables: owner-only, always.
+
+    `ext.bin` is plaintext even in a locked city (extensions, by design) and
+    `strings.bin` holds every repository name and text -- the table
+    `--encrypt` withholds -- so both are created 0o600 and a rebuild tightens
+    a leftover world-readable copy. Every other emitted file keeps the
+    default mode this build inherited.
+    """
+
+    SECRET = ("ext.bin", "strings.bin")
+
+    def _built(self, name: str, encrypt: bool):
+        repo = _carry_repo(self.scratch(name))
+        return self.build_city(
+            repo,
+            district_depth=1,
+            out_dir=os.path.join(self._tmp, name),
+            encrypt=encrypt,
+            passphrase="correct horse battery staple" if encrypt else None,
+        )[2]
+
+    def test_both_name_tables_are_owner_only_in_a_plain_build(self):
+        result = self._built("plain-mode", encrypt=False)
+        for name in self.SECRET:
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), 0o600, name)
+
+    def test_both_name_tables_are_owner_only_in_an_encrypted_build(self):
+        result = self._built("locked-mode", encrypt=True)
+        for name in self.SECRET:
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), 0o600, name)
+
+    def test_no_other_emitted_file_is_restricted(self):
+        result = self._built("controls-mode", encrypt=False)
+        control = os.path.join(result.out_dir, "city.json")
+        expected = _default_mode(control)
+        for name in ("city.json", "index.json"):
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), expected, name)
+        for chunk in sorted(os.listdir(os.path.join(result.out_dir, "d"))):
+            self.assertEqual(
+                _mode(os.path.join(result.out_dir, "d", chunk)), expected, chunk
+            )
+
+    def test_a_rebuild_tightens_a_world_readable_leftover(self):
+        result = self._built("tighten-mode", encrypt=False)
+        for name in self.SECRET:
+            os.chmod(os.path.join(result.out_dir, name), 0o644)
+        repo = _carry_repo(self.scratch("tighten-repo"))
+        self.build_city(
+            repo,
+            district_depth=1,
+            out_dir=result.out_dir,
+            encrypt=False,
+        )
+        for name in self.SECRET:
+            self.assertEqual(_mode(os.path.join(result.out_dir, name)), 0o600, name)
 
 
 if __name__ == "__main__":

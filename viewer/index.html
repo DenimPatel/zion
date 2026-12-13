@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zion</title>
+<link rel="icon" href="./favicon.ico">
 <link rel="stylesheet" href="./css/hud.css">
 <script type="importmap">
 {
@@ -14,11 +15,16 @@
 </script>
 </head>
 <body>
-<!-- The city itself. A canvas has no accessible name and no text equivalent by
-     default, so a screen reader met a nameless rectangle; `role="img"` plus the
-     two descriptions below give it one. The second is #city-subtitle, which
-     main.js keeps current, so the numbers in the description are the same
-     numbers already on screen and cannot drift from them. -->
+<!-- The city itself is the page's main content: <main> wraps the canvas and
+     its description so the document has the one main landmark axe's
+     landmark-one-main and region rules ask for (the canvas + description
+     outside any landmark were the whole of both violations). The canvas
+     keeps role="img": it has no accessible name and no text equivalent by
+     default, so a screen reader met a nameless rectangle; role="img" plus
+     the two descriptions below give it one. The second is #city-subtitle,
+     which main.js keeps current, so the numbers in the description are the
+     same numbers already on screen and cannot drift from them. -->
+<main id="scene-main">
 <canvas id="scene" role="img"
         aria-label="Three-dimensional view of the repository as a city, seen from the camera"
         aria-describedby="scene-description city-subtitle"></canvas>
@@ -28,6 +34,7 @@
   can be panned, rotated, zoomed and walked through, and a building can be opened
   to read what it measures. The City guide panel beside it names every shape and
   colour, and the go-to palette opens with the Control and K keys.</p>
+</main>
 
 <div id="hud">
   <header id="titlebar">
@@ -155,7 +162,7 @@
     <button id="inspector-open-detail" hidden aria-controls="detail-overlay">Open details &#8599;</button>
   </section>
 
-  <section id="cityhall" hidden aria-label="City Hall">
+  <section id="cityhall" hidden role="dialog" aria-modal="true" aria-labelledby="cityhall-title">
     <button id="cityhall-close" title="Close">&times;</button>
     <h2 id="cityhall-title">City Hall</h2>
     <div id="cityhall-body"></div>
@@ -165,7 +172,7 @@
        document to open a real detail.html in, so this reuses the same
        detail.js render functions in place. See main.js's setupDetailOverlay
        and inspector.js's onOpenDetail wiring. -->
-  <section id="detail-overlay" hidden aria-label="Details">
+  <section id="detail-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <button id="detail-overlay-close" title="Close">&times;</button>
     <h1 id="detail-title">&mdash;</h1>
     <form id="detail-vault" hidden>
@@ -208,7 +215,7 @@
   </section>
 
   <!-- Go to anything (Ctrl+K or /): every file and folder, fuzzy-matched. -->
-  <div id="palette" hidden role="dialog" aria-label="Go to a file or folder">
+  <div id="palette" hidden role="dialog" aria-modal="true" aria-label="Go to a file or folder">
     <div class="palette-box">
       <input type="text" aria-label="Go to a file or folder"
              placeholder="Go to a file or folder…" spellcheck="false" autocomplete="off"
@@ -227,8 +234,8 @@
     <span id="tooltip-hint"></span>
   </div>
 
-  <section id="vault" hidden aria-label="Unlock">
-    <h2>Encrypted city</h2>
+  <section id="vault" hidden role="dialog" aria-modal="true" aria-labelledby="vault-title">
+    <h2 id="vault-title">Encrypted city</h2>
     <p>The skyline is real, but every name, path and source body is AES-256-GCM
        ciphertext. Geometry is unchanged: unlocking swaps labels in place.</p>
     <form id="vault-form">
@@ -259,7 +266,9 @@
       <input id="history" type="range" min="0" max="1" step="1" value="1">
       <output id="history-out">today</output>
     </div>
-    <div class="keys">
+    <details class="keys-block" open>
+      <summary>Keyboard shortcuts (14)</summary>
+      <div class="keys">
       <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</span>
       <span><kbd>Q</kbd> down &middot; <kbd>E</kbd> up, or enter</span>
       <span><kbd>Shift</kbd> faster &middot; <kbd>Alt</kbd> slower</span>
@@ -274,7 +283,8 @@
       <span><kbd>Ctrl</kbd><kbd>K</kbd> or <kbd>/</kbd> go to</span>
       <span><kbd>U</kbd> unlock</span>
       <span><kbd>Esc</kbd> release</span>
-    </div>
+      </div>
+    </details>
   </footer>
 </div>
 

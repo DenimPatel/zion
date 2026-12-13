@@ -591,10 +591,36 @@ def run_legs(legs, ctx, runner=None):
 
 
 def make_workdir(env):
-    """Scratch space for built cities: under ``$ZION_CACHE`` when set."""
-    base = env.get("ZION_CACHE") or tempfile.gettempdir()
+    """Scratch space for built cities: under ``$ZION_CACHE`` when set.
+
+    The value goes through the same validation `zion.py` applies to its own
+    builds (#33/#168): a blank, relative or file-valued `ZION_CACHE` is a
+    usage error (``SystemExit`` 2, nothing created), never a cwd-relative
+    scratch directory; unset or ``""`` keeps the system temp dir.
+    """
+    base = _zion_cache_base_for_scratch(env)
     os.makedirs(base, exist_ok=True)
     return tempfile.mkdtemp(prefix="zion-check-", dir=base)
+
+
+def _zion_cache_base_for_scratch(env):
+    """The scratch base: `zion.py`'s `ZION_CACHE` contract, temp-dir default.
+
+    Delegates to `zion.py::_validated_zion_cache` -- the one implementation
+    of the #33 semantics -- rather than copying it.  `zion.py` stays
+    importable without running its CLI (its ``main`` is guarded), and the
+    repo root goes on ``sys.path`` here because this file is run as
+    ``python3 tools/check.py``, where ``sys.path[0]`` is ``tools/``.
+    """
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    import zion
+
+    return zion._validated_zion_cache(
+        env.get("ZION_CACHE"),
+        tempfile.gettempdir(),
+        unset_hint="the system temp directory",
+    )
 
 
 def build_parser():
@@ -664,6 +690,9 @@ def main(argv=None):
     specifier = playwright_specifier(env)
     browser_ok, browser_reason = playwright_available(node, specifier, ROOT)
 
+    # Validated before anything is created: a refused ZION_CACHE exits 2
+    # here, before the browser probe's subprocesses have written anything
+    # either (make_workdir is also the first writer in this function).
     workdir = make_workdir(env)
     ctx = {
         "python": sys.executable,

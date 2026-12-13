@@ -2244,6 +2244,15 @@ async function flyToBuilding(id) {
   teleportTo({ kind: 'building', building });
 }
 
+/** The non-colour cue for a lens band (#46, IMP-077): the band index cycles
+ * dot / bar / cross, so two bands that share a blue still differ in hatch.
+ * Pure position arithmetic on the rendered order -- no colour is read or
+ * copied here, so `lensColour`/`lensBandSwatch` stay the colour owners. */
+const LENS_PATTERNS = ['dot', 'bar', 'cross'];
+function lensPatternFor(index) {
+  return LENS_PATTERNS[((index % LENS_PATTERNS.length) + LENS_PATTERNS.length) % LENS_PATTERNS.length];
+}
+
 function renderLensKey() {
   const key = document.getElementById('lens-key');
   const lens = document.getElementById('lens-select');
@@ -2252,11 +2261,17 @@ function renderLensKey() {
   // The territory pickers belong to both lens controls; show and align them here,
   // where the lens is read, so the City Guide and the Filter tab never disagree.
   syncAuthorSelects();
+  let bandIndex = 0;
   const item = (colour, label, count) => {
     const span = document.createElement('span');
     const chip = document.createElement('span');
     chip.className = 'chip';
     chip.style.background = typeof colour === 'string' ? colour : hexColour(colour);
+    // The band's position in the key, so monochrome readers can tell
+    // same-blue bands apart by hatch (#46). The guide copy clones these
+    // nodes, so the pattern rides the clone for free.
+    chip.dataset.pattern = lensPatternFor(bandIndex);
+    bandIndex += 1;
     span.append(chip, document.createTextNode(count === undefined ? label : `${label} · ${count.toLocaleString()}`));
     key.append(span);
   };
@@ -2396,6 +2411,9 @@ function setupPalette() {
   const root = document.getElementById('palette');
   if (!root) return;
   context.palette = new GoToPalette(root, {
+    // #84: the palette joins the shared dialog stack (background inert while
+    // open; its own _key trap #140 keeps cycling when it is topmost).
+    dialog: dialogHost,
     locked: () => state.source.locked,
     // The three the palette asks for by name. Until they were here it reached
     // through `window.zion.state.source` -- the same object this host already
@@ -3137,9 +3155,31 @@ function applyActiveFilter(deferSummary) {
     // query, is a sentence about what was NOT asked, and it is the only way that
     // reaches the reader. "nothing matched" and "nothing was asked" must not
     // look alike, so these are appended rather than swapped in.
-    const summary = result.warnings.length
+    let summary = result.warnings.length
       ? `${numbers}. ${result.warnings.join('. ')}.`
       : numbers;
+    // A zero-match result leaves no building or district standing, so an
+    // inspector describing one would be stale beside an empty city (#47).
+    // Name the dropped selection in the summary and close the panel through
+    // the ordinary hide path -- which restores focus to its opener and runs
+    // the selection clear -- rather than hiding it by hand. `#filter-summary`
+    // is itself a polite live region, so the naming sentence is the one
+    // announcement: `hide()` announces nothing, which keeps the drop to a
+    // single spoken sentence, with the summary's settle delay holding
+    // transient zeros back while typing. A region is a plinth of whole
+    // districts, not a building, so it stays open: the body's scope is a
+    // building or district selection.
+    let droppedSelection = '';
+    if (result.count === 0 && context.inspector && context.inspector.selected) {
+      const selected = context.inspector.selected;
+      if (selected.kind === 'building' || selected.kind === 'district') {
+        droppedSelection = currentSelectionName();
+        context.inspector.hide();
+      }
+    }
+    if (droppedSelection) {
+      summary = `${summary}. ${droppedSelection} is no longer in the result set.`;
+    }
     if (deferSummary) scheduleFilterSummary(summary);
     else writeFilterSummary(summary);
     if (context.filterResults) context.filterResults.show(result.ids, result.order);
@@ -3383,6 +3423,189 @@ function setFilterText(query) {
 }
 
 // ---------------------------------------------------------------------------
+// Dialog stack (#84, IMP-081): City Hall, the detail overlay, the vault and
+// the go-to palette are real modals now -- `role="dialog"` + `aria-modal` in
+// the markup -- and this block is the behaviour those attributes promise:
+//
+//   - focus moves INTO the dialog on open (the header close button, or the
+//     vault/detail passphrase field -- the first control a keyboard reader
+//     needs), and back to the invoker that opened it on close, exactly as
+//     the palette (#140) and the inspector already did;
+//   - Tab/Shift+Tab cycle inside the topmost open dialog and cannot walk
+//     into the guide behind it (the reported #84 defect: a full-cell panel
+//     whose Tab escaped into the HUD behind it). The palette keeps its own
+//     trap (#140); this stack composes with it -- `trapTabKeydown` either
+//     delegates to the palette's `_key` when the palette is topmost, or
+//     cycles here, so the two never double-cycle;
+//   - while any dialog is open, `#guide` and `#inspector` are `inert` (the
+//     two background panels the issue names). Inert also removes them from
+//     the tab order and the first TAB out of `#titlebar` would land in a
+//     dialog, so the cycle is belt-and-braces over the inert, not a
+//     replacement for it.
+//
+// Hand-rolled, not `<dialog>.showModal()`: the viewer composes these panels
+// in its own grid with its own Esc ladder (#13) closing one layer at a time,
+// and showModal would take over Escape/backdrop semantics that the ladder
+// already owns. The inspector stays a modeless panel on purpose -- it is
+// NOT on this stack -- and the tour is a camera mode, not a dialog.
+//
+// Invoker restoration follows the palette/inspector shape: record whatever
+// had focus when the dialog was summoned, hand it back on close if it is
+// still in the document. Two callers break that shape in ways the
+// restoration must not pretend to fix: a pointer click on the 3D City Hall
+// landmark, whose invoker is the canvas (never focusable) and would strand
+// focus on <body>; and `teleportTo`, which hides City Hall to fly to a
+// selection and then opens the inspector, whose own open moves focus into
+// the inspector -- restoring the stale invoker would fight it. Both set
+// `restoreFocus: false` (canvas clicks restore to the scene wrapper).
+// ---------------------------------------------------------------------------
+
+const DIALOG_BACKGROUND = ['guide', 'inspector'];
+const dialogStack = [];
+
+function dialogInert(on) {
+  for (const id of DIALOG_BACKGROUND) {
+    const el = document.getElementById(id);
+    if (el) el.inert = !!on;
+  }
+}
+
+/**
+ * Focusable elements inside `root`, in tab order: the same selector and
+ * visibility filter palette.js `_focusables()` uses, shared so the two
+ * traps agree on what "inside" means.
+ */
+function dialogFocusables(root) {
+  const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+  return [...root.querySelectorAll(selector)].filter(
+    (el) => !el.hidden && (el.offsetParent !== null || el.getClientRects().length > 0 || el === document.activeElement)
+  );
+}
+
+function dialogTop() {
+  return dialogStack.length ? dialogStack[dialogStack.length - 1] : null;
+}
+
+/**
+ * Cycle focus inside `root` for one Tab keydown. Returns true when the
+ * keydown was handled, so the caller can stop it. An empty dialog (no
+ * focusables) still eats the Tab: letting it through would walk focus
+ * behind it, which is the defect this trap exists to close.
+ */
+function trapTabWithin(root, event) {
+  const focusables = dialogFocusables(root);
+  if (!focusables.length) return true;
+  const at = focusables.indexOf(document.activeElement);
+  const next = event.shiftKey
+    ? focusables[(at <= 0 ? focusables.length : at) - 1]
+    : focusables[(at + 1) % focusables.length];
+  next.focus();
+  return true;
+}
+
+/**
+ * The one Tab site for the stack. When the palette is the topmost dialog
+ * its own `_key` (#140) already cycles -- defer to it (return false here)
+ * rather than cycling twice; for every other dialog cycle here. Esc is
+ * deliberately NOT handled here: the #13 ladder (closeTopEscapeLayer)
+ * owns Escape, one layer at a time, and a second Esc site is how the
+ * stacked detail-over-inspector defect happened (#13r).
+ */
+function trapTabKeydown(event) {
+  const top = dialogTop();
+  if (!top) return false;
+  if (context.palette && context.palette.isOpen && top === document.getElementById('palette')) {
+    return false;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  trapTabWithin(top, event);
+  return true;
+}
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Tab' && dialogStack.length) trapTabKeydown(event);
+}, true);
+
+/**
+ * Push a dialog onto the stack: mark the background inert and move focus
+ * to `initialFocus` (or the first focusable). `options.restoreFocus` may
+ * be false for the two callers that fight restoration (see above).
+ */
+function dialogShow(root, initialFocus, options) {
+  if (!root) return;
+  if (!dialogStack.includes(root)) dialogStack.push(root);
+  dialogInert(true);
+  const target = initialFocus && root.contains(initialFocus) ? initialFocus : dialogFocusables(root)[0];
+  if (target && target.focus) target.focus();
+  if (options && options.restoreFocus === false) return;
+}
+
+/**
+ * Pop a dialog: hide it, and when the stack empties un-inert the
+ * background BEFORE restoring focus -- an inert invoker cannot take focus,
+ * so the order is the behaviour. Restoring to a canvas/mouse invoker
+ * lands on the scene wrapper so the next Tab starts from the city, not
+ * from the top of the page.
+ */
+function dialogHide(root, invoker, options) {
+  if (!root) return;
+  const at = dialogStack.indexOf(root);
+  if (at !== -1) dialogStack.splice(at, 1);
+  root.hidden = true;
+  // The boot-time vault is unhidden by boot code with no invoker; hiding it
+  // through attemptUnlock must still leave the stack consistent.
+  if (!dialogStack.length) dialogInert(false);
+  if (options && options.restoreFocus === false) {
+    const sceneMain = document.getElementById('scene-main');
+    if (sceneMain) {
+      const canvas = document.getElementById('scene');
+      if (canvas && canvas.focus) canvas.focus();
+    }
+    return;
+  }
+  const restore = invoker && invoker.focus && document.contains(invoker)
+    && invoker.getClientRects().length > 0 ? invoker : null;
+  if (restore) {
+    restore.focus();
+  } else {
+    const canvas = document.getElementById('scene');
+    if (canvas && canvas.focus) canvas.focus();
+  }
+}
+
+/**
+ * Forget a dialog without hiding it: the palette unregisters itself on
+ * close before its own invoker restoration runs, so the stack must drop
+ * the root and un-inert the background first (palette.js `close()` calls
+ * `pop` ahead of its `invoker.focus()` -- see setupPalette).
+ */
+function dialogPop(root) {
+  const at = dialogStack.indexOf(root);
+  if (at !== -1) dialogStack.splice(at, 1);
+  if (!dialogStack.length) dialogInert(false);
+}
+
+/** The palette's view of the stack (setupPalette hands these in as `host.dialog`). */
+const dialogHost = {
+  push: (root) => dialogShow(root, root ? root.querySelector('input') : null),
+  pop: (root) => dialogPop(root),
+  trapTab: (root, event) => {
+    // The palette's `_key` deferred here (#84): when the palette is topmost
+    // main.js's trap would cycle it -- but palette.js already owns the Tab
+    // keydown, so here we only claim the event when the palette is NOT
+    // topmost (something opened over it) and let the palette cycle itself
+    // otherwise. Returning false falls through to palette.js's own cycle.
+    if (dialogTop() !== root) {
+      event.preventDefault();
+      event.stopPropagation();
+      trapTabWithin(dialogTop(), event);
+      return true;
+    }
+    return false;
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Detail overlay (S19): reuses the already-loaded main-window CitySource, so
 // opening a building's details costs no extra fetch of the manifest/strings
 // it already has resident.
@@ -3398,8 +3621,10 @@ function setupDetailOverlay() {
   // path for BOTH the button and `case 'Escape'` (#13), so the two cannot drift.
   let restore = null;
   const closeDetailOverlay = () => {
-    overlay.hidden = true;
-    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    // #84: close through the shared dialog stack -- the invoker is restored
+    // and the background un-inerted there, so the × button and the #13 Esc
+    // layer cannot drift on focus handling.
+    dialogHide(overlay, restore);
     restore = null;
   };
   context.closeDetailOverlay = closeDetailOverlay;
@@ -3410,7 +3635,9 @@ function setupDetailOverlay() {
       resetDetailPanel();
       restore = document.activeElement;
       overlay.hidden = false;
-      if (close) close.focus();
+      // #84: a dialog now -- move focus in and make the background inert
+      // (the inspector behind it, which the overlay sits over, included).
+      dialogShow(overlay, close);
       const render = kind === 'building' ? renderBuilding : renderDistrict;
       render(state.source, id).catch((error) => {
         document.getElementById('detail-title').textContent = `Could not load: ${error.message}`;
@@ -3837,6 +4064,10 @@ async function updateSelection(selection) {
   }
   if (previousFocus || state.focus) applyActiveFilter();
   renderRelationshipKey();
+  // The canvas label names the selection, so a selection change refreshes
+  // it -- silently: the inspector's own announcement already spoke the
+  // selection, and `#hud-live` must not say it twice in one breath (#30).
+  announceCameraMode({ announceLive: false });
 }
 
 const RELATIONSHIP_NAMES = {
@@ -3868,7 +4099,11 @@ function renderRelationshipKey() {
     return;
   }
   node.hidden = false;
-  const heading = document.createElement('h4');
+  // h3, not h4: this key lives directly under #inspector-title (h2), so h2→h4
+  // skipped a level and axe heading-order fired with the inspector open.
+  // The size stays the old h4's because it comes from `#relationship-key h3`
+  // in hud.css, not from the tag.
+  const heading = document.createElement('h3');
   heading.textContent = summary.kind === 'region'
     ? `What this folder imports, and what imports it (${summary.districts} districts)`
     : summary.kind === 'district'
@@ -4816,6 +5051,87 @@ document.addEventListener('pointerlockchange', onPointerLockChange);
 // Modes
 // ---------------------------------------------------------------------------
 
+const CAMERA_MODE_NAMES = {
+  fly: 'Fly view',
+  walk: 'Walk view',
+  orbit: 'Orbit view',
+  top: 'Plan view',
+  interior: 'Interior view',
+};
+
+// The last mode announcement actually spoken, so an identical re-set (V
+// pressed in walk, applyView re-entering fly, the tour wrapper firing twice
+// in one tick) does not repeat itself into `#hud-live`.
+let lastAnnouncedCameraText = '';
+
+/**
+ * The name of what is currently selected, for the scene label: the
+ * inspector's own selection when there is one, else the building
+ * `updateSelection` last took (a programmatic selection with no panel).
+ * Empty when nothing is selected -- the label then simply names the mode.
+ */
+function currentSelectionName() {
+  const source = state.source;
+  if (!source) return '';
+  const selected = context.inspector && context.inspector.selected;
+  if (selected && selected.kind === 'building' && selected.building) {
+    return source.label(selected.building) || source.s(selected.building.path);
+  }
+  if (selected && selected.kind === 'district' && selected.district) {
+    return `${source.districtLabel(selected.district)} district`;
+  }
+  if (selected && selected.kind === 'region' && selected.region) {
+    return `${source.regionLabel(selected.region)} region`;
+  }
+  if (selectedBuilding) {
+    return source.label(selectedBuilding) || source.s(selectedBuilding.path);
+  }
+  return '';
+}
+
+/**
+ * Announce the camera mode and keep `#scene`'s label current (#30).
+ *
+ * Until this, `setMode` moved between fly/walk/orbit/plan/interior with no
+ * write to `#hud-live` and the canvas kept its static "seen from the
+ * camera" label forever, so a screen-reader reader was told about a view
+ * the viewer had already left. The mode name rides the existing polite
+ * live region (the same one `announceInspector` speaks selection through);
+ * the canvas label is rewritten in the same breath, naming the mode and
+ * the current selection, and is never empty. `role="img"` and the
+ * `aria-describedby` chain in `index.html` are untouched, so the label
+ * stays a name and the descriptions stay the descriptions.
+ *
+ * A running tour is its own camera mode -- `setMode` never sets it -- so
+ * it overrides the underlying mode here, and the tour wrappers at boot
+ * call this on start/stop/pause/resume. `announceLive: false` refreshes
+ * the canvas label only (selection changes, boot): the inspector already
+ * announces the selection itself, and speaking both would say the same
+ * selection twice.
+ */
+function announceCameraMode(options) {
+  const announceLive = !options || options.announceLive !== false;
+  const tour = context.tour;
+  const modeName = tour && tour.running
+    ? (tour.paused ? 'Guided tour (paused)' : 'Guided tour')
+    : (CAMERA_MODE_NAMES[state.mode] || `${state.mode} view`);
+  const selection = currentSelectionName();
+  const text = selection ? `${modeName}, ${selection} selected` : modeName;
+  const sceneEl = document.getElementById('scene');
+  if (sceneEl) {
+    sceneEl.setAttribute('aria-label',
+      `Three-dimensional view of the repository as a city, ${modeName.toLowerCase()}${selection ? `, ${selection} selected` : ''}`);
+  }
+  if (!announceLive) {
+    lastAnnouncedCameraText = text;
+    return;
+  }
+  if (text === lastAnnouncedCameraText) return;
+  lastAnnouncedCameraText = text;
+  const live = document.getElementById('hud-live');
+  if (live) live.textContent = text;
+}
+
 function setMode(mode) {
   if (context.tour && context.tour.running) {
     context.tour.stopTour();
@@ -4831,6 +5147,11 @@ function setMode(mode) {
     context.top.handOff(context.fly);
   }
   state.mode = mode;
+  // Announce the change before any mode-specific early return below (the
+  // plan branch returns), so every path out of setMode has spoken. Heading
+  // tour captions are their own live region; setMode stops a running tour
+  // above, so what is announced here is the mode just entered (#30).
+  announceCameraMode();
   // Inside a building its own roof is not a thing you can see, so the debt pins
   // on it go with the mode. `syncDebtPins` reads `state.mode`, so the decision
   // stays in one place.
@@ -4935,6 +5256,9 @@ async function enterInterior(building) {
       '<kbd>E</kbd> or <kbd>Esc</kbd> to leave'
   );
   context.inspector.showBuilding(building);
+  // enterInterior bypasses setMode (it writes state.mode directly), so it
+  // announces here: this is the one mode transition setMode cannot see (#30).
+  announceCameraMode();
 }
 
 function exitInterior() {
@@ -4942,6 +5266,9 @@ function exitInterior() {
   state.mode = 'walk';
   context.walk.enabled = true;
   setPrompt('');
+  // Same bypass as enterInterior: Esc, Enter and the setMode ladder all
+  // land here, so the exit to walk is announced from here (#30).
+  announceCameraMode();
 }
 
 /** Start the tour, and hold it on the first stop when motion is unwelcome. */
@@ -4997,7 +5324,12 @@ function teleportTo(target) {
       size: Math.max(w, h),
     };
   }
-  context.cityHall.hide();
+  // #84: hide without restoring the City Hall invoker -- teleportTo has
+  // just shown the inspector (building kind) or is about to, and that
+  // panel's own open moves focus into itself (wireInspectorAccessibility).
+  // Restoring the stale invoker here would fight it and strand the reader
+  // back in the guide. dialogHide still pops the stack and un-inerts.
+  context.cityHall.hide({ restoreFocus: false });
   document.body.classList.remove('hall-open');
   if (state.mode === 'top') {
     // Stay on the map: glide the plan over the place instead of dropping out
@@ -5125,10 +5457,12 @@ function closeTopEscapeLayer(target, event) {
   }
   if (target === 'vault') {
     if (document.getElementById('vault').hidden) return false;
-    document.getElementById('vault').hidden = true;
+    // #84: through the dialog stack, so Esc on the vault un-inerts the
+    // background and hands focus back to the KeyU invoker (the boot-time
+    // vault has none -- dialogHide falls back to the canvas).
     const restore = context.vaultRestore;
     context.vaultRestore = null;
-    if (restore && restore.focus && document.contains(restore)) restore.focus();
+    dialogHide(document.getElementById('vault'), restore);
     return true;
   }
   if (target === 'inspector') {
@@ -5204,6 +5538,17 @@ window.addEventListener('keydown', async (event) => {
     // the old rule -- typing never moves the camera.
     if (event.code !== 'Escape') return;
   }
+  // #84: Tab inside an open dialog must cycle (the trap above), never swim
+  // to the camera handler -- but Tab's target is a BUTTON/INPUT whenever
+  // focus sits on the dialog's close button or passphrase field, so the
+  // typing gate above would swallow it and the browser's own Tab (inert
+  // notwithstanding) would walk focus out of the dialog. The capture-phase
+  // trap has already claimed the keydown (stopPropagation), so this site
+  // rarely sees it; exempting Tab here is what lets a keydown aimed at the
+  // dialog's own button reach the ladder's Esc arm and nothing else. The
+  // switch below has no Tab case, so a stray Tab that does reach it still
+  // does nothing to the camera.
+  if (event.code === 'Tab' && dialogStack.length) return;
 
   // Any deliberate movement hands control back to the player.
   const MOVEMENT_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space']);
@@ -5271,9 +5616,11 @@ window.addEventListener('keydown', async (event) => {
         // Invoker for the vault, palette-shaped: whatever had focus when U
         // summoned it is what Esc hands focus back to (#13). A boot-time vault
         // (locked city, main.js boot) has no invoker; Esc then falls to body.
+        // #84: shown through the dialog stack, so focus moves to the
+        // passphrase and the background goes inert while it is open.
         context.vaultRestore = document.activeElement;
         document.getElementById('vault').hidden = false;
-        document.getElementById('vault-passphrase').focus();
+        dialogShow(document.getElementById('vault'), document.getElementById('vault-passphrase'));
       }
       break;
     case 'KeyE':
@@ -5350,6 +5697,22 @@ async function refreshLabelsAfterUnlock() {
   context.resident = context.streamer.buildings();
   state.source.buildings = context.resident;
   context.inspector.hide();
+  // #84 chokepoint: the boot-time vault registers on the dialog stack at
+  // boot (dialogShow in boot()), and EVERY unlock path that reaches here --
+  // interactive passphrase (attemptUnlock), `&rawkey=` self-test, `&pass=`
+  // self-test -- must pop that entry exactly once so the stack matches the
+  // hidden panel and inert clears. attemptUnlock used to pop inline after
+  // this call; the rawkey path never did, leaving [vault] on the stack
+  // forever (inert stuck, later dialogHide never un-inerting). Pop-by-
+  // identity here: if the entry is already gone (double unlock, or Esc
+  // already closed it) this is a no-op and never pops a different dialog.
+  // Focus is NOT moved here: attemptUnlock restores the KeyU invoker after
+  // its own setVaultStatus; the rawkey path has no invoker to restore.
+  const vaultEl = document.getElementById('vault');
+  if (vaultEl && dialogStack.includes(vaultEl)) {
+    dialogStack.splice(dialogStack.indexOf(vaultEl), 1);
+    if (!dialogStack.length) dialogInert(false);
+  }
   // Notes are keyed by the repository's name and each file's path, both of
   // which only exist once the labels do.
   setupNotes();
@@ -5392,6 +5755,15 @@ async function attemptUnlock(passphrase) {
       'Geometry unchanged.'
   );
   document.getElementById('vault').hidden = true;
+  // #84: the stack pop itself now lives in refreshLabelsAfterUnlock (the
+  // common chokepoint every unlock path passes through -- above). What
+  // remains passphrase-specific is restoring the KeyU invoker; a wrong
+  // passphrase returns false above without touching the panel -- the
+  // dialog stays open, trapped and locked, exactly as before.
+  const vaultEl = document.getElementById('vault');
+  const restore = context.vaultRestore;
+  context.vaultRestore = null;
+  if (restore && restore.focus && document.contains(restore) && !dialogStack.includes(vaultEl)) restore.focus();
   return true;
 }
 
@@ -8072,6 +8444,80 @@ async function runSelfTest() {
       check('palette-trap', true, 'no palette');
     }
 
+    // City Hall is a modal dialog (#84): role/aria-modal in the markup,
+    // focus moved in on open, Tab trapped inside, background inert, and
+    // hide() hands focus back to the invoker. Synchronous like
+    // palette-trap above (no await, no new bound owed): the handler
+    // contract is pinned here and the real-key proof is the Playwright
+    // probe on #84. City Hall is opened explicitly via show() so the
+    // invoker/focus assertions do not depend on whatever the earlier
+    // steps left focused.
+    {
+      const hall = document.getElementById('cityhall');
+      const hallBtn = document.getElementById('panels-toggle');
+      hallBtn.focus();
+      context.cityHall.show();
+      const hallOpen = context.cityHall.open
+        && hall.getAttribute('role') === 'dialog'
+        && hall.getAttribute('aria-modal') === 'true'
+        && hall.getAttribute('aria-labelledby') === 'cityhall-title'
+        && document.getElementById('cityhall-title') !== null
+        && hall.contains(document.activeElement);
+      const hallInert = document.getElementById('guide').inert === true
+        && document.getElementById('inspector').inert === true;
+      const hallTab = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(hallTab);
+      const hallTabsInside = hall.contains(document.activeElement);
+      const hallShiftTab = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(hallShiftTab);
+      const hallShiftInside = hall.contains(document.activeElement);
+      context.cityHall.hide();
+      // closedRestores (#84 retry): inert must clear exactly when the LAST
+      // dialog closes. On a locked boot the vault dialog is underneath City
+      // Hall and correctly still open, so inert rightly stays set after the
+      // hall hides -- asserting inert===false unconditionally reddened every
+      // locked-city run even though the stack was truthful. The contract is:
+      // inert iff the stack is non-empty.
+      const hallClosed = !context.cityHall.open
+        && document.activeElement === hallBtn
+        && (document.getElementById('guide').inert === (dialogStack.length > 0))
+        && (document.getElementById('inspector').inert === (dialogStack.length > 0));
+      check('dialog-trap-cityhall',
+        hallOpen && hallInert && hallTabsInside && hallShiftInside && hallClosed,
+        `open=${hallOpen} inert=${hallInert} tab=${hallTabsInside} shiftTab=${hallShiftInside} closedRestores=${hallClosed}`);
+    }
+
+    // The vault dialog (#84), encrypted cities only: KeyU shows it through
+    // the stack, focus lands on the passphrase, Tab stays inside, and Esc
+    // (the ladder's vault arm) closes it and restores the invoker -- the
+    // wrong-passphrase case stays open and locked because attemptUnlock
+    // returns false without hiding (pinned by vault-rejects-* above and the
+    // Playwright probe; PBKDF2 never settles here). On a plain city there
+    // is no vault to open, so the check reports not-run rather than failing
+    // the 157. Synchronous: no await, no bound owed.
+    if (context.vault && context.vault.encrypted) {
+      const vaultEl = document.getElementById('vault');
+      const vaultBtn = document.getElementById('view-link');
+      vaultBtn.focus();
+      context.vaultRestore = document.activeElement;
+      vaultEl.hidden = false;
+      dialogShow(vaultEl, document.getElementById('vault-passphrase'));
+      const vaultOpen = !vaultEl.hidden
+        && vaultEl.getAttribute('role') === 'dialog'
+        && vaultEl.getAttribute('aria-modal') === 'true'
+        && document.activeElement === document.getElementById('vault-passphrase');
+      const vaultTab = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(vaultTab);
+      const vaultTabsInside = vaultEl.contains(document.activeElement);
+      closeTopEscapeLayer('vault');
+      const vaultClosed = vaultEl.hidden && document.activeElement === vaultBtn
+        && document.getElementById('guide').inert === false;
+      check('dialog-trap-vault', vaultOpen && vaultTabsInside && vaultClosed,
+        `open=${vaultOpen} tab=${vaultTabsInside} escClosesRestores=${vaultClosed}`);
+    } else {
+      check('dialog-trap-vault', true, 'not encrypted: no vault dialog to trap');
+    }
+
     // A movement key aimed at a HUD control must not fly the camera (#20):
     // with #lens-select focused, W changes neither the fly position nor the
     // lens -- and a held W must not even enter the fly camera's key set,
@@ -8782,6 +9228,13 @@ async function boot() {
   if (context.vault.encrypted && state.source.locked) {
     setupVaultPanel();
     document.getElementById('vault').hidden = false;
+    // #84: the boot-time vault is a dialog too -- register it on the stack
+    // (background inert, Tab trapped) without moving focus: there is no
+    // invoker yet and the reader has not asked for the passphrase. KeyU
+    // re-show focuses the field through dialogShow. A rawkey unlock leaves
+    // the panel visible and trapped; Esc closes it via the ladder (#13),
+    // which is the documented non-destructive hide.
+    dialogShow(document.getElementById('vault'), null, { restoreFocus: false });
   }
 
   progress('building the sky');
@@ -8886,6 +9339,10 @@ async function boot() {
     body: document.getElementById('cityhall-body'),
     title: document.getElementById('cityhall-title'),
     close: document.getElementById('cityhall-close'),
+    // #84: City Hall is a modal dialog -- the shared stack traps Tab inside
+    // it, inerts the guide/inspector behind it, moves focus to its close
+    // button on open and restores the invoker on hide().
+    dialog: { show: dialogShow, hide: dialogHide },
   });
   context.cityHall.onTeleport = teleportTo;
   context.tour = new Tour(THREE, state.source, camera, context.flight, {
@@ -8904,12 +9361,61 @@ async function boot() {
       if (context.city) context.city.highlightDistrict(district.id);
     },
   });
+  // The tour is a camera mode setMode never sets, and every caller drives
+  // it directly (KeyT, startTour, Esc, the movement-key takeover in
+  // main's key handler, the self-test) -- so its own methods are wrapped
+  // here, the one place all of them pass through, to announce start, stop
+  // and hold. The caption stays tour.js's own live region; this speaks
+  // only the mode itself, once per change (#30).
+  {
+    const tourStart = context.tour.start.bind(context.tour);
+    context.tour.start = (...args) => {
+      // A restart when already running stops first inside start(); announce
+      // after, so the text names the running tour either way.
+      const result = tourStart(...args);
+      if (context.tour.running) announceCameraMode();
+      return result;
+    };
+    const tourStop = context.tour.stopTour.bind(context.tour);
+    context.tour.stopTour = (...args) => {
+      const wasRunning = context.tour.running;
+      const result = tourStop(...args);
+      if (wasRunning) announceCameraMode();
+      return result;
+    };
+    const tourPause = context.tour.pause.bind(context.tour);
+    context.tour.pause = (...args) => {
+      const result = tourPause(...args);
+      if (context.tour.paused) announceCameraMode();
+      return result;
+    };
+    const tourResume = context.tour.resume.bind(context.tour);
+    context.tour.resume = (...args) => {
+      const result = tourResume(...args);
+      if (context.tour.running && !context.tour.paused) announceCameraMode();
+      return result;
+    };
+  }
   {
     const controls = document.getElementById('controls');
     const hud = document.getElementById('hud');
     const measure = () => hud.style.setProperty('--controls-height', `${controls.offsetHeight}px`);
     measure();
     if (window.ResizeObserver) new ResizeObserver(measure).observe(controls);
+    // The keyboard reference is a native `<details>` (#23): open on desktop
+    // (the markup attribute), collapsed by default at <=900px, and the
+    // summary toggles it. A closed details contributes 0x0 to its parent,
+    // so the open state -- not CSS on `.keys` -- is what keeps the desktop
+    // footer identical to the pre-details layout. Crossing the breakpoint
+    // re-syncs, so a resize never leaves the list in the wrong state.
+    const keysBlock = document.querySelector('.keys-block');
+    if (keysBlock) {
+      const narrow = window.matchMedia('(max-width: 900px)');
+      const syncKeysBlock = () => { keysBlock.open = !narrow.matches; };
+      syncKeysBlock();
+      if (narrow.addEventListener) narrow.addEventListener('change', syncKeysBlock);
+      else if (narrow.addListener) narrow.addListener(syncKeysBlock);
+    }
   }
   document.getElementById('tour-pause').addEventListener('click', (event) => {
     context.tour.togglePause();
@@ -8946,6 +9452,10 @@ async function boot() {
   setupViewLinks();
 
   loading.classList.add('done');
+  // The canvas opens naming its mode (fly, no selection yet) rather than
+  // the static markup label it was served with (#30). Silent: nothing has
+  // changed, so `#hud-live` stays empty for the first real announcement.
+  announceCameraMode({ announceLive: false });
   window.zion = {
     state,
     scene,

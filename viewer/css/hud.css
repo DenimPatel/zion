@@ -51,6 +51,13 @@ html, body {
 }
 
 #scene { display: block; width: 100vw; height: 100vh; touch-action: none; }
+/* #scene-main is the document's one <main> landmark (see index.html). It must
+   take no layout space of its own: the canvas already sizes the viewport and
+   #hud is fixed inset:0, so a block <main> pushing a full-height canvas past
+   the fold would shift the page. contents makes the wrapper transparent to
+   layout; the canvas and its visually-hidden description keep their exact
+   boxes, and axe still sees both inside the landmark. */
+#scene-main { display: contents; }
 
 /* Off screen, not out of the tree. A `display: none` or `visibility: hidden`
    would remove the text from the accessibility tree, which is the one thing this
@@ -250,6 +257,21 @@ h2 {
 }
 .key-row:hover { background: rgba(255, 179, 71, 0.07); }
 .key-row.open { background: rgba(255, 179, 71, 0.09); }
+/* A switch row absorbs the 20px switch into its vertical padding (#46, F2):
+   the row's base height (40.44px measured: 4px padding + the name line +
+   2px gap + the one-line short + 4px) is set by the text lines, and the
+   20px switch centred in the first cell made the row 44.84px on attempt 1.
+   Trading 2.2px of that padding (4px -> 1.8px top/bottom, measured: the
+   switch track is 20px against the 15.59px name line, a 4.41px difference
+   the 2x gap and the two text tracks already partly absorb) keeps a switch
+   row at the base height at both widths, while badge rows keep the ordinary
+   padding -- their first cell is a text badge, not a control, and nothing
+   tall needs absorbing. 1.8px is the measured figure (1px undershoots to
+   38.84px, 0px to 36.84: the switch then sets the row), not a round one.
+   `:has()` is already this sheet's narrow-width idiom (see the guide/
+   inspector stand-down), and a switch row is the only row whose first cell
+   is a button. */
+.key-row:has(> .g-switch) { padding: 1.8px 2px; }
 .key-row .g-name {
   grid-column: 3;
   background: none;
@@ -306,13 +328,20 @@ h2 {
 #guide-reset { margin-top: 8px; }
 #guide-reset[hidden] { display: none; }
 
-/* The switch: a small toggle, or a badge on a row with nothing to switch. */
+/* The switch: a small toggle, or a badge on a row with nothing to switch.
+   (#46, IMP-077) Sizing is the acceptance's floor -- 34x20 with a 14px knob.
+   It overflows the row's 32px first grid track symmetrically (the same
+   reason the 10px "ALWAYS" badge below wraps it), so the name column does
+   not move; and a switch row trades its vertical padding for the switch
+   height below (`.key-row:has(> .g-switch)`), so the row keeps the base
+   height it had at the old 24x14 switch instead of growing by the taller
+   track (verifier F2 on attempt 1: 40.44 -> 44.84). */
 .g-switch {
   grid-column: 1;
-  width: 24px;
-  height: 14px;
+  width: 34px;
+  height: 20px;
   padding: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--accent);
   background: var(--accent);
   position: relative;
@@ -321,16 +350,34 @@ h2 {
 .g-switch::after {
   content: "";
   position: absolute;
-  top: 1px;
-  right: 1px;
-  width: 10px;
-  height: 10px;
+  top: 2px;
+  right: 2px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: #0b1220;
   transition: right 0.12s ease;
 }
+/* The off state must not be colour alone (#46): the knob slides left *and*
+   a horizontal bar is drawn across the track, so "off" reads as a struck-
+   through pill in monochrome and under forced colours, where the amber fill
+   and the grey border collapse to the same system colour. The bar's ink is
+   the off border's own #64748b -- no new hex, and the key-row's text
+   contrast is untouched because the bar sits inside the switch, not under
+   any label. */
 .g-switch[aria-checked="false"] { background: transparent; border-color: #64748b; }
-.g-switch[aria-checked="false"]::after { right: 11px; background: #64748b; }
+.g-switch[aria-checked="false"]::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  top: 50%;
+  height: 3px;
+  margin-top: -1px;
+  border-radius: 2px;
+  background: #64748b;
+}
+.g-switch[aria-checked="false"]::after { right: 16px; background: #64748b; }
 .g-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .g-badge {
   grid-column: 1;
@@ -571,11 +618,56 @@ body.labels-hidden #map-labels { display: none; }
 .chip {
   display: inline-block;
   box-sizing: border-box;
+  position: relative;
   width: 12px;
   height: 12px;
   border-radius: 2px;
   border: 1px solid rgba(232, 236, 244, 0.34);
   vertical-align: -1px;
+}
+/*
+ * A lens band must not be colour alone (#46, IMP-077): two bands sharing a
+ * blue read as one band in monochrome. `renderLensKey` writes
+ * `data-pattern` from the band index, cycling dot / bar / cross.
+ *
+ * The hatch paints on the chip's `::after` overlay, never on the element's
+ * own `background-image`: `renderLensKey` writes the fill as an inline
+ * `background` *shorthand*, which resets every unspecified background layer
+ * when it applies, so a stylesheet `background-image` on the element is
+ * wiped before it can composite (verifier F1 on attempt 1: all three heat
+ * bands computed to the single inline gradient, pixel-identical). The
+ * overlay is a separate paint layer the inline fill cannot reset, so the
+ * hatch composites over the fill either way -- a flat band colour or a
+ * ramp gradient -- and `lensColour`/`lensBandSwatch` stay the only colour
+ * owners. Ink is the sheet's own label ink (`--ink`) at reduced alpha (no
+ * new hex); under forced colours the fill is forced away and the overlay
+ * survives as the carrier, which is the point. The overlay is
+ * click-through (`pointer-events: none`): chips are click targets in the
+ * guide, and a hatch must never swallow the click. Patterns only ever add
+ * paint inside the existing 12px box -- no size, position or layout change.
+ */
+.chip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.chip[data-pattern="dot"]::after {
+  /* Centred in its 6px tile (`circle at 50% 50%`), so the 12px chip holds a
+     2x2 grid of dots fully inside the box. The attempt-1 form
+     (`radial-gradient(circle, …)` + `background-position: 3px 3px`) centred
+     its dot on the tile corner instead, clipping half-dots at the chip's
+     edges -- visible in the retry's pixel leg as edge blobs, not a dot grid. */
+  background-image: radial-gradient(circle at 50% 50%, rgba(232, 236, 244, 0.95) 1.2px, transparent 1.3px);
+  background-size: 6px 6px;
+}
+.chip[data-pattern="bar"]::after {
+  background-image: repeating-linear-gradient(0deg, rgba(232, 236, 244, 0.95) 0 2px, transparent 2px 6px);
+}
+.chip[data-pattern="cross"]::after {
+  background-image:
+    repeating-linear-gradient(45deg, rgba(232, 236, 244, 0.9) 0 2px, transparent 2px 6px),
+    repeating-linear-gradient(-45deg, rgba(232, 236, 244, 0.9) 0 2px, transparent 2px 6px);
 }
 
 /* ---------- controls ---------- */
@@ -593,6 +685,23 @@ footer#controls {
 input[type="range"] { width: 132px; accent-color: var(--accent); }
 output { font-family: var(--mono); font-size: 11px; color: var(--accent); min-width: 42px; }
 .keys { display: flex; flex-wrap: wrap; gap: 4px 13px; color: var(--ink-dim); font-size: 11.5px; }
+/* The keyboard reference is native disclosure (#23): the inner `.keys` is
+   kept verbatim because `test_docs.py` pins the footer `<kbd>` set through
+   it. On desktop the list is always expanded and the summary is hidden, so
+   the desktop footer is pixel-for-pixel the old one; only the narrow
+   viewport collapses it, giving a phone back the ~140px the reference used
+   to take. The summary keeps the generic `:focus-visible` ring below --
+   native details is keyboard-operable, so nothing here may remove it. */
+.keys-block > summary { display: none; }
+/* The wrapper box is removed from layout so the footer sizes from `.keys`
+   as when `.keys` was its direct child; the details stays *open* (markup
+   attribute + the media-query sync in main.js), because a closed details
+   contributes 0x0 to its parent no matter what is declared on `.keys`
+   (measured: `.keys` 832px tall/0 wide inside a 46px footer, painting
+   nothing). The narrow viewport below restores the box and closes the
+   details by default, where the closed state then hides `.keys`. */
+.keys-block { display: contents; }
+.keys-block > .keys { display: flex; }
 kbd {
   font-family: var(--mono);
   font-size: 10px;
@@ -1483,7 +1592,7 @@ body.panels-hidden #minimap:not(.collapsed) { opacity: 0.85; }
    were actually drawn in, read from selection.js, so the key cannot drift. */
 #relationship-key { margin-top: 8px; }
 #relationship-key[hidden] { display: none; }
-#relationship-key h4 {
+#relationship-key h3 {
   margin: 0 0 4px;
   font-size: 10px;
   letter-spacing: 0.12em;
@@ -1654,7 +1763,14 @@ summary:focus-visible,
      a broken control, so the label keeps its words and the slider gives way. */
   .control label { white-space: nowrap; }
   #history-control { grid-column: 1 / -1; }
-  .keys { grid-column: 1 / -1; }
+  .keys-block { display: block; grid-column: 1 / -1; }
+  /* Collapsed by default on phones (#23): the reference list is one tap
+     away, not 140px of every phone frame. The summary reappears here --
+     desktop hides it -- and the native `details:not([open])` hiding does
+     the collapsing; opening it shows `.keys` again. */
+  .keys-block > summary { display: block; cursor: pointer; color: var(--ink-dim); }
+  .keys-block:not([open]) > .keys { display: none; content-visibility: hidden; }
+  .keys-block[open] > .keys { display: flex; content-visibility: visible; }
   input[type="range"] { flex: 1 1 0; width: auto; min-width: 0; }
   #history-control input[type="range"] { flex: 1 1 auto; }
   output { min-width: 34px; }

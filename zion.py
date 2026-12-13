@@ -37,11 +37,52 @@ from analyzer.walk import FileWalker
 # --------------------------------------------------------------------------
 
 
+def _validated_zion_cache(raw, default, *, unset_hint) -> str:
+    """The `ZION_CACHE` contract, shared by `zion.py` and `tools/check.py` (#168).
+
+    ``raw`` is the env value (``None`` when unset); ``default`` is what an
+    unset or empty value means for the caller, and ``unset_hint`` is that
+    destination spelled out for the refusal messages.  A set-but-unusable
+    value is a usage error, never a silent fallback: a relative,
+    whitespace-only or file-valued `ZION_CACHE` used to relocate every build
+    to a cwd-dependent directory, invisibly.  `""` is unset (the historical
+    `os.environ.get(...) or default` reading), an absolute path that does
+    not exist yet is fine (the caller creates it), and `~` expands.
+    """
+    if raw is None or raw == "":
+        return default
+    value = raw.strip()
+    if not value:
+        print("error: ZION_CACHE is blank; set ZION_CACHE to an absolute directory "
+              f"path, or unset it to use {unset_hint}", file=sys.stderr)
+        raise SystemExit(2)
+    expanded = os.path.expanduser(value)
+    if not os.path.isabs(expanded):
+        print(f"error: ZION_CACHE must be an absolute directory path, got {raw!r}; "
+              "set ZION_CACHE to an absolute path (for example /tmp/zion-cache), "
+              f"or unset it to use {unset_hint}", file=sys.stderr)
+        raise SystemExit(2)
+    base = os.path.abspath(expanded)
+    if os.path.exists(base) and not os.path.isdir(base):
+        print(f"error: ZION_CACHE is not a directory: {base}; "
+              f"set ZION_CACHE to an absolute directory path, or unset it to use {unset_hint}",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return base
+
+
+def _zion_cache_base() -> str:
+    """Where default build output roots: `$ZION_CACHE`, else `~/.cache/zion`."""
+    return _validated_zion_cache(
+        os.environ.get("ZION_CACHE"),
+        os.path.join(os.path.expanduser("~"), ".cache", "zion"),
+        unset_hint="~/.cache/zion",
+    )
+
+
 def cache_dir_for(root: str) -> str:
     """Build output outside the analyzed repo, so analyzing never writes to it."""
-    base = os.environ.get("ZION_CACHE") or os.path.join(
-        os.path.expanduser("~"), ".cache", "zion"
-    )
+    base = _zion_cache_base()
     slug = os.path.basename(os.path.abspath(root).rstrip("/")) or "repo"
     digest = hashlib.sha256(os.path.abspath(root).encode("utf-8")).hexdigest()[:10]
     return os.path.join(base, f"{slug}-{digest}")
@@ -312,6 +353,21 @@ def cmd_build(args, passphrase: str | None = None) -> int:
     print(f"Zion built {os.path.basename(os.path.abspath(root)) or root}")
     print(f"  output        {out_dir}" + ("" if explicit else "  (cache dir, from cache_dir_for)"))
     print(f"  buildings     {len(analysis.files)} in {len(layout.districts)} districts")
+    # #44 (IMP-043): a capped city is partial, and the manifest's disclosure
+    # (`meta.truncation`) must reach the terminal too -- one line naming the
+    # cap, the kept count and the selection rule, read from the very manifest
+    # just written (`result.manifest`) so the printed numbers can never drift
+    # from the filed ones. `dropped` is null by construction (the walker
+    # discards the tail uncounted), so it renders as "tail not counted",
+    # never as a measured 0. Uncapped, nothing prints: silence is the claim.
+    truncation = result.manifest.get("meta", {}).get("truncation") if result.manifest else None
+    if truncation and analysis.truncated:
+        dropped = truncation.get("dropped")
+        dropped_text = "tail not counted" if dropped is None else f"{human_int(dropped)} dropped"
+        print(f"  truncation    --max-buildings cap {human_int(truncation['cap'])}: "
+              f"kept {human_int(truncation['kept'])}, {dropped_text}; "
+              f"keeps the first N files by repository-relative path "
+              f"(alphabetically first) -- not the largest, hottest or most coupled")
     print(f"  source        {human_bytes(result.source_bytes)} of source written")
     print(f"  city size     {human_bytes(result.bytes_written)}")
     print(f"  analyze       {elapsed_analysis:.2f}s")
