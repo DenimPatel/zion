@@ -588,15 +588,72 @@ _RE_TYPE_DECL = re.compile(r"\b(?:class|interface|trait|protocol|struct)\s+[A-Za
 _RE_ABSTRACT_DECL = re.compile(
     r"\b(?:interface|trait|protocol)\s+[A-Za-z_$][\w$]*|\babstract\s+(?:\w+\s+)*class\b"
 )
-# C++ pure virtual: `virtual void f() = 0;`
-_RE_PURE_VIRTUAL = re.compile(r"\bvirtual\b[^;{]*\)\s*(?:const\s*)?=\s*0\s*;")
+# C++ pure virtual: `virtual void f() = 0;`  (IMP-147)
+#
+# The old one-shot pattern `\bvirtual\b[^;{]*\)\s*(?:const\s*)?=\s*0\s*;` was
+# quadratic under `.search`: with no `;` or `{` after it, the unbounded middle
+# of every `virtual` occurrence rescanned to end of file -- 4.0x per doubling,
+# 7.5 s on a 136 KB crafted file.  A lazy middle does not fix that (it still
+# rescans per occurrence), and a tempered middle that stops at the next
+# `virtual` would change the match span when one sits inside the first match's
+# middle, so the scan is written out instead: one pass over `virtual`
+# occurrences, each examined only up to the next `;` or `{` (the old middle's
+# barrier), with the tail pattern alone deciding the rest.  The next-`;`/`{`
+# cursors only ever advance, so no terminator is rescanned from an earlier
+# start -- per-`virtual` `find`s would rescan to EOF whenever one terminator
+# is absent from the file.  At most one `)` in a segment can start a matching
+# tail, so the span is the old pattern's.
+_RE_VIRTUAL_WORD = re.compile(r"\bvirtual\b")
+_RE_PURE_VIRTUAL_TAIL = re.compile(r"\s*(?:const\s*)?=\s*0\s*;")
+
+
+def _pure_virtual_span(text: str) -> tuple[int, int] | None:
+    """Span of the first pure-virtual match in `text`, or None -- the old search's span.
+
+    One monotone pass: `semi`/`brace` are the next terminators at or after the
+    current position, advanced only forward, so the position of the next `;`
+    is never rescanned from an earlier start.  (Re-finding the *absent*
+    terminator from every `virtual` -- e.g. `find("{")` on a file with no `{`
+    -- costs a full scan to EOF per occurrence and is quadratic; that was
+    attempt 1's shape (b)/(c) regression.  Caching the EOF miss alone would
+    fix those two, but the monotone advance makes the whole scan linear by
+    construction.)  `word`/`paren` likewise only move forward.
+    """
+    pos = 0
+    # Next `;` / `{` at or after pos (-1 == none left; once -1, stays -1).
+    semi = text.find(";", pos)
+    brace = text.find("{", pos)
+    while True:
+        word = _RE_VIRTUAL_WORD.search(text, pos)
+        if word is None:
+            return None
+        # Advance both terminators to the first at/after word.start().  A
+        # terminator already past the word stays; a -1 stays -1 (no terminator
+        # left at/after any later position either), so the min-semantics below
+        # (which segment, if any, this word ends) are unchanged.
+        while semi != -1 and semi < word.start():
+            semi = text.find(";", semi + 1)
+        while brace != -1 and brace < word.start():
+            brace = text.find("{", brace + 1)
+        if semi == -1 and brace == -1:
+            return None  # no terminator left: no later occurrence can match either
+        if brace != -1 and (semi == -1 or brace < semi):
+            pos = brace + 1  # this segment cannot match; a later one still may
+            continue
+        paren = text.find(")", word.start())
+        while paren != -1 and paren < semi:
+            tail = _RE_PURE_VIRTUAL_TAIL.match(text, paren + 1)
+            if tail is not None and tail.end() == semi + 1:
+                return (word.start(), semi + 1)
+            paren = text.find(")", paren + 1)
+        pos = semi + 1  # no `)` in this segment can match; skip past it
 
 
 def _abstractness(masked_lines: list[str], language: str) -> tuple[int, int]:
     text = "\n".join(masked_lines)
     classes = len(_RE_TYPE_DECL.findall(text))
     abstract = len(_RE_ABSTRACT_DECL.findall(text))
-    if language == "cpp" and _RE_PURE_VIRTUAL.search(text):
+    if language == "cpp" and _pure_virtual_span(text) is not None:
         abstract += 1
     return classes, min(abstract, classes)
 

@@ -1334,6 +1334,128 @@ class MethodFormBacktrackingTests(unittest.TestCase):
         self.assertLess(elapsed, self.LIMIT)
 
 
+class PureVirtualBacktrackingTests(unittest.TestCase):
+    r"""IMP-147: the pure-virtual test must not rescan to end of file per occurrence.
+
+    `_RE_PURE_VIRTUAL` used to be `\bvirtual\b[^;{]*\)\s*(?:const\s*)?=\s*0\s*;`
+    under `.search`: with no `;` or `{` after a `virtual`, the unbounded middle
+    rescanned to end of file, so k occurrences cost k-squared. The fix scans
+    each `virtual`'s segment once (see `_pure_virtual_span`), so the adversarial
+    shape has a single pass and is linear. `_abstractness` uses the scan, and
+    the old pattern object is gone -- the structural pin keeps it gone.
+
+    The scan must stay single-pass even when one terminator is absent from
+    the file (`test_semi_only_input_runs_linearly`, `test_brace_only_…`):
+    re-finding the absent terminator from every `virtual` rescans to EOF and
+    is quadratic again -- attempt 1's regression, found on verify.
+    """
+
+    ADVERSARIAL_REPS = 4000
+    LIMIT = 5.0
+
+    @staticmethod
+    def _adversarial():
+        """`virtual void f() ` x4000 + `x`: no `;`/`{` anywhere after any `virtual`.
+
+        Base pattern: ~1.6s here, 4.0x per doubling (Selector measured 3.47s on
+        nearby shapes). Post-fix this is ~0.05s end to end, so LIMIT is a ~100x
+        bound: generous enough not to flake on a slow machine, tight enough
+        that a reintroduced rescan fails (it would need ~1.6s at this size and
+        grows quadratically, so any larger input reds it harder).
+        """
+        return "virtual void f() " * PureVirtualBacktrackingTests.ADVERSARIAL_REPS + "x"
+
+    def test_no_quadratic_pattern_module_level(self):
+        """Structural pin: the old one-shot search pattern must not return.
+
+        The ambiguity was the unbounded `[^;{]*` middle under a bare `.search`
+        -- it rescans to the next `;`/`{` (or end of file) for every `virtual`
+        start position. The fix replaces it with a segment-bounded scan, so no
+        module-level name may hold that pattern again. The tail pattern that
+        survives has no unbounded middle at all.
+        """
+        self.assertFalse(hasattr(brace_mod, "_RE_PURE_VIRTUAL"))
+        tail = brace_mod._RE_PURE_VIRTUAL_TAIL.pattern
+        self.assertNotIn("[^;{]*", tail)
+        self.assertNotIn("[^;", tail)
+
+    def test_adversarial_input_runs_linearly(self):
+        """The scan (and the pattern in isolation) completes in linear time.
+
+        Pattern-level first, because `parse_brace`'s strip/mask pipeline is the
+        dominant cost end to end (~0.05s of the 0.049s measured above at 4000
+        reps is pipeline, not scan); the pattern-level assertion carries the
+        margin. ~0.0000s measured; LIMIT is 5s. The end-to-end assertion pins
+        that `_abstractness` really uses the scan (a rescan there would blow
+        the same bound through the public path).
+        """
+        source = self._adversarial()
+        started = time.time()
+        span = brace_mod._pure_virtual_span(source)
+        elapsed = time.time() - started
+        self.assertIsNone(span)
+        self.assertLess(elapsed, self.LIMIT)
+
+        started = time.time()
+        result = parse_text("x.cpp", source)
+        elapsed = time.time() - started
+        self.assertEqual(result.abstract_classes, 0)
+        self.assertLess(elapsed, self.LIMIT)
+
+    def test_the_pure_virtual_form_still_counts(self):
+        """Bounded is not blind: the canonical shape still marks abstract."""
+        cases = [
+            ("class A { virtual void f() = 0; };", 1),
+            ("class A { virtual void f() const = 0; };", 1),
+            ("class A { virtual void f(); };", 0),
+            ("class A { virtual void f() = 00; };", 0),
+            ("class A { virtualx void f() = 0; };", 0),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                result = parse_text("x.cpp", source)
+                self.assertEqual(result.classes, 1)
+                self.assertEqual(result.abstract_classes, expected)
+
+    # --- IMP-147 retry (attempt 2): the attempt-1 scan was still quadratic ---
+    # when ONE terminator was absent from the whole file: re-finding the absent
+    # `;`/`{` from every `virtual` rescanned to EOF per occurrence.  The fixed
+    # scan advances its next-terminator cursors monotonically, so both shapes
+    # below are single-pass.  Sizes pin quadratic vs linear at a 2 s bound:
+    # attempt 1 needed ~4.4 s at 128k reps on either shape; fixed needs ~0.2 s.
+    TERMINATOR_REPS = 128000
+    TERMINATOR_LIMIT = 2.0
+
+    def test_semi_only_input_runs_linearly(self):
+        """IMP-147 retry shape (b): many `virtual`s, `;`s, but no `{` anywhere.
+
+        Re-finding `{` from every `virtual` rescanned to EOF (attempt 1: ~4.4s
+        at 128k reps, 3.3-4.3x per doubling; fixed: ~0.2s, ~2x per doubling).
+        The old one-shot pattern was linear here (~0.04s at this size) because
+        its middle stopped at the present `;` -- so this also pins that the
+        scan did not regress a shape base handled fine.
+        """
+        source = "virtual void f(); " * self.TERMINATOR_REPS + "x"
+        started = time.time()
+        span = brace_mod._pure_virtual_span(source)
+        elapsed = time.time() - started
+        self.assertIsNone(span)
+        self.assertLess(elapsed, self.TERMINATOR_LIMIT)
+
+    def test_brace_only_input_runs_linearly(self):
+        """IMP-147 retry shape (c): many `virtual`s, `{`s, but no `;` anywhere.
+
+        Mirror of the semi-only case (attempt 1: ~4.4s at 128k reps; fixed:
+        ~0.1s). The whole-file scan must not rescan for the absent `;` either.
+        """
+        source = "virtual void f() { " * self.TERMINATOR_REPS + "x"
+        started = time.time()
+        span = brace_mod._pure_virtual_span(source)
+        elapsed = time.time() - started
+        self.assertIsNone(span)
+        self.assertLess(elapsed, self.TERMINATOR_LIMIT)
+
+
 class FloorSpanTests(unittest.TestCase):
     """Z-253: one span convention, every parser, stated in one place.
 
