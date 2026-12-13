@@ -3837,6 +3837,10 @@ async function updateSelection(selection) {
   }
   if (previousFocus || state.focus) applyActiveFilter();
   renderRelationshipKey();
+  // The canvas label names the selection, so a selection change refreshes
+  // it -- silently: the inspector's own announcement already spoke the
+  // selection, and `#hud-live` must not say it twice in one breath (#30).
+  announceCameraMode({ announceLive: false });
 }
 
 const RELATIONSHIP_NAMES = {
@@ -4820,6 +4824,87 @@ document.addEventListener('pointerlockchange', onPointerLockChange);
 // Modes
 // ---------------------------------------------------------------------------
 
+const CAMERA_MODE_NAMES = {
+  fly: 'Fly view',
+  walk: 'Walk view',
+  orbit: 'Orbit view',
+  top: 'Plan view',
+  interior: 'Interior view',
+};
+
+// The last mode announcement actually spoken, so an identical re-set (V
+// pressed in walk, applyView re-entering fly, the tour wrapper firing twice
+// in one tick) does not repeat itself into `#hud-live`.
+let lastAnnouncedCameraText = '';
+
+/**
+ * The name of what is currently selected, for the scene label: the
+ * inspector's own selection when there is one, else the building
+ * `updateSelection` last took (a programmatic selection with no panel).
+ * Empty when nothing is selected -- the label then simply names the mode.
+ */
+function currentSelectionName() {
+  const source = state.source;
+  if (!source) return '';
+  const selected = context.inspector && context.inspector.selected;
+  if (selected && selected.kind === 'building' && selected.building) {
+    return source.label(selected.building) || source.s(selected.building.path);
+  }
+  if (selected && selected.kind === 'district' && selected.district) {
+    return `${source.districtLabel(selected.district)} district`;
+  }
+  if (selected && selected.kind === 'region' && selected.region) {
+    return `${source.regionLabel(selected.region)} region`;
+  }
+  if (selectedBuilding) {
+    return source.label(selectedBuilding) || source.s(selectedBuilding.path);
+  }
+  return '';
+}
+
+/**
+ * Announce the camera mode and keep `#scene`'s label current (#30).
+ *
+ * Until this, `setMode` moved between fly/walk/orbit/plan/interior with no
+ * write to `#hud-live` and the canvas kept its static "seen from the
+ * camera" label forever, so a screen-reader reader was told about a view
+ * the viewer had already left. The mode name rides the existing polite
+ * live region (the same one `announceInspector` speaks selection through);
+ * the canvas label is rewritten in the same breath, naming the mode and
+ * the current selection, and is never empty. `role="img"` and the
+ * `aria-describedby` chain in `index.html` are untouched, so the label
+ * stays a name and the descriptions stay the descriptions.
+ *
+ * A running tour is its own camera mode -- `setMode` never sets it -- so
+ * it overrides the underlying mode here, and the tour wrappers at boot
+ * call this on start/stop/pause/resume. `announceLive: false` refreshes
+ * the canvas label only (selection changes, boot): the inspector already
+ * announces the selection itself, and speaking both would say the same
+ * selection twice.
+ */
+function announceCameraMode(options) {
+  const announceLive = !options || options.announceLive !== false;
+  const tour = context.tour;
+  const modeName = tour && tour.running
+    ? (tour.paused ? 'Guided tour (paused)' : 'Guided tour')
+    : (CAMERA_MODE_NAMES[state.mode] || `${state.mode} view`);
+  const selection = currentSelectionName();
+  const text = selection ? `${modeName}, ${selection} selected` : modeName;
+  const sceneEl = document.getElementById('scene');
+  if (sceneEl) {
+    sceneEl.setAttribute('aria-label',
+      `Three-dimensional view of the repository as a city, ${modeName.toLowerCase()}${selection ? `, ${selection} selected` : ''}`);
+  }
+  if (!announceLive) {
+    lastAnnouncedCameraText = text;
+    return;
+  }
+  if (text === lastAnnouncedCameraText) return;
+  lastAnnouncedCameraText = text;
+  const live = document.getElementById('hud-live');
+  if (live) live.textContent = text;
+}
+
 function setMode(mode) {
   if (context.tour && context.tour.running) {
     context.tour.stopTour();
@@ -4835,6 +4920,11 @@ function setMode(mode) {
     context.top.handOff(context.fly);
   }
   state.mode = mode;
+  // Announce the change before any mode-specific early return below (the
+  // plan branch returns), so every path out of setMode has spoken. Heading
+  // tour captions are their own live region; setMode stops a running tour
+  // above, so what is announced here is the mode just entered (#30).
+  announceCameraMode();
   // Inside a building its own roof is not a thing you can see, so the debt pins
   // on it go with the mode. `syncDebtPins` reads `state.mode`, so the decision
   // stays in one place.
@@ -4939,6 +5029,9 @@ async function enterInterior(building) {
       '<kbd>E</kbd> or <kbd>Esc</kbd> to leave'
   );
   context.inspector.showBuilding(building);
+  // enterInterior bypasses setMode (it writes state.mode directly), so it
+  // announces here: this is the one mode transition setMode cannot see (#30).
+  announceCameraMode();
 }
 
 function exitInterior() {
@@ -4946,6 +5039,9 @@ function exitInterior() {
   state.mode = 'walk';
   context.walk.enabled = true;
   setPrompt('');
+  // Same bypass as enterInterior: Esc, Enter and the setMode ladder all
+  // land here, so the exit to walk is announced from here (#30).
+  announceCameraMode();
 }
 
 /** Start the tour, and hold it on the first stop when motion is unwelcome. */
@@ -8908,6 +9004,41 @@ async function boot() {
       if (context.city) context.city.highlightDistrict(district.id);
     },
   });
+  // The tour is a camera mode setMode never sets, and every caller drives
+  // it directly (KeyT, startTour, Esc, the movement-key takeover in
+  // main's key handler, the self-test) -- so its own methods are wrapped
+  // here, the one place all of them pass through, to announce start, stop
+  // and hold. The caption stays tour.js's own live region; this speaks
+  // only the mode itself, once per change (#30).
+  {
+    const tourStart = context.tour.start.bind(context.tour);
+    context.tour.start = (...args) => {
+      // A restart when already running stops first inside start(); announce
+      // after, so the text names the running tour either way.
+      const result = tourStart(...args);
+      if (context.tour.running) announceCameraMode();
+      return result;
+    };
+    const tourStop = context.tour.stopTour.bind(context.tour);
+    context.tour.stopTour = (...args) => {
+      const wasRunning = context.tour.running;
+      const result = tourStop(...args);
+      if (wasRunning) announceCameraMode();
+      return result;
+    };
+    const tourPause = context.tour.pause.bind(context.tour);
+    context.tour.pause = (...args) => {
+      const result = tourPause(...args);
+      if (context.tour.paused) announceCameraMode();
+      return result;
+    };
+    const tourResume = context.tour.resume.bind(context.tour);
+    context.tour.resume = (...args) => {
+      const result = tourResume(...args);
+      if (context.tour.running && !context.tour.paused) announceCameraMode();
+      return result;
+    };
+  }
   {
     const controls = document.getElementById('controls');
     const hud = document.getElementById('hud');
@@ -8964,6 +9095,10 @@ async function boot() {
   setupViewLinks();
 
   loading.classList.add('done');
+  // The canvas opens naming its mode (fly, no selection yet) rather than
+  // the static markup label it was served with (#30). Silent: nothing has
+  // changed, so `#hud-live` stays empty for the first real announcement.
+  announceCameraMode({ announceLive: false });
   window.zion = {
     state,
     scene,

@@ -2705,5 +2705,83 @@ class MainLandmarkAndHeadingOrderTests(unittest.TestCase):
                              "digest subsections must be h4, never deeper (#141)")
 
 
+class CameraModeAnnouncementTests(unittest.TestCase):
+    """IMP-076 (#30): a mode change must reach the screen reader.
+
+    `setMode` used to move the camera between fly/walk/orbit/plan/interior
+    without writing to `#hud-live` or touching `#scene`'s static aria-label,
+    so a screen-reader reader heard "seen from the camera" while the viewer
+    silently changed mode. The pin holds the wiring in the file's established
+    source-pin style: `setMode` calls the shared announce helper, the helper
+    writes both the live region and the canvas label, the two paths that
+    bypass `setMode` (`enterInterior`/`exitInterior`) announce too, selection
+    changes keep the canvas label current without re-announcing, and the
+    `role="img"` + `aria-describedby` chain in `index.html` is untouched.
+    Behavioural proof is the Playwright drive quoted on #30.
+    """
+
+    def setUp(self) -> None:
+        self.html = read_text(os.path.join(ROOT, "viewer", "index.html"))
+        self.main = read_text(os.path.join(ROOT, "viewer", "js", "main.js"))
+
+    def _function_body(self, signature):
+        start = self.main.index(signature)
+        nxt = self.main.find("\nfunction ", start + 10)
+        return self.main[start:nxt if nxt > 0 else start + 4000]
+
+    def test_setmode_announces_through_the_shared_helper(self):
+        body = self._function_body("function setMode(mode)")
+        self.assertIn("announceCameraMode(", body,
+                      "setMode must announce every mode change (#30)")
+
+    def test_helper_writes_live_region_and_scene_label(self):
+        start = self.main.index("function announceCameraMode")
+        end = self.main.index("function setMode(mode)", start)
+        helper = self.main[start:end]
+        self.assertIn("getElementById('hud-live')", helper,
+                      "the mode announcement must land in #hud-live (#30)")
+        self.assertIn("getElementById('scene')", helper,
+                      "the scene label must be rewritten with the mode (#30)")
+        self.assertIn("setAttribute('aria-label'", helper,
+                      "the canvas aria-label must name the mode (#30)")
+        self.assertIn("lastAnnouncedCameraText", helper,
+                      "an identical re-set must not re-announce (#30)")
+
+    def test_interior_paths_that_bypass_setmode_also_announce(self):
+        # enterInterior/exitInterior write state.mode directly; they are the
+        # mode transitions setMode never sees, so both must announce.
+        for signature in ("async function enterInterior(building)",
+                          "function exitInterior()"):
+            body = self._function_body(signature)
+            self.assertIn("announceCameraMode(", body,
+                          f"{signature} must announce its mode change (#30)")
+
+    def test_selection_change_refreshes_the_label_silently(self):
+        body = self._function_body("async function updateSelection(selection)")
+        self.assertIn("announceLive: false", body,
+                      "a selection change keeps the canvas label current "
+                      "without speaking over the inspector announcement (#30)")
+
+    def test_tour_start_stop_pause_are_announced(self):
+        # The tour is a camera mode setMode never sets: main wraps its
+        # methods at construction so start/stop/pause announce.
+        for wrapped in ("context.tour.start =", "context.tour.stopTour =",
+                        "context.tour.pause =", "context.tour.resume ="):
+            self.assertIn(wrapped, self.main,
+                          f"the tour wrapper for {wrapped} is missing (#30)")
+
+    def test_scene_label_wiring_is_preserved(self):
+        m = re.search(r'<canvas id="scene"[^>]*>', self.html)
+        self.assertIsNotNone(m, "the canvas must keep id=scene (#30)")
+        tag = m.group(0)
+        self.assertIn('role="img"', tag, "the canvas must keep role=img (#30)")
+        self.assertIn('aria-describedby="scene-description city-subtitle"', tag,
+                      "the describedby chain must stay intact (#30)")
+        live = re.search(r'<div id="hud-live"[^>]*>', self.html)
+        self.assertIsNotNone(live, "#hud-live must exist (#30)")
+        self.assertIn('aria-live="polite"', live.group(0),
+                      "#hud-live must stay a polite live region (#30)")
+
+
 if __name__ == "__main__":
     unittest.main()
