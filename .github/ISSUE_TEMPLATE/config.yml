@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Live demo
+    url: https://denimpatel.github.io/zion/
+    about: Try the built city before filing a viewer bug.
+  - name: CLAUDE.md (contributor guide)
+    url: https://github.com/DenimPatel/zion/blob/main/CLAUDE.md
+    about: Commands, gates, and invariants for contributors.
+  - name: README.md
+    url: https://github.com/DenimPatel/zion/blob/main/README.md
+    about: What Zion does and how to run it.

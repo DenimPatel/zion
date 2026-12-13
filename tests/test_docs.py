@@ -2159,5 +2159,125 @@ class MediaScreenshotTests(unittest.TestCase):
         )
 
 
+class CommunityTemplatesTests(unittest.TestCase):
+    """The .github issue/PR templates, held to the real evidence rule (#148).
+
+    The templates require exactly the evidence the loop already counts
+    (CLAUDE.md / improve.md §5): commands with exit codes,
+    ``selftest --check``, plain + ``--encrypt`` builds with the leak
+    probe when emit/crypto is touched, and screenshots at 1280/390 when
+    the viewer is touched.  They carry no test-count or self-test
+    figures, because those figures drift (issue criterion 3) -- the
+    templates say "the derived total", never a number.  SECURITY.md
+    (#169, needs-human) and CONTRIBUTING.md (#113) are deliberately
+    absent and deliberately unpinned: pinning their absence here would
+    fight the issues that own them.
+    """
+
+    TEMPLATES = os.path.join(ROOT, ".github", "ISSUE_TEMPLATE")
+    PR_TEMPLATE = os.path.join(ROOT, ".github", "PULL_REQUEST_TEMPLATE.md")
+
+    def _template(self, name):
+        path = os.path.join(self.TEMPLATES, name)
+        self.assertTrue(os.path.exists(path), "%s is absent -- #148 adds it" % path)
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def _pr_template(self):
+        self.assertTrue(
+            os.path.exists(self.PR_TEMPLATE),
+            "%s is absent -- #148 adds it" % self.PR_TEMPLATE,
+        )
+        with open(self.PR_TEMPLATE, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_bug_and_feature_templates_exist_with_front_matter(self):
+        # YAML issue forms carry their spec as top-level keys (name/
+        # description/title/labels/body); the `---` front-matter block with
+        # `about:` is the Markdown form's shape, which these are not --
+        # asserting it would pin the wrong file format.
+        for name, keys in (
+            ("bug_report.yml", ("name:", "description:", "title:", "labels:", "body:")),
+            ("feature_request.yml", ("name:", "description:", "title:", "labels:", "body:")),
+        ):
+            with self.subTest(template=name):
+                text = self._template(name)
+                for key in keys:
+                    with self.subTest(key=key):
+                        self.assertTrue(
+                            any(line.startswith(key) for line in text.splitlines()),
+                            "%s lacks the top-level %s key" % (name, key),
+                        )
+
+    def test_config_disables_blank_issues_and_links_only_real_pages(self):
+        text = self._template("config.yml")
+        self.assertIn("blank_issues_enabled: false", text)
+        self.assertIn("contact_links:", text)
+        for url in re.findall(r"https?://\S+", text):
+            self.assertIn(
+                url.rstrip(".,)\"'"),
+                (
+                    "https://denimpatel.github.io/zion/",
+                    "https://github.com/DenimPatel/zion/blob/main/CLAUDE.md",
+                    "https://github.com/DenimPatel/zion/blob/main/README.md",
+                ),
+                "config.yml links %s, which is not a page this repo serves" % url,
+            )
+
+    def test_the_pr_template_requires_the_section_5_evidence(self):
+        text = self._pr_template()
+        for token in (
+            "Refs #",
+            "exit code",
+            "selftest --check",
+            "--encrypt",
+            "leak probe",
+            "verify_city",
+            "1280",
+            "390",
+            "vendor/",
+            "generated",
+            "sync_doc_numbers",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
+
+    def test_the_issue_templates_ask_for_the_real_fields(self):
+        bug = self._template("bug_report.yml")
+        for token in (
+            "Expected behaviour",
+            "Actual behaviour",
+            "commit",
+            "python3 --version",
+            "minimal",
+            "exit code",
+        ):
+            with self.subTest(template="bug_report.yml", token=token):
+                self.assertIn(token, bug)
+        feature = self._template("feature_request.yml")
+        for token in (
+            "Problem",
+            "Proposed behaviour",
+            "roadmap",
+            "Acceptance",
+        ):
+            with self.subTest(template="feature_request.yml", token=token):
+                self.assertIn(token, feature)
+
+    def test_no_template_states_a_suite_or_selftest_figure(self):
+        texts = {
+            "bug_report.yml": self._template("bug_report.yml"),
+            "feature_request.yml": self._template("feature_request.yml"),
+            "config.yml": self._template("config.yml"),
+            "PULL_REQUEST_TEMPLATE.md": self._pr_template(),
+        }
+        for name, text in texts.items():
+            with self.subTest(template=name):
+                self.assertIsNone(
+                    re.search(r"\b\d[\d,]*\s+(?:tests|modules|steps|results)\b", text),
+                    "%s states a drifting figure; say 'derived' instead" % name,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
